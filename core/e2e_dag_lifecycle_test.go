@@ -130,11 +130,13 @@ func wireLifecycleProvider(t *testing.T, engine *DirectedEngine, p *lifecyclePro
 	cfg := &config.ProviderConfig{Provider: "mock-lifecycle", BaseURL: "mock://lifecycle", Model: "life-1"}
 	registerSpinProvider(t, cfg, p)
 	engine.Mu.Lock()
+	engine.registry.Mu.Lock()
 	engine.registry.Providers["life"] = cfg
 	engine.registry.DefaultProvider = "life"
 	if r := engine.registry.Roles["worker"]; r != nil {
 		r.Provider = "life"
 	}
+	engine.registry.Mu.Unlock()
 	engine.Mu.Unlock()
 }
 

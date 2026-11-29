@@ -47,6 +47,10 @@ func (sm *ScheduleManager) SetDeliveryOutbox(outbox store.IChatOutbox) {
 	sm.deliveryOutbox = outbox
 }
 
+func (sm *ScheduleManager) SetTaskRegistry(reg store.TaskRegistry) {
+	sm.taskRegistry = reg
+}
+
 func (sm *ScheduleManager) QueueCompletedDelivery(delivery schemas.ScheduleDelivery, taskID string, result map[string]any) error {
 	if delivery.ScheduleID == "" || taskID == "" || delivery.Target.Mode == "" {
 		return fmt.Errorf("schedule delivery: incomplete task delivery descriptor")
@@ -248,4 +252,75 @@ func deliveryError(err error) string {
 		return ""
 	}
 	return err.Error()
+}
+
+var terminalDeliveryStatuses = map[string]bool{
+	"completed":            true,
+	"completed_with_skips": true,
+	"failed":               true,
+}
+
+func (sm *ScheduleManager) RecoverScheduleDeliveries(ctx context.Context) (int, error) {
+	if sm.deliveryOutbox == nil || sm.taskRegistry == nil {
+		return 0, nil
+	}
+	rows, err := sm.taskRegistry.ListTasks(ctx, 1000)
+	if err != nil {
+		return 0, fmt.Errorf("recover schedule deliveries: ListTasks: %w", err)
+	}
+	recovered := 0
+	for _, row := range rows {
+		if !terminalDeliveryStatuses[row.Status] {
+			continue
+		}
+		_, graphJSON, err := sm.taskRegistry.LoadTask(ctx, row.TaskID)
+		if err != nil || len(graphJSON) == 0 {
+			continue
+		}
+		var statusData map[string]any
+		if err := json.Unmarshal(graphJSON, &statusData); err != nil {
+			continue
+		}
+		delivery := scheduleDeliveryFromStatusMap(statusData)
+		if delivery == nil || delivery.ScheduleID == "" || delivery.Target.Mode == "" {
+			continue
+		}
+		kind := scheduleDeliveryKind(delivery.Target)
+		dedupeKey := fmt.Sprintf("schedule_delivery|%s|%s|%s", delivery.ScheduleID, row.TaskID, kind)
+		exists, err := sm.deliveryOutbox.RowExists(ctx, dedupeKey)
+		if err != nil || exists {
+			continue
+		}
+		if err := sm.QueueCompletedDelivery(*delivery, row.TaskID, statusData); err != nil {
+			if sm.logger != nil {
+				sm.logger.Log("schedule_delivery_recover_failed", row.TaskID, "", map[string]any{
+					"schedule_id": delivery.ScheduleID, "error": err.Error(),
+				})
+			}
+			continue
+		}
+		recovered++
+	}
+	if recovered > 0 && sm.logger != nil {
+		sm.logger.Log("schedule_delivery_recovered", "", "", map[string]any{
+			"count": recovered,
+		})
+	}
+	return recovered, nil
+}
+
+func scheduleDeliveryFromStatusMap(statusData map[string]any) *schemas.ScheduleDelivery {
+	raw, ok := statusData["delivery"]
+	if !ok || raw == nil {
+		return nil
+	}
+	encoded, err := json.Marshal(raw)
+	if err != nil {
+		return nil
+	}
+	var delivery schemas.ScheduleDelivery
+	if err := json.Unmarshal(encoded, &delivery); err != nil || delivery.ScheduleID == "" {
+		return nil
+	}
+	return &delivery
 }

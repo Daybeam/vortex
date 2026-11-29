@@ -1,6 +1,7 @@
 package providers
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -76,6 +77,82 @@ func TestReloadScriptProvider_NotAScript(t *testing.T) {
 	err := ReloadScriptProvider("ollama_provider", cfg)
 	if err == nil {
 		t.Fatal("expected error for non-script provider")
+	}
+}
+
+// Regression for F9/E8 (2026-11-29): distinct script providers shared one
+// cache slot because providerCacheKey omitted extra.script_path, so the second
+// role silently executed the first role's Lua script.
+func TestGet_DistinctScriptProvidersKeepTheirOwnScript(t *testing.T) {
+	defer ClearCache()
+	dir := t.TempDir()
+	firstPath := filepath.Join(dir, "first.lua")
+	secondPath := filepath.Join(dir, "second.lua")
+	for path, text := range map[string]string{firstPath: "FIRST", secondPath: "SECOND"} {
+		script := `provider = { complete = function(req) return { text = "` + text + `" } end }`
+		if err := os.WriteFile(path, []byte(script), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	firstCfg := &config.ProviderConfig{Provider: "script", Extra: map[string]any{"script_path": firstPath}}
+	secondCfg := &config.ProviderConfig{Provider: "script", Extra: map[string]any{"script_path": secondPath}}
+	first, err := Get(firstCfg, config.ExternalRuntimes{})
+	if err != nil {
+		t.Fatalf("Get(first) failed: %v", err)
+	}
+	second, err := Get(secondCfg, config.ExternalRuntimes{})
+	if err != nil {
+		t.Fatalf("Get(second) failed: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		p    Provider
+		want string
+	}{
+		{name: "first", p: first, want: "FIRST"},
+		{name: "second", p: second, want: "SECOND"},
+	} {
+		resp, err := tc.p.Complete(context.Background(), CompleteRequest{User: "probe"})
+		if err != nil {
+			t.Fatalf("%s Complete failed: %v", tc.name, err)
+		}
+		if resp.Text != tc.want {
+			t.Errorf("%s script returned %q, want %q", tc.name, resp.Text, tc.want)
+		}
+	}
+
+	again, err := Get(firstCfg, config.ExternalRuntimes{})
+	if err != nil {
+		t.Fatalf("Get(first) again failed: %v", err)
+	}
+	if again != first {
+		t.Fatal("identical script configs no longer share the cached provider")
+	}
+}
+
+func TestProviderCacheKey_ScriptInstanceIdentity(t *testing.T) {
+	base := config.ProviderConfig{Provider: "script", Extra: map[string]any{"script_path": "first.lua"}}
+	otherScript := config.ProviderConfig{Provider: "script", Extra: map[string]any{"script_path": "second.lua"}}
+	otherWorkspace := config.ProviderConfig{Provider: "script", Extra: map[string]any{"script_path": "first.lua", "workspace_root": "workspace-b"}}
+	if providerCacheKey(&base) == providerCacheKey(&otherScript) {
+		t.Fatal("different script paths share a cache key")
+	}
+	if providerCacheKey(&base) == providerCacheKey(&otherWorkspace) {
+		t.Fatal("different script workspace roots share a cache key")
+	}
+
+	external := config.ProviderConfig{Provider: "external", Extra: map[string]any{"script_path": "first.py"}}
+	otherExternal := config.ProviderConfig{Provider: "external", Extra: map[string]any{"script_path": "second.py"}}
+	if providerCacheKey(&external) == providerCacheKey(&otherExternal) {
+		t.Fatal("different external script paths share a cache key")
+	}
+
+	httpCfg := config.ProviderConfig{Provider: "custom", Protocol: "openai", BaseURL: "https://example.invalid"}
+	scriptCfg := config.ProviderConfig{Provider: "custom", Protocol: "script", Extra: map[string]any{"script_path": "first.lua"}}
+	if providerCacheKey(&httpCfg) == providerCacheKey(&scriptCfg) {
+		t.Fatal("different effective protocols share a cache key")
 	}
 }
 

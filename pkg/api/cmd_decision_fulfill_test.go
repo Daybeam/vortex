@@ -17,7 +17,7 @@ func TestCmdDecision_O42FulfillNeedsPayload(t *testing.T) {
 	engine.RegisterGraphForTest(decisionRouteGraph())
 	h := &ChatHandler{App: &tools.App{Scheduler: engine}}
 
-	_, resp := h.cmdDecision("t-route-parity dec_deleg fulfill")
+	_, resp := h.cmdDecision("t-route-parity dec_deleg fulfill", ownerAuthContext("", tools.TierAdmin))
 	if !strings.Contains(resp, "needs the result JSON") {
 		t.Fatalf("fulfill without a payload should report the missing argument, got: %s", resp)
 	}
@@ -38,7 +38,7 @@ func TestCmdDecision_O42FulfillReachesDelegationPath(t *testing.T) {
 	engine.RegisterGraphForTest(decisionRouteGraph())
 	h := &ChatHandler{App: &tools.App{Scheduler: engine}}
 
-	_, resp := h.cmdDecision(`t-route-parity dec_failed fulfill {"result":"x"}`)
+	_, resp := h.cmdDecision(`t-route-parity dec_failed fulfill {"result":"x"}`, ownerAuthContext("", tools.TierAdmin))
 	if !strings.Contains(resp, "not a delegation") {
 		t.Fatalf("expected FulfillStep's own misrouting error, got: %s", resp)
 	}

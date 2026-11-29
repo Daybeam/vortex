@@ -45,6 +45,7 @@ type StepInput struct {
 	// Optimization & Audit
 	ExitCriteria  string  `json:"exit_criteria,omitempty"`
 	VerifierModel string  `json:"verifier_model,omitempty"`
+	RequireAudit  bool    `json:"require_audit,omitempty"`
 	MaxAutoRefine int     `json:"max_auto_refine,omitempty"`
 	RiskRating    float64 `json:"risk_rating,omitempty"` // Numeric risk score (0.0-1.0)
 	// DeterministicChecks mirrors Step.DeterministicChecks below; until it existed
@@ -109,6 +110,14 @@ type StepInput struct {
 	TargetKey     string            `json:"target_key,omitempty"`     // Key in GlobalWorkspace
 	InputMapping  map[string]string `json:"input_mapping,omitempty"`  // arg_name -> step_id.field
 	Isolation     bool              `json:"isolation,omitempty"`      // If true, skip historical summaries
+
+	// ContextPolicy controls how upstream step results flow into this step's
+	// prompt. See docs/plan/CHARTER_INJECTION_AND_CONTESTED_ADJUDICATION.md §三.
+	// "standard" (default): upstream results flow in full (current behavior).
+	// "labeled": engine injects a source-label header before upstream content,
+	//            e.g. "[context: proposal authored by role X]".
+	// "isolated": no upstream text; only declarative refs (context_refs) received.
+	ContextPolicy string `json:"context_policy,omitempty"`
 }
 
 // UnmarshalJSON implements custom unmarshaling for StepInput to support
@@ -190,11 +199,13 @@ type Step struct {
 	RoutingMode      string `json:"routing_mode,omitempty"` // legacy | manifest
 
 	// Optimization & Audit state
-	ExitCriteria    string  `json:"exit_criteria,omitempty"`
-	VerifierModel   string  `json:"verifier_model,omitempty"`
-	MaxAutoRefine   int     `json:"max_auto_refine,omitempty"`
-	AutoRefineCount int     `json:"auto_refine_count"`
-	RiskRating      float64 `json:"risk_rating"` // Captured numeric risk score
+	ExitCriteria     string  `json:"exit_criteria,omitempty"`
+	VerifierModel    string  `json:"verifier_model,omitempty"`
+	VerifierProvider string  `json:"verifier_provider,omitempty"`
+	RequireAudit     bool    `json:"require_audit,omitempty"`
+	MaxAutoRefine    int     `json:"max_auto_refine,omitempty"`
+	AutoRefineCount  int     `json:"auto_refine_count"`
+	RiskRating       float64 `json:"risk_rating"` // Captured numeric risk score
 	// Cross-Family Debate (ADDED 2026-09-14): opt-in Proposer→Critic→Synthesizer loop.
 	// See docs/completed/2026-09-14/CROSS_FAMILY_DEBATE_DESIGN.md
 	EnableDebate    bool `json:"enable_debate,omitempty"`
@@ -294,6 +305,11 @@ type Step struct {
 	TargetKey     string            `json:"target_key,omitempty"`
 	InputMapping  map[string]string `json:"input_mapping,omitempty"`
 	Isolation     bool              `json:"isolation,omitempty"`
+
+	// ContextPolicy mirrors StepInput.ContextPolicy — controls how upstream
+	// results flow into this step's prompt. Propagated from StepInput at
+	// graph-build time. See docs/plan/CHARTER_INJECTION_AND_CONTESTED_ADJUDICATION.md §三.
+	ContextPolicy string `json:"context_policy,omitempty"`
 
 	// ExecutionProtocol (ADDED 2026-10-26): selects the execution backend for
 	// this step. "" or "internal" = standard Spawner LLM loop (default).
@@ -478,6 +494,8 @@ type TaskGraph struct {
 	OutputFiles         []OutputFile               `json:"output_files"`
 	Artifacts           []ArtifactContract         `json:"artifacts,omitempty"`
 	OverallConfidence   *float64                   `json:"overall_confidence,omitempty"`
+	FailureClass        string                     `json:"failure_class,omitempty"`
+	RootCause           string                     `json:"root_cause,omitempty"`
 	CreatedAt           time.Time                  `json:"created_at"`
 	CompletedAt         *time.Time                 `json:"completed_at,omitempty"`
 

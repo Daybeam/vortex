@@ -328,6 +328,7 @@ func (s *DirectedEngine) SubmitWithSessionIR(inputs []schemas.StepInput, roles [
 			ExitCriteria:        inp.ExitCriteria,
 			DeterministicChecks: inp.DeterministicChecks,
 			VerifierModel:       inp.VerifierModel,
+			RequireAudit:        inp.RequireAudit,
 			MaxAutoRefine:       inp.MaxAutoRefine,
 			EnableDebate:        inp.EnableDebate,
 			MaxDebateRounds:     inp.MaxDebateRounds,
@@ -391,6 +392,8 @@ func (s *DirectedEngine) SubmitWithSessionIR(inputs []schemas.StepInput, roles [
 		if err := s.seedTaskInputs(graph, s.outputBase); err != nil {
 			s.logger.Log("EventInputSeedError", graph.TaskID, "", map[string]any{"error": err.Error()})
 		}
+
+		s.resolveGraphVerifiers(graph)
 
 		s.Mu.Lock()
 		s.graphs[taskID] = graph
@@ -503,9 +506,12 @@ func (s *DirectedEngine) SubmitWithSessionIR(inputs []schemas.StepInput, roles [
 					finalResult = result
 					finalErr = err
 
-					// Audit gate. Only runs when the step completed OK and declared criteria.
-					if err == nil && result != nil && step.ExitCriteria != "" &&
-						(result.Output.Status == schemas.StatusOK || result.Output.Status == schemas.StatusPartial) {
+				// Audit gate. Runs when the step completed OK and either declared
+				// exit criteria or requested audit (O47 P1 FIX: require_audit=true
+				// must trigger the gate even when ExitCriteria is empty).
+				if err == nil && result != nil &&
+					(step.ExitCriteria != "" || step.RequireAudit || step.VerifierModel != "") &&
+					(result.Output.Status == schemas.StatusOK || result.Output.Status == schemas.StatusPartial) {
 						if ok, reason, failType := s.verifyExitCriteria(ctx, graph, step, result); !ok {
 							if step.AutoRefineCount < step.MaxAutoRefine {
 								s.Mu.Lock() // audit C-3: protect field writes — persistGraph reads under RLock.
@@ -552,6 +558,8 @@ func (s *DirectedEngine) SubmitWithSessionIR(inputs []schemas.StepInput, roles [
 				}
 			}
 
+			completedOK := false
+
 			s.Mu.Lock()
 			delegationBlocked := false
 			approvalBlocked := false
@@ -562,22 +570,7 @@ func (s *DirectedEngine) SubmitWithSessionIR(inputs []schemas.StepInput, roles [
 			} else if finalResult != nil {
 				conf := finalResult.Output.Confidence
 				step.Confidence = &conf
-				// Subagent standard (2026-10-23): the single-step fast path used
-				// to collapse every non-delegation status to StepOK, so a
-				// subagent reporting partial/failed was reported to the caller
-				// as a SUCCESS ("I couldn't finish" → completed). That diverged
-				// from the walker (scheduler_decision.go routes non-ok to
-				// handleStepFailure) and from how real orchestrator-worker systems
-				// treat a worker result: partial/failed is NOT done — Anthropic's
-				// Research verifies subagent findings in a separate pass before
-				// merging. Route by the subagent's actual status.
 				status := finalResult.Output.Status
-				// Exception: a ParseOutput fallback is a FORMAT failure, not the
-				// model declaring incompleteness. A plain-text answer to a simple
-				// task is legitimate, and routing it to a decision the caller
-				// cannot act on would regress the pinned single-step behavior
-				// (TestSubmit_SingleStepPublishesTerminalEvent, §3). Keep it on the
-				// completion path.
 				if status == schemas.StatusPartial && isParseFallback(finalResult.Output) {
 					status = schemas.StatusOK
 				}
@@ -590,40 +583,20 @@ func (s *DirectedEngine) SubmitWithSessionIR(inputs []schemas.StepInput, roles [
 					delegationBlocked = true
 				case schemas.StatusOK:
 					step.ResultRef = finalResult.Ref
-					step.StatesVisited = finalResult.StatesVisited // PGPO (ADDED 2026-09-08)
+					step.StatesVisited = finalResult.StatesVisited
 					if step.Status != schemas.StepFailed {
 						if step.Status != schemas.StepOK {
 							step.Status = schemas.StepOK
 						}
 						graph.Status = schemas.GraphCompleted
-						// ── Auto-Deposition (ADDED 2026-08-31) ──────────────────────────
-						AutoDepositResult(graph, step.ID, finalResult.Output.Result)
-						s.logger.Log("EventAutoDeposit", graph.TaskID, step.ID, nil)
-
-						// ── Experience Evolution (ADDED 2026-09-08) ──
-						if step.TriggerError != "" && step.AdditionalPromptContext != "" {
-							s.DepositExperienceEvolution(ctx, graph, step)
-						}
+						completedOK = true
 					}
 				case schemas.StatusPartial:
-					// Partial is not success — but the fast path is loop-less: it
-					// never starts run() (startGraphExecutor is multi-step only),
-					// so raising a decision here deadlocks. The decision's
-					// Broadcast() has no consumer and the task stays "running"
-					// until the harness budget timer expires (PREREG-C5DD §7.2).
-					// Honest terminal instead: preserve StepPartial + the artifact
-					// (ResultRef) so the caller can inspect what was produced, mark
-					// the graph failed (partial ≠ success), and fall through to the
-					// terminal-publish block. The caller decides at the call
-					// boundary — the react/loop model, not a suspended decision.
 					step.ResultRef = finalResult.Ref
 					step.StatesVisited = finalResult.StatesVisited
 					step.Status = schemas.StepPartial
 					graph.Status = schemas.GraphFailed
 				default:
-					// failed / capability_required / approval_required / unknown:
-					// the subagent did not succeed. Terminal failure so the task
-					// never reports "completed" on a non-ok result.
 					step.ResultRef = finalResult.Ref
 					step.StatesVisited = finalResult.StatesVisited
 					step.Status = schemas.StepFailed
@@ -636,6 +609,10 @@ func (s *DirectedEngine) SubmitWithSessionIR(inputs []schemas.StepInput, roles [
 				graph.Status = schemas.GraphFailed
 			}
 			s.Mu.Unlock()
+
+			if completedOK {
+				s.handleStepSuccess(graph, step, finalResult)
+			}
 
 			if delegationBlocked {
 				s.addDecision(graph, step, schemas.DecisionDelegationRequired, map[string]any{
@@ -711,6 +688,7 @@ func (s *DirectedEngine) SubmitWithSessionIR(inputs []schemas.StepInput, roles [
 			ExitCriteria:             inp.ExitCriteria,
 			DeterministicChecks:      inp.DeterministicChecks,
 			VerifierModel:            inp.VerifierModel,
+			RequireAudit:             inp.RequireAudit,
 			MaxAutoRefine:            inp.MaxAutoRefine,
 			EnableDebate:             inp.EnableDebate,
 			MaxDebateRounds:          inp.MaxDebateRounds,
@@ -733,6 +711,7 @@ func (s *DirectedEngine) SubmitWithSessionIR(inputs []schemas.StepInput, roles [
 			TargetKey:                inp.TargetKey,
 			InputMapping:             inp.InputMapping,
 			Isolation:                inp.Isolation,
+			ContextPolicy:            inp.ContextPolicy,
 		}
 		if step.AdditionalSkills == nil {
 			step.AdditionalSkills = []string{}
@@ -800,6 +779,7 @@ func (s *DirectedEngine) SubmitWithSessionIR(inputs []schemas.StepInput, roles [
 	}
 
 	applySessionAssets(graph, roles, skills, providers)
+	s.resolveGraphVerifiers(graph)
 
 	s.Mu.RLock()
 	rr := s.registry.RequirePlanReview

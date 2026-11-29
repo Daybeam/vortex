@@ -112,7 +112,12 @@ func (s *DirectedEngine) SubmitDecisionWithPayload(taskID, decisionID, choice, p
 		graph.ConsecutiveSkips = 0
 	}
 
-	// Remove decision from pending
+	// Remove decision from pending BEFORE the terminal-failure check below:
+	// finalizeForcedFailureLocked refuses to run while PendingDecisions is
+	// non-empty, so the abort decision must be cleared first. Without this
+	// ordering, abort sets GraphFailed but finalization is skipped, leaving
+	// CompletedAt unset, manifest stale at "running", and the decision
+	// re-answerable on a second call (O25 / F9-E8 regression 2026-11-29).
 	filtered := graph.PendingDecisions[:0]
 	for _, d := range graph.PendingDecisions {
 		if d.ID != decisionID {
@@ -120,6 +125,17 @@ func (s *DirectedEngine) SubmitDecisionWithPayload(taskID, decisionID, choice, p
 		}
 	}
 	graph.PendingDecisions = filtered
+
+	if graph.Status == schemas.GraphFailed {
+		s.finalizeForcedFailureLocked(graph)
+		unlocked = true
+		s.logger.Log(obs.EventDecisionSubmitted, taskID, dec.StepID, map[string]any{
+			"decision_id": decisionID,
+			"choice":      choice,
+		})
+		s.Broadcast()
+		return nil
+	}
 
 	// Resume if no more pending decisions
 	if len(graph.PendingDecisions) == 0 {

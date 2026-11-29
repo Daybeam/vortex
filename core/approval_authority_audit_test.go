@@ -17,7 +17,7 @@ import (
 //
 // Before fix: `go test -race` detects a data race on PendingDecisions.
 // After fix:  the RLock is held through the entire function via defer.
-// Source: docs/archive/audits/AUDIT_REPORT_2026-10-24_COMPREHENSIVE.md §CS-1
+// Source: 2026-10-24 comprehensive audit, finding CS-1 (archived locally).
 // -----------------------------------------------------------------------------
 func TestCheckApprovalAuthority_NoRaceOnPendingDecisions(t *testing.T) {
 	s, _ := newAbortTestEngine(t)

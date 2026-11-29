@@ -4,8 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -259,32 +257,17 @@ func registerConfigSubsystem(app *App) {
 			if err := json.Unmarshal(data, &sop); err != nil {
 				return nil, fmt.Errorf("update_sop: failed to parse SOP fields: %w", err)
 			}
-			if sop.ID == "" {
-				return nil, fmt.Errorf("update_sop: 'id' is required and must not be empty")
+			if app.SOPManager == nil {
+				return nil, fmt.Errorf("update_sop: SOPManager not initialized")
 			}
-
-			// Determine the correct sops directory
-			sopsDir := app.Registry.GetConfigPath()
-			sopsDir = filepath.Join(config.ConfigDir(sopsDir), "workspace/sops/")
-			if err := os.MkdirAll(sopsDir, 0755); err != nil {
-				return nil, fmt.Errorf("failed to create sops dir: %w", err)
+			actor := strArg(args, "_actor")
+			if actor == "" {
+				actor = "admin"
 			}
-
-			// Save SOP to individual JSON file, sanitize ID to prevent path traversal
-			safeID := filepath.Base(sop.ID)
-			sopPath := filepath.Join(sopsDir, safeID+".json")
-			sopData, err := json.MarshalIndent(sop, "", "  ")
-			if err != nil {
-				return nil, err
+			actor = "mcp:config.update_sop:" + actor
+			if err := app.SOPManager.SaveSOP(ctx, sop, false, false, actor, ""); err != nil {
+				return nil, fmt.Errorf("update_sop: failed to save SOP: %w", err)
 			}
-			if err := os.WriteFile(sopPath, sopData, 0644); err != nil {
-				return nil, err
-			}
-
-			// Update in-memory registry
-			app.Registry.Mu.Lock()
-			app.Registry.SOPs[sop.ID] = &sop
-			app.Registry.Mu.Unlock()
 
 			return map[string]any{"ok": true}, nil
 		},
@@ -292,7 +275,7 @@ func registerConfigSubsystem(app *App) {
 
 	s.Actions["promote_to_sop"] = Action{
 		Name:        "promote_to_sop",
-		Description: "Promote a completed task's step sequence into a reusable SOP. Pulls step definitions (role, task, skills, MCPs, dependencies) from the task graph and saves via SOPManager with DAG validation.",
+		Description: "Promote a completed task's step sequence into a reusable SOP. Pulls workflow intent (role, task, skills, MCPs, dependencies, exit criteria, deterministic checks, require_audit) from the task graph and saves via SOPManager with DAG validation. Resolved verifier provider/model deployment policy is intentionally not persisted.",
 		Parameters: map[string]any{
 			"task_id":     "string (required) - ID of the completed task to promote",
 			"sop_id":      "string (required) - unique SOP identifier for the new SOP",
@@ -323,17 +306,7 @@ func registerConfigSubsystem(app *App) {
 					if step == nil {
 						continue
 					}
-					steps[id] = schemas.SOPStep{
-						ID:                  step.ID,
-						Role:                step.RoleID,
-						Task:                step.Task,
-						Skills:              step.AdditionalSkills,
-						MCPs:                step.AdditionalMCPs,
-						Provider:            step.ProviderOverride,
-						DependsOn:           step.DependsOn,
-						ExitCriteria:        step.ExitCriteria,
-						DeterministicChecks: step.DeterministicChecks,
-					}
+					steps[id] = schemas.SOPStepFromStep(step)
 				}
 			})
 			if !found {
@@ -380,7 +353,12 @@ func registerConfigSubsystem(app *App) {
 				},
 			}
 
-			if err := app.SOPManager.SaveSOP(ctx, sop, true, false); err != nil {
+			actor := strArg(args, "_actor")
+			if actor == "" {
+				actor = "admin"
+			}
+			actor = "mcp:config.promote_to_sop:" + actor
+			if err := app.SOPManager.SaveSOP(ctx, sop, true, false, actor, taskID); err != nil {
 				return nil, fmt.Errorf("promote_to_sop: failed to save SOP: %w", err)
 			}
 
@@ -518,32 +496,14 @@ func registerConfigSubsystem(app *App) {
 			if err := json.Unmarshal(data, &sk); err != nil {
 				return nil, fmt.Errorf("register_skill: failed to parse skill fields: %w", err)
 			}
-			if sk.ID == "" {
-				return nil, fmt.Errorf("register_skill: 'id' is required and must not be empty")
+			actor := strArg(args, "_actor")
+			if actor == "" {
+				actor = "admin"
 			}
-
-			// Determine the correct skills directory
-			skillsDir := app.Registry.GetConfigPath()
-			skillsDir = filepath.Join(config.ConfigDir(skillsDir), "workspace/skills/")
-			if err := os.MkdirAll(skillsDir, 0755); err != nil {
-				return nil, fmt.Errorf("failed to create skills dir: %w", err)
+			actor = "mcp:config.register_skill:" + actor
+			if err := app.Registry.CommitWorkspaceAsset("skills", sk.ID, sk, "", actor, ""); err != nil {
+				return nil, fmt.Errorf("register_skill: %w", err)
 			}
-
-			// Save skill to individual JSON file, sanitize ID to prevent path traversal
-			safeID := filepath.Base(sk.ID)
-			skillPath := filepath.Join(skillsDir, safeID+".json")
-			skillData, err := json.MarshalIndent(sk, "", "  ")
-			if err != nil {
-				return nil, err
-			}
-			if err := os.WriteFile(skillPath, skillData, 0644); err != nil {
-				return nil, err
-			}
-
-			// Update in-memory registry
-			app.Registry.Mu.Lock()
-			app.Registry.Skills[sk.ID] = &sk
-			app.Registry.Mu.Unlock()
 
 			return map[string]any{"ok": true}, nil
 		},

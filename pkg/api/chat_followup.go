@@ -214,10 +214,17 @@ func (h *ChatHandler) prepareWakeHarness(sessionID string, seed wakeSeed) *chat.
 	hCopy.SeedDelegatedTasks(h.delegatedTasksFor(sessionID))
 	isAdmin, _ := h.lastSubmitterAdmin.Load(sessionID)
 	admin, _ := isAdmin.(bool)
+	owner, _ := h.lastSubmitterOwner.Load(sessionID)
+	ownerID, _ := owner.(string)
+	if ownerID == "" && h.Store != nil {
+		if session := h.Store.Get(sessionID); session != nil {
+			ownerID = session.GetOwnerID()
+		}
+	}
 	hCopy.Delegate = func(prompt string, maxTurnsCap int) (string, error) {
 		id, err := h.submitChatTask(
 			[]schemas.StepInput{{ID: "s1", Task: prompt, SubmitterIsAdmin: admin, MaxTurnsCap: maxTurnsCap}},
-			sessionID)
+			sessionID, ownerID)
 		if err == nil {
 			h.noteDelegatedTask(sessionID, id)
 		}

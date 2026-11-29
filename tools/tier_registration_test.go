@@ -3,6 +3,7 @@ package tools
 import (
 	"path/filepath"
 	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/mark3labs/mcp-go/server"
@@ -92,6 +93,33 @@ func TestRegisterTier1_HasSubmitDecision(t *testing.T) {
 
 	if _, ok := s.ListTools()["orchestrator_submit_decision"]; !ok {
 		t.Errorf("expected orchestrator_submit_decision to be present on the public tier (F26 design) -- if this changed intentionally, update this test")
+	}
+}
+
+// Regression: docs/audit/unwired-code-register.md §O52 — the host sees the MCP
+// description, not the engine comments. It must distinguish the two fulfill
+// payloads and the non-fulfillable DAG-surgery kind before sending an answer.
+func TestRegisterTier1_SubmitDecisionDocumentsDelegationKinds(t *testing.T) {
+	s := server.NewMCPServer("test-public", "0.0.0")
+	app := newTestApp(t)
+	RegisterTier1(s, app)
+
+	tool, ok := s.ListTools()["orchestrator_submit_decision"]
+	if !ok {
+		t.Fatal("orchestrator_submit_decision is not registered")
+	}
+	for _, want := range []string{
+		"context.kind",
+		"external_subagent",
+		"SubagentOutput",
+		"plan",
+		`{"steps":[`,
+		"dag_surgery",
+		"not fulfillable",
+	} {
+		if !strings.Contains(tool.Tool.Description, want) {
+			t.Errorf("submit_decision description does not document %q: %s", want, tool.Tool.Description)
+		}
 	}
 }
 

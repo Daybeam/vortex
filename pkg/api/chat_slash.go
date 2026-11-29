@@ -30,8 +30,8 @@ import (
 // to delegate directly, a slash command skips the chat agent's discovery
 // turn entirely — saving latency, tokens, and avoiding the failure mode
 // where the LLM picks the wrong tool. The /delegate command is the
-// "invoke passthrough": it calls Harness.Delegate which submits to the
-// orchestrator scheduler (full MCP access) without any chat-LLM inference.
+// "invoke passthrough": it submits to the orchestrator scheduler with the
+// caller's stable owner, without any chat-LLM inference.
 //
 // This lives in the handler layer (not ChatHarness) to preserve the
 // harness's peelability — ChatHarness stays a pure LLM loop with no
@@ -159,7 +159,7 @@ func toggleMember(list []string, name string, add bool) []string {
 }
 
 // cmdDecision handles "/decision <task_id> <decision_id> <choice> [output]".
-func (h *ChatHandler) cmdDecision(arg string) (bool, string) {
+func (h *ChatHandler) cmdDecision(arg string, taskCtx context.Context) (bool, string) {
 	args := strings.Fields(arg)
 	if len(args) < 3 {
 		return true, "Usage: /decision <task_id> <decision_id> <choice> [output_json]\n" +
@@ -170,6 +170,9 @@ func (h *ChatHandler) cmdDecision(arg string) (bool, string) {
 		return true, "Error: scheduler not available."
 	}
 	taskID, decisionID, choice := args[0], args[1], args[2]
+	if tools.DenyIfNotOwner(taskCtx, h.App, taskID) {
+		return true, fmt.Sprintf("Task %q not found.", taskID)
+	}
 	output := ""
 	if len(args) > 3 {
 		output = strings.Join(args[3:], " ")
@@ -202,7 +205,7 @@ func (h *ChatHandler) cmdDecision(arg string) (bool, string) {
 }
 
 // cmdApprove handles "/approve <task_id> <decision_id>" — submits "retry".
-func (h *ChatHandler) cmdApprove(arg string) (bool, string) {
+func (h *ChatHandler) cmdApprove(arg string, taskCtx context.Context) (bool, string) {
 	args := strings.Fields(arg)
 	if len(args) < 2 {
 		return true, "Usage: /approve <task_id> <decision_id>\n" +
@@ -212,6 +215,9 @@ func (h *ChatHandler) cmdApprove(arg string) (bool, string) {
 		return true, "Error: scheduler not available."
 	}
 	taskID, decisionID := args[0], args[1]
+	if tools.DenyIfNotOwner(taskCtx, h.App, taskID) {
+		return true, fmt.Sprintf("Task %q not found.", taskID)
+	}
 	if h.humanApprovalDecisionDenied(taskID, decisionID) {
 		return true, "Denied: human_approval_required decisions may only be approved in the web UI, not via Telegram /approve."
 	}
@@ -219,6 +225,18 @@ func (h *ChatHandler) cmdApprove(arg string) (bool, string) {
 		return true, fmt.Sprintf("Approve failed: %v", err)
 	}
 	return true, fmt.Sprintf("✅ Approved: task=%s decision=%s (choice=retry)", taskID, decisionID)
+}
+
+func (h *ChatHandler) visibleTaskGraphs(ctx context.Context) []map[string]any {
+	graphs := h.App.Scheduler.ListGraphs()
+	visible := make([]map[string]any, 0, len(graphs))
+	for _, graph := range graphs {
+		taskID, _ := graph["task_id"].(string)
+		if tools.CheckTaskOwnership(ctx, h.App.Scheduler.GetTaskOwner(taskID)) {
+			visible = append(visible, graph)
+		}
+	}
+	return visible
 }
 
 func (h *ChatHandler) handleSlashCommand(content string, session *chat.ChatSession, sessionID string, userTier string) (handled bool, response string) {
@@ -238,6 +256,12 @@ func (h *ChatHandler) handleSlashCommandForOwner(content string, session *chat.C
 	if IsAdminCommand(cmd) && userTier != TierAdmin {
 		return true, "🚫 This command requires admin access. Your tier: " + userTier
 	}
+	taskTier := userTier
+	if taskTier == "" {
+		taskTier = tools.EffectiveTier(context.Background(), h.App)
+	}
+	taskCtx := context.WithValue(context.Background(), tools.AuthTierKey, taskTier)
+	taskCtx = context.WithValue(taskCtx, tools.AuthOwnerKey, callerOwner)
 
 	switch cmd {
 	case "/help":
@@ -257,10 +281,25 @@ func (h *ChatHandler) handleSlashCommandForOwner(content string, session *chat.C
 		if arg == "" {
 			return true, "Usage: /delegate <prompt>\nExample: /delegate analyze the data in outputs/report.json and summarize key findings"
 		}
-		if h.Harness.Delegate == nil {
+		if h.Harness == nil {
 			return true, "Error: delegate is not configured in this session."
 		}
-		taskID, err := h.Harness.Delegate(arg, h.Harness.SubAgentBudgetCap())
+		var taskID string
+		var err error
+		if h.App != nil && h.App.Scheduler != nil {
+			taskID, err = h.submitChatTask([]schemas.StepInput{{
+				ID: "s1", Task: arg, SubmitterIsAdmin: taskTier == tools.TierAdmin,
+				MaxTurnsCap: h.Harness.SubAgentBudgetCap(),
+			}}, sessionID, callerOwner)
+			if err == nil {
+				h.noteDelegatedTask(sessionID, taskID)
+			}
+		} else {
+			if h.Harness.Delegate == nil {
+				return true, "Error: delegate is not configured in this session."
+			}
+			taskID, err = h.Harness.Delegate(arg, h.Harness.SubAgentBudgetCap())
+		}
 		if err != nil {
 			return true, fmt.Sprintf("Delegate failed: %v", err)
 		}
@@ -341,8 +380,8 @@ func (h *ChatHandler) handleSlashCommandForOwner(content string, session *chat.C
 			return true, "Error: scheduler not available."
 		}
 		if arg == "" {
-			// List all tasks with pending decisions.
-			graphs := h.App.Scheduler.ListGraphs()
+			// List only tasks with pending decisions that the caller may access.
+			graphs := h.visibleTaskGraphs(taskCtx)
 			var lines []string
 			for _, g := range graphs {
 				// Do NOT filter on graph status == "blocked": addDecision
@@ -372,6 +411,9 @@ func (h *ChatHandler) handleSlashCommandForOwner(content string, session *chat.C
 			return true, fmt.Sprintf("Pending decisions (%d):\n%s", len(lines), strings.Join(lines, "\n"))
 		}
 		// Show pending decisions for a specific task.
+		if tools.DenyIfNotOwner(taskCtx, h.App, arg) {
+			return true, fmt.Sprintf("Task %q not found.", arg)
+		}
 		status, ok := h.App.Scheduler.GetStatus(arg, "full")
 		if !ok {
 			return true, fmt.Sprintf("Task %q not found.", arg)
@@ -391,10 +433,10 @@ func (h *ChatHandler) handleSlashCommandForOwner(content string, session *chat.C
 		return true, fmt.Sprintf("Pending decisions for task %s (%d):\n%s", arg, len(decisions), strings.Join(lines, "\n"))
 
 	case "/decision":
-		return h.cmdDecision(arg)
+		return h.cmdDecision(arg, taskCtx)
 
 	case "/approve":
-		return h.cmdApprove(arg)
+		return h.cmdApprove(arg, taskCtx)
 
 	case "/role":
 		return h.handleRoleCommand(arg, session)
@@ -403,7 +445,7 @@ func (h *ChatHandler) handleSlashCommandForOwner(content string, session *chat.C
 		if h.App == nil || h.App.Scheduler == nil {
 			return true, "Error: scheduler not available."
 		}
-		return true, formatTasksList(h.App.Scheduler.ListGraphs())
+		return true, formatTasksList(h.visibleTaskGraphs(taskCtx))
 
 	case "/status":
 		if arg == "" {
@@ -411,6 +453,9 @@ func (h *ChatHandler) handleSlashCommandForOwner(content string, session *chat.C
 		}
 		if h.App == nil || h.App.Scheduler == nil {
 			return true, "Error: scheduler not available."
+		}
+		if tools.DenyIfNotOwner(taskCtx, h.App, arg) {
+			return true, fmt.Sprintf("Task %q not found.", arg)
 		}
 		status, ok := h.App.Scheduler.GetStatus(arg, "summary")
 		if !ok {
@@ -434,6 +479,9 @@ func (h *ChatHandler) handleSlashCommandForOwner(content string, session *chat.C
 	case "/logs":
 		if arg == "" {
 			return true, "Usage: /logs <task_id>"
+		}
+		if h.App != nil && h.App.Scheduler != nil && tools.DenyIfNotOwner(taskCtx, h.App, arg) {
+			return true, fmt.Sprintf("Task %q not found.", arg)
 		}
 		return true, h.handleTaskLogTrace(arg, "Logs")
 

@@ -80,33 +80,59 @@ func compileRegexCache(pattern string) (*regexp.Regexp, error) {
 	return actual.(*regexp.Regexp), nil
 }
 
-// runCriticAudit runs a single VerifierModel audit pass on the given content.
-// Returns (passed, critiqueText, failureType).
-func (s *DirectedEngine) runCriticAudit(ctx context.Context, graph *schemas.TaskGraph, step *schemas.Step, content string) (bool, string, schemas.VerificationFailureType) {
-	auditPrompt := fmt.Sprintf(`You are a strict security and correctness auditor.
+// Spawn wraps unstructured model text as {"raw": ...}; auditing the whole map
+// makes even a valid PASS response fail its prefix check.
+func semanticAuditOutputText(result map[string]any) string {
+	if raw, ok := result["raw"].(string); ok {
+		return raw
+	}
+	return fmt.Sprintf("%v", result)
+}
+
+// buildCriticAuditPrompt constructs the critic audit prompt string.
+// Extracted from runCriticAudit for testability — allows verifying that
+// Charter injection works without needing a full Spawner setup.
+func buildCriticAuditPrompt(graph *schemas.TaskGraph, step *schemas.Step, content string) string {
+	charterSection := ""
+	if graph.Charter != nil {
+		if ct := graph.Charter.CharterPrompt(MaxCharterChars); ct != "" {
+			charterSection = fmt.Sprintf("\nTASK CHARTER (invariants the output must not violate):\n%s\n", ct)
+		}
+	}
+	return fmt.Sprintf(`You are a strict security and correctness auditor.
 Evaluate if the following agent output successfully satisfies the criteria for task: "%s".
 
 CRITERIA / EXIT CRITERIA:
 %s
-
+%s
 AGENT OUTPUT:
 %s
 
 Respond ONLY with 'PASS' or 'FAIL: <category>: <reason>'.
-Categories: TIMEOUT, PERMISSION, CONFLICT, LOGIC, SCHEMA`, step.Task, step.ExitCriteria, content)
+Categories: TIMEOUT, PERMISSION, CONFLICT, LOGIC, SCHEMA`, step.Task, step.ExitCriteria, charterSection, content)
+}
+
+// runCriticAudit runs a single VerifierModel audit pass on the given content.
+// Returns (passed, critiqueText, failureType).
+func (s *DirectedEngine) runCriticAudit(ctx context.Context, graph *schemas.TaskGraph, step *schemas.Step, content string) (bool, string, schemas.VerificationFailureType) {
+	auditPrompt := buildCriticAuditPrompt(graph, step, content)
 
 	auditRes, err := s.spawner.Spawn(ctx, &SpawnRequest{
-		TaskID:      graph.TaskID,
-		StepID:      step.ID + "_critic",
-		RoleID:      "auditor",
-		Task:        auditPrompt,
-		RoutingMode: schemas.RoutingModeLegacy,
-		Hub:         NewContextHub(s.registry, graph, s.expStore),
+		TaskID:           graph.TaskID,
+		StepID:           step.ID + "_critic",
+		RoleID:           "auditor",
+		ProviderOverride: step.VerifierProvider,
+		ModelOverride:    step.VerifierModel,
+		SubmitterIsAdmin: graph.SubmitterIsAdmin,
+		OwnerID:          graph.OwnerID,
+		Task:             auditPrompt,
+		RoutingMode:      schemas.RoutingModeLegacy,
+		Hub:              NewContextHub(s.registry, graph, s.expStore),
 	})
 	if err != nil {
 		return false, fmt.Sprintf("critic error: %v", err), schemas.FailureLogicError
 	}
-	auditText := fmt.Sprintf("%v", auditRes.Output.Result)
+	auditText := semanticAuditOutputText(auditRes.Output.Result)
 	upperText := strings.ToUpper(auditText)
 	if strings.HasPrefix(upperText, "PASS") {
 		return true, "", schemas.FailureNone
@@ -300,13 +326,13 @@ func (s *DirectedEngine) verifyExitCriteria(ctx context.Context, graph *schemas.
 			"matched":  checkOK,
 		})
 
-		if checkOK && step.VerifierModel == "" {
+		if checkOK && !step.RequireAudit && step.VerifierModel == "" {
 			return true, "", schemas.FailureNone
 		}
-		if !checkOK && step.VerifierModel == "" {
+		if !checkOK && !step.RequireAudit && step.VerifierModel == "" {
 			return false, checkErr, schemas.FailureLogicError
 		}
-		// VerifierModel set: defer final decision to LLM below.
+		// Audit requested: defer final decision to the semantic verifier below.
 	}
 
 	// Case 2.5: Structured Deterministic Checks (ADDED 2026-09-13)
@@ -336,7 +362,7 @@ func (s *DirectedEngine) verifyExitCriteria(ctx context.Context, graph *schemas.
 	}
 
 	// Case 3: Semantic Audit with Verifier Model (Relay Model)
-	if step.VerifierModel != "" {
+	if step.RequireAudit || step.VerifierModel != "" {
 		// Cross-Family Debate (ADDED 2026-09-14): when EnableDebate is true,
 		// run the Proposer→Critic→Synthesizer loop instead of a single audit.
 		// See docs/completed/2026-09-14/CROSS_FAMILY_DEBATE_DESIGN.md
@@ -381,17 +407,21 @@ Respond ONLY with 'PASS' or 'FAIL: <category>: <reason>'.
 Categories: TIMEOUT, PERMISSION, CONFLICT, LOGIC, SCHEMA`, step.Task, step.ExitCriteria, content, dynamicRules)
 
 		auditRes, err := s.spawner.Spawn(ctx, &SpawnRequest{
-			TaskID:      graph.TaskID,
-			StepID:      step.ID + "_audit",
-			RoleID:      "auditor",
-			Task:        auditPrompt,
-			RoutingMode: schemas.RoutingModeLegacy,
-			Hub:         NewContextHub(s.registry, graph, s.expStore),
+			TaskID:           graph.TaskID,
+			StepID:           step.ID + "_audit",
+			RoleID:           "auditor",
+			ProviderOverride: step.VerifierProvider,
+			ModelOverride:    step.VerifierModel,
+			SubmitterIsAdmin: graph.SubmitterIsAdmin,
+			OwnerID:          graph.OwnerID,
+			Task:             auditPrompt,
+			RoutingMode:      schemas.RoutingModeLegacy,
+			Hub:              NewContextHub(s.registry, graph, s.expStore),
 		})
 		if err == nil {
-			auditText := fmt.Sprintf("%v", auditRes.Output.Result)
-			upperText := strings.ToUpper(auditText)
-			if strings.HasPrefix(upperText, "PASS") {
+			auditText := semanticAuditOutputText(auditRes.Output.Result)
+			upperText := strings.ToUpper(strings.TrimSpace(auditText))
+			if upperText == "PASS" || strings.HasPrefix(upperText, "PASS ") || strings.HasPrefix(upperText, "PASS\n") {
 				return true, "", schemas.FailureNone
 			}
 
@@ -409,6 +439,10 @@ Categories: TIMEOUT, PERMISSION, CONFLICT, LOGIC, SCHEMA`, step.Task, step.ExitC
 
 			return false, auditText, failType
 		}
+		s.logger.Log("EventAutoAuditError", graph.TaskID, step.ID, map[string]any{
+			"error": err.Error(),
+		})
+		return false, fmt.Sprintf("audit spawn failed: %v", err), schemas.FailureLogicError
 	}
 
 	// Case 4: JSON validation — the meaning of "json" is in verifyJSONCriterion.
@@ -474,7 +508,8 @@ func (s *DirectedEngine) generateDynamicRubrics(ctx context.Context, graph *sche
 		SubmitterIsAdmin: graph.SubmitterIsAdmin, // inherit, do not default (2026-10-26)
 		OwnerID:          graph.OwnerID,          // inherit, do not default (2026-10-27 OAUTH §8.1)
 		Task:             prompt,
-		ProviderOverride: step.VerifierModel,
+		ProviderOverride: step.VerifierProvider,
+		ModelOverride:    step.VerifierModel,
 		Isolation:        true,
 	})
 	if err != nil {

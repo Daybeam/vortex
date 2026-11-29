@@ -115,22 +115,14 @@ func (h *ChatHandler) forwardTaskProgress(ev obs.AgentEvent) {
 		return
 	}
 
-	// Resolve the owning chat session. Same lookup as the completion callback:
-	// the task graph carries SessionID, and only chat-submitted tasks have one
-	// (plain MCP callers get no progress events, which is correct — there is no
-	// session to inject into).
-	statusData, ok := h.App.Scheduler.GetStatus(taskID, "full")
-	if !ok || statusData == nil {
+	// Resolve the owning chat session through the same owner guard used by
+	// terminal and decision callbacks; a caller-supplied session id is not proof
+	// that the task may write into that conversation.
+	ref := h.resolveSessionForTask(taskID)
+	if ref.session == nil {
 		return
 	}
-	sessionID, _ := statusData["session_id"].(string)
-	if sessionID == "" {
-		return
-	}
-	session := h.Store.Get(sessionID)
-	if session == nil {
-		return
-	}
+	session := ref.session
 
 	session.AddEvent(chat.ChatEvent{
 		Type: "progress",

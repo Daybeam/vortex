@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -39,13 +40,14 @@ type MemorySegment struct {
 // SegmentManager manages topic segments for chat memory.
 // It is thread-safe and persists sealed segments to a JSONL file.
 type SegmentManager struct {
-	mu           sync.RWMutex
-	active       map[string]*MemorySegment // taskScope -> active segment
-	sealedPath   string
-	sealed       []MemorySegment
-	segmentLinks map[string][]string
-	summarizer   func(*MemorySegment) string
-	embedClient  EmbeddingClient
+	mu             sync.RWMutex
+	active         map[string]*MemorySegment // taskScope -> active segment
+	sealedPath     string
+	sealed         []MemorySegment
+	segmentLinks   map[string][]string
+	summarizer     func(*MemorySegment) string
+	embedClient    EmbeddingClient
+	segmentCounter atomic.Int64
 }
 
 func NewSegmentManager(sealedPath string) *SegmentManager {
@@ -141,7 +143,7 @@ func (m *SegmentManager) openSegmentLocked(taskScope string, first MemoryItem) *
 		title = truncateStr(first.Summary, segmentSummaryMaxChars)
 	}
 	return &MemorySegment{
-		SegmentID:  fmt.Sprintf("seg_%s_%d", taskScope, time.Now().UnixNano()),
+		SegmentID:  fmt.Sprintf("seg_%s_%d", taskScope, m.segmentCounter.Add(1)),
 		SourceType: "chat",
 		TaskScope:  taskScope,
 		TopicTitle: title,

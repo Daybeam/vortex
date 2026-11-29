@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strings"
 
 	"github.com/daybeam/vortex/config"
@@ -134,42 +132,15 @@ func (h *APIHandler) UpdateSkillHandler(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	if err := validateConfigAssetID(sk.ID); err != nil {
+	if err := config.ValidateAssetID(sk.ID); err != nil {
 		http.Error(w, "Skill "+err.Error(), http.StatusBadRequest)
 		return
-	}
-
-	value, err := json.Marshal(sk)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	h.App.Registry.Mu.RLock()
-	_, exists := h.App.Registry.Skills[sk.ID]
-	h.App.Registry.Mu.RUnlock()
-	op := config.OpAdd
-	if exists {
-		op = config.OpReplace
 	}
 	actor := tools.CallerOwnerID(r.Context())
 	if actor == "" {
 		actor = "api_user"
 	}
-	ops := []config.PatchOp{{Op: op, Path: "/skills/" + sk.ID, Value: json.RawMessage(value)}}
-	if err := h.App.Registry.CommitOps(ops, actor, ""); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-
-	// Keep the externally editable runtime sidecar, but only after the durable
-	// registry commit succeeds. O24-4: direct os.WriteFile bypassed WAL/restart
-	// durability; the exported config writer retains atomic replacement here.
-	sidecar, err := json.MarshalIndent(sk, "", "  ")
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	if err := h.writeConfigAssetSidecar("skills", sk.ID, sidecar); err != nil {
+	if err := h.App.Registry.CommitWorkspaceAsset("skills", sk.ID, sk, "", actor, ""); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -290,76 +261,21 @@ func (h *APIHandler) UpdateSOPHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	if err := validateConfigAssetID(sop.ID); err != nil {
+	if err := config.ValidateAssetID(sop.ID); err != nil {
 		http.Error(w, "SOP "+err.Error(), http.StatusBadRequest)
 		return
-	}
-
-	value, err := json.Marshal(sop)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	h.App.Registry.Mu.RLock()
-	_, exists := h.App.Registry.SOPs[sop.ID]
-	h.App.Registry.Mu.RUnlock()
-	op := config.OpAdd
-	if exists {
-		op = config.OpReplace
 	}
 	actor := tools.CallerOwnerID(r.Context())
 	if actor == "" {
 		actor = "api_user"
 	}
-	ops := []config.PatchOp{{Op: op, Path: "/sops/" + sop.ID, Value: json.RawMessage(value)}}
-	if err := h.App.Registry.CommitOps(ops, actor, ""); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-
-	// SOPManager and split-layout users consume workspace/sops/<id>.json. Keep
-	// that sidecar atomically after the durable registry commit (O24-4).
-	sidecar, err := json.MarshalIndent(sop, "", "  ")
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	if err := h.writeConfigAssetSidecar("sops", sop.ID, sidecar); err != nil {
+	if err := h.App.Registry.CommitWorkspaceAsset("sops", sop.ID, sop, "", actor, ""); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]bool{"ok": true})
-}
-
-// validateConfigAssetID accepts one portable filename/JSON-Pointer component.
-// filepath.Base is not validation: on its own it accepts traversal and map keys
-// that do not match the sidecar filename. O24-4 requires rejection before write.
-func validateConfigAssetID(id string) error {
-	if id == "" {
-		return fmt.Errorf("ID is required")
-	}
-	for i := 0; i < len(id); i++ {
-		c := id[i]
-		isAlphaNum := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
-		if isAlphaNum || c == '_' || c == '-' || (i > 0 && c == '.') {
-			continue
-		}
-		return fmt.Errorf("ID %q must be a single component using letters, digits, '_', '-' or '.'", id)
-	}
-	return nil
-}
-
-func (h *APIHandler) writeConfigAssetSidecar(section, id string, data []byte) error {
-	dir := filepath.Join(config.ConfigDir(h.App.Registry.GetConfigPath()), "workspace", section)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return fmt.Errorf("create %s directory: %w", section, err)
-	}
-	if err := config.WriteConfigFileAtomic(filepath.Join(dir, id+".json"), data, 0644); err != nil {
-		return fmt.Errorf("write %s sidecar: %w", section, err)
-	}
-	return nil
 }
 
 // UpdateSystemHandler handles /api/config/update-system (POST).

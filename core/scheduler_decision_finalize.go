@@ -87,14 +87,45 @@ func (s *DirectedEngine) finalize(graph *schemas.TaskGraph) {
 	resultSummary, outputFileList := snapshotOutputData(graph)
 
 	s.Mu.Unlock()
+	s.completeTerminalFinalization(graph, finalStatus, conf, resultSummary, outputFileList)
+}
+
+// finalizeForcedFailureLocked finishes a graph whose status was forced to
+// failed by a decision. It must be called with s.Mu held and releases it.
+func (s *DirectedEngine) finalizeForcedFailureLocked(graph *schemas.TaskGraph) {
+	if graph.Status != schemas.GraphFailed || len(graph.PendingDecisions) > 0 {
+		s.Mu.Unlock()
+		return
+	}
+	done, ok := s.doneChans[graph.TaskID]
+	if !ok {
+		done = make(chan struct{})
+		s.doneChans[graph.TaskID] = done
+	}
+	select {
+	case <-done:
+	default:
+		close(done)
+	}
+
+	conf := graph.ComputeConfidence()
+	graph.OverallConfidence = &conf
+	now := time.Now()
+	graph.CompletedAt = &now
+	resultSummary, outputFileList := snapshotOutputData(graph)
+	s.Mu.Unlock()
+
+	s.completeTerminalFinalization(graph, schemas.GraphFailed, conf, resultSummary, outputFileList)
+}
+
+func (s *DirectedEngine) completeTerminalFinalization(
+	graph *schemas.TaskGraph, finalStatus schemas.GraphStatus, conf float64,
+	resultSummary string, outputFileList []map[string]any,
+) {
 	s.setGraphStatus(graph, finalStatus)
 
 	s.persistGraph(graph)
 
-	// Publish graph-level terminal event for consumers.
-	// C5DD: drive this from finalStatus, not from allOK — a graph parked on a
-	// pending decision must not announce task_completed just because every
-	// step it currently has is non-failed.
 	if finalStatus == schemas.GraphCompleted || finalStatus == schemas.GraphCompletedWithSkips {
 		payload := map[string]any{"confidence": conf}
 		if resultSummary != "" {
@@ -105,40 +136,36 @@ func (s *DirectedEngine) finalize(graph *schemas.TaskGraph) {
 		}
 		s.publishEvent(graph.TaskID, "", obs.EventTaskCompleted, payload)
 	} else {
-		s.publishEvent(graph.TaskID, "", obs.EventTaskFailed, map[string]any{"confidence": conf})
+		payload := map[string]any{"confidence": conf}
+		if graph.FailureClass != "" {
+			payload["failure_class"] = graph.FailureClass
+		}
+		if graph.RootCause != "" {
+			payload["root_cause"] = graph.RootCause
+		}
+		s.publishEvent(graph.TaskID, "", obs.EventTaskFailed, payload)
 	}
 
-	// Notify waiters
 	s.broadcastDone(graph.TaskID)
 
-	// P2 (2026-10-18): clear sanitizer vault for this task to prevent
-	// unbounded memory growth and enforce ephemeral secret scope.
 	if s.spawner != nil && s.spawner.ClearSanitizer != nil {
 		s.spawner.ClearSanitizer(graph.TaskID)
 	}
 
-	// audit HIGH (2026-10-28): clear EffectTracker to prevent unbounded
-	// memory growth — effectTrackers sync.Map had LoadOrStore but no Delete.
 	if s.spawner != nil {
 		s.spawner.ClearEffectTracker(graph.TaskID)
 	}
-	// audit MEDIUM (2026-10-28): clear lastPersistAt for this task.
 	s.lastPersistAt.Delete(graph.TaskID)
 
-	// Write manifest
 	outDir := filepath.Join(s.outputBase, graph.TaskID)
-	if err := os.MkdirAll(outDir, 0755); err != nil { // audit L-3.1: log MkdirAll failure
+	if err := os.MkdirAll(outDir, 0755); err != nil {
 		log.Printf("WARN: finalizeDecision: failed to create output dir %s: %v", outDir, err)
 	}
-	// Q2-2 (register O33): this is the second writer of manifest.json — it marshals
-	// graph.ToStatusDict(), not the graph — so it needs the same compare-before-write
-	// as persistGraph. Without it, a loser finalizing a decision would overwrite the
-	// holder's manifest with its own view of the steps.
 	if !s.holdsFence(graph.TaskID) {
 		s.recordFenceLoss(graph.TaskID)
 	} else {
 		manifest := graph.ToStatusDict()
-		if data, err := json.Marshal(manifest); err == nil { // P-1.8: compact marshal on hot path
+		if data, err := json.Marshal(manifest); err == nil {
 			if werr := os.WriteFile(filepath.Join(outDir, "manifest.json"), data, 0644); werr != nil {
 				log.Printf("WARN: finalizeDecision: failed to write manifest.json for task %s: %v", graph.TaskID, werr)
 			}
@@ -153,14 +180,9 @@ func (s *DirectedEngine) finalize(graph *schemas.TaskGraph) {
 		"output_files": len(graph.OutputFiles),
 	})
 
-	// Reflect — extract experience records
-	s.goBackground(func() { s.reflect(graph) }) // audit H6: use goBackground so Stop() drains
-
-	// Delivery (Step 6 of PROJECT_MAP.md)
-	s.goBackground(func() { s.deliverArtifacts(graph) }) // audit H6: use goBackground so Stop() drains
-
-	// Notification dispatch (webhook routing)
-	s.goBackground(func() { s.dispatchNotifications(graph, event) }) // audit H6: use goBackground so Stop() drains
+	s.goBackground(func() { s.reflect(graph) })
+	s.goBackground(func() { s.deliverArtifacts(graph) })
+	s.goBackground(func() { s.dispatchNotifications(graph, event) })
 }
 
 // snapshotOutputData extracts the result summary and output file list from

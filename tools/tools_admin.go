@@ -57,7 +57,7 @@ func registerAdminTools(s *server.MCPServer, app *App) {
 	// Subsystem Invocation
 	// RESTORED (2026-07-26): orchestrator_invoke was silently dropped during an
 	// upstream merge. This tool is critical for direct subsystem interaction.
-	app.register(s, mcp.NewTool("orchestrator_invoke",
+	app.registerTier2(s, mcp.NewTool("orchestrator_invoke",
 		mcp.WithDescription("[Admin] Directly invoke an atomic action in a specific subsystem. Use this for single-step administrative tasks. For complex workflows, use orchestrator_submit_task."),
 		mcp.WithString("subsystem", mcp.Required(), mcp.Description("Target subsystem: config|jit|admin|schedule|exp|intel|proxy")),
 		mcp.WithString("action", mcp.Required(), mcp.Description("Specific action within the subsystem")),
@@ -93,7 +93,7 @@ func registerAdminTools(s *server.MCPServer, app *App) {
 	})
 
 	// Deployment Pipeline
-	app.register(s, mcp.NewTool("orchestrator_admin_deploy",
+	app.registerTier2(s, mcp.NewTool("orchestrator_admin_deploy",
 		mcp.WithDescription("[Admin] Robustly deploy/write a file to disk. Supports direct write or chunked upload."),
 		mcp.WithString("action", mcp.Required(), mcp.Description("Action: 'write', 'init', 'push', 'commit'")),
 		mcp.WithString("path", mcp.Description("Target path (required for write/init)")),
@@ -122,7 +122,7 @@ func registerAdminTools(s *server.MCPServer, app *App) {
 	})
 
 	// Task Management
-	app.register(s, mcp.NewTool("orchestrator_cancel_task",
+	app.registerTier2(s, mcp.NewTool("orchestrator_cancel_task",
 		mcp.WithDescription("[Admin] Cancel a running task."),
 		mcp.WithString("task_id", mcp.Required()),
 	), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -136,7 +136,7 @@ func registerAdminTools(s *server.MCPServer, app *App) {
 
 	// Time Travel & Fork (ADDED 2026-09-14): fork a task from a historical step.
 	// See docs/completed/2026-09-14/TIME_TRAVEL_AND_OBSERVABILITY_DESIGN.md
-	app.register(s, mcp.NewTool("orchestrator_fork_task",
+	app.registerTier2(s, mcp.NewTool("orchestrator_fork_task",
 		mcp.WithDescription("[Admin] Fork a new task from a historical step checkpoint. The new task inherits completed steps up to the target step and resets all downstream steps to pending."),
 		mcp.WithString("source_task_id", mcp.Required()),
 		mcp.WithString("target_step_id", mcp.Required()),

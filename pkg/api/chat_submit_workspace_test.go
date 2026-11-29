@@ -31,7 +31,7 @@ func TestSubmitChatTask_CarriesHarnessWorkspaceRoot(t *testing.T) {
 	id, err := h.submitChatTask([]schemas.StepInput{{
 		ID:   "s1",
 		Task: "Read report.md and write review_findings.json",
-	}}, "sess-d3")
+	}}, "sess-d3", "")
 	if err != nil {
 		t.Fatalf("submitChatTask: %v", err)
 	}
@@ -55,7 +55,7 @@ func TestSubmitChatTask_KeepsLegacyRootWhenUnconfigured(t *testing.T) {
 	id, err := h.submitChatTask([]schemas.StepInput{{
 		ID:   "s1",
 		Task: "Read report.md and write review_findings.json",
-	}}, "sess-legacy")
+	}}, "sess-legacy", "")
 	if err != nil {
 		t.Fatalf("submitChatTask: %v", err)
 	}

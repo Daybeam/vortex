@@ -24,7 +24,15 @@ func registerAdminSubsystem(app *App) {
 		Name:        "list_tasks",
 		Description: "List task graphs.",
 		Handler: func(ctx context.Context, app *App, args map[string]any) (any, error) {
-			return app.Scheduler.ListGraphs(), nil
+			graphs := app.Scheduler.ListGraphs()
+			visible := make([]map[string]any, 0, len(graphs))
+			for _, graph := range graphs {
+				taskID, _ := graph["task_id"].(string)
+				if CheckTaskOwnership(ctx, app.Scheduler.GetTaskOwner(taskID)) {
+					visible = append(visible, graph)
+				}
+			}
+			return visible, nil
 		},
 	}
 
@@ -34,6 +42,9 @@ func registerAdminSubsystem(app *App) {
 		Parameters:  map[string]any{"task_id": "string"},
 		Handler: func(ctx context.Context, app *App, args map[string]any) (any, error) {
 			id := strArg(args, "task_id")
+			if DenyIfNotOwner(ctx, app, id) {
+				return nil, fmt.Errorf("task not found")
+			}
 			return map[string]any{"ok": true}, app.Scheduler.Clear(id)
 		},
 	}
@@ -52,6 +63,9 @@ func registerAdminSubsystem(app *App) {
 		Parameters:  map[string]any{"task_id": "string"},
 		Handler: func(ctx context.Context, app *App, args map[string]any) (any, error) {
 			id := strArg(args, "task_id")
+			if DenyIfNotOwner(ctx, app, id) {
+				return nil, fmt.Errorf("task not found")
+			}
 			manifest, ok := app.Scheduler.GetManifest(id)
 			if !ok {
 				return nil, fmt.Errorf("not found")
@@ -67,6 +81,9 @@ func registerAdminSubsystem(app *App) {
 		Handler: func(ctx context.Context, app *App, args map[string]any) (any, error) {
 			tid := strArg(args, "task_id")
 			sid := strArg(args, "step_id")
+			if DenyIfNotOwner(ctx, app, tid) {
+				return nil, fmt.Errorf("task not found")
+			}
 			res := app.Scheduler.GetStepResult(tid, sid)
 			if res == nil {
 				return nil, fmt.Errorf("not found")
@@ -91,6 +108,9 @@ func registerAdminSubsystem(app *App) {
 			if tid == "" {
 				return nil, fmt.Errorf("'task_id' is required")
 			}
+			if DenyIfNotOwner(ctx, app, tid) {
+				return nil, fmt.Errorf("task not found")
+			}
 			return map[string]any{"ok": true}, app.Scheduler.PatchWorkspace(tid, data)
 		},
 	}
@@ -103,6 +123,9 @@ func registerAdminSubsystem(app *App) {
 		},
 		Handler: func(ctx context.Context, app *App, args map[string]any) (any, error) {
 			tid := strArg(args, "task_id")
+			if DenyIfNotOwner(ctx, app, tid) {
+				return nil, fmt.Errorf("task not found")
+			}
 			manifest, ok := app.Scheduler.GetManifest(tid)
 			if !ok {
 				return nil, fmt.Errorf("task %s not found", tid)

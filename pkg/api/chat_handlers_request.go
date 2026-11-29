@@ -129,6 +129,11 @@ func (h *ChatHandler) handleDirectTask(req ChatRequest, session *chat.ChatSessio
 		var submitID string
 		var err error
 		if req.InputDir != "" {
+			if err = h.validateSessionOwner(sessionID, req.OwnerID); err != nil {
+				session.AddEvent(chat.ChatEvent{Type: "tool_error", Data: err.Error(), Meta: map[string]any{"tool": "delegate_to_orchestrator"}})
+				session.AddEvent(chat.ChatEvent{Type: "error", Data: err.Error()})
+				return
+			}
 			wsRoot, _ := filepath.Abs(filepath.Join("outputs", "chat_sessions", sessionID))
 			submitID, err = h.App.Scheduler.SubmitWithSessionIR(
 				[]schemas.StepInput{{
@@ -138,7 +143,7 @@ func (h *ChatHandler) handleDirectTask(req ChatRequest, session *chat.ChatSessio
 					InputDir:         req.InputDir,
 					SubmitterIsAdmin: chatIsAdmin,
 				}},
-				nil, nil, nil, "", sessionID, wsRoot, 0, 0, req.CallerID,
+				nil, nil, nil, "", sessionID, wsRoot, 0, 0, req.OwnerID,
 			)
 		} else {
 			submitID, err = h.submitChatTask([]schemas.StepInput{{
@@ -146,7 +151,7 @@ func (h *ChatHandler) handleDirectTask(req ChatRequest, session *chat.ChatSessio
 				Task:             req.Content,
 				RoleID:           req.RoleID,
 				SubmitterIsAdmin: chatIsAdmin,
-			}}, sessionID)
+			}}, sessionID, req.OwnerID)
 		}
 		if err != nil {
 			session.AddEvent(chat.ChatEvent{Type: "tool_error", Data: err.Error(), Meta: map[string]any{"tool": "delegate_to_orchestrator"}})

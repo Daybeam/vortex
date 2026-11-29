@@ -27,7 +27,7 @@ type BudgetGate struct {
 	cfg       config.BudgetGateConfig
 	scheduler *DirectedEngine
 
-	mu        sync.Mutex
+	mu        sync.RWMutex
 	usage     map[string]int64 // task_id → cumulative token count
 	roleUsage map[string]int64 // role_id → cumulative token count
 	suspended map[string]bool  // task_id → already suspended (avoid double-suspend)
@@ -119,8 +119,8 @@ func (g *BudgetGate) OnStepCompleted(ev obs.AgentEvent) error {
 	}
 
 	g.mu.Lock()
+	defer g.mu.Unlock()
 	g.suspended[ev.TaskID] = true
-	g.mu.Unlock()
 
 	log.Printf("INFO budget_gate: task %s suspended (%s): task_usage=%d role_usage=%d role=%s",
 		ev.TaskID, reason, taskUsage, roleUsage, roleID)
@@ -141,22 +141,22 @@ func (g *BudgetGate) checkThreshold(taskUsage, roleUsage int64, roleID string) s
 
 // GetTaskUsage returns the cumulative token usage for a task. Thread-safe.
 func (g *BudgetGate) GetTaskUsage(taskID string) int64 {
-	g.mu.Lock()
-	defer g.mu.Unlock()
+	g.mu.RLock()
+	defer g.mu.RUnlock()
 	return g.usage[taskID]
 }
 
 // GetRoleUsage returns the cumulative token usage for a role. Thread-safe.
 func (g *BudgetGate) GetRoleUsage(roleID string) int64 {
-	g.mu.Lock()
-	defer g.mu.Unlock()
+	g.mu.RLock()
+	defer g.mu.RUnlock()
 	return g.roleUsage[roleID]
 }
 
 // IsSuspended returns true if the BudgetGate has suspended this task.
 func (g *BudgetGate) IsSuspended(taskID string) bool {
-	g.mu.Lock()
-	defer g.mu.Unlock()
+	g.mu.RLock()
+	defer g.mu.RUnlock()
 	return g.suspended[taskID]
 }
 

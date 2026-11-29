@@ -1,4 +1,4 @@
-//go:build !web && !dev && !desktop
+//go:build !web && !dev && !desktop && !android
 
 package main
 
@@ -40,14 +40,11 @@ import (
 )
 
 func resolveStartupPaths(configFlag string) (root, configPath, outputBase, tmpBase, logDir, expDir, schedulePath string) {
-	root = runenv.ResolveDataRoot(func() string {
-		exe, _ := os.Executable()
-		r := filepath.Dir(exe)
-		if _, err := os.Stat(filepath.Join(r, "config.json")); err != nil {
-			r, _ = os.Getwd()
-		}
-		return r
-	})
+	var err error
+	root, err = runenv.ResolveDataRoot()
+	if err != nil {
+		log.Fatalf("无法解析数据根：%v；请设置 VORTEX_ROOT 环境变量", err)
+	}
 
 	configPath = filepath.Join(root, "config.json")
 	if configFlag != "" {
@@ -487,7 +484,7 @@ func runHub(reg *config.Registry, logger *obs.Logger, root, outputBase, tmpBase,
 
 	// ── Schedule Manager ──────────────────────────────────────────────────
 	sm := core.NewScheduleManager(scheduler, es, ss, logger)
-	wireScheduleDelivery(sm, s.DB)
+	wireScheduleDelivery(sm, s.DB, s.TaskRegistry)
 	sm.SetLifecycleCtx(rootCtx)
 	sm.Start()
 	defer sm.Stop()
@@ -527,6 +524,7 @@ func runHub(reg *config.Registry, logger *obs.Logger, root, outputBase, tmpBase,
 		MemoryBankStore: mbStore,
 		DB:              s.DB,
 		CapProfile:      capProfileStore,
+		ScheduleHistory: s.ScheduleHistory,
 	}
 	app.InitArchive(outputBase)
 	defer app.StopArchive() // audit M12: stop pruning goroutine on shutdown
@@ -573,7 +571,7 @@ func runHub(reg *config.Registry, logger *obs.Logger, root, outputBase, tmpBase,
 		serveSSE(mcpServer, rootCancel) // audit L4: pass rootCancel so background goroutines stop on shutdown
 	case "acp":
 		fmt.Fprintln(os.Stderr, "[orchestrator] ACP transport mode (Agent Client Protocol over stdio)")
-		if err := acp.ServeACP(scheduler, os.Stdin, os.Stdout); err != nil {
+		if err := acp.ServeACPWithOptions(scheduler, os.Stdin, os.Stdout, acp.ServeACPOptions{Dialect: app.Registry.ACP.Dialect}); err != nil {
 			log.Printf("[acp] server error: %v", err)
 		}
 	default:

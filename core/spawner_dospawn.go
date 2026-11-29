@@ -29,7 +29,7 @@ turnLoop:
 		}
 
 		turnCtx := NewTurnIdempotencyContext()
-		attachments := s.resolveContextAttachments(ctx, req.TaskID, req.StepID)
+		attachments := appendUniqueAttachments(s.resolveContextAttachments(ctx, req.TaskID, req.StepID), st.vdaAttachments)
 		if len(attachments) > 0 {
 			imgTokens := (&PromptBudgetEnforcer{}).EstimateImageTokens(attachments)
 			s.logger.Log("EventImageTokensEstimated", req.TaskID, req.StepID, map[string]any{
@@ -37,7 +37,7 @@ turnLoop:
 			})
 		}
 
-		resp, currentPCfg, result, action, err := s.completeSpawnTurn(&ctx, req, prep.role, prep, st, attachments, turn, maxTurns)
+		resp, currentPCfg, result, action, err := s.completeSpawnTurn(&ctx, req, prep.role, prep, st, attachments, st.vdaAttachments, turn, maxTurns)
 		if result != nil {
 			return result, nil
 		}
@@ -49,6 +49,11 @@ turnLoop:
 		}
 
 		s.observeSpawnResponse(req, st, resp, currentPCfg)
+		st.usage.PromptTokens += resp.PromptTokens
+		st.usage.CompletionTokens += resp.CompletionTokens
+		st.usage.TotalTokens = st.usage.PromptTokens + st.usage.CompletionTokens
+		st.usage.CacheWriteTokens += resp.CacheWriteTokens
+		st.usage.CacheReadTokens += resp.CacheReadTokens
 		turnDecisionID := s.captureSpawnDecision(ctx, req, st, resp, turn)
 		if result, skip := s.handleSpawnHeartbeat(ctx, req, st, resp, prep.role.BaseCapability, turn); result != nil || skip {
 			if result != nil {
@@ -77,6 +82,7 @@ turnLoop:
 				consecutiveParseFailures: st.consecutiveParseFailures,
 				zeroEffectNudged:         st.zeroEffectNudged, midAbandonNudged: st.midAbandonNudged,
 				userBlocks: st.userBlocks, trace: st.trace,
+				usage: st.usage,
 			}
 			out := s.completeTurn(ctx, req, prep.role, resp, turnState, turn, maxTurns, turnDecisionID,
 				st.effectiveProviderID, st.effectiveModelID, st.decisionIDs, st.statesVisited, maxConsecutiveParseFailures)

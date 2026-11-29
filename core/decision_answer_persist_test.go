@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/daybeam/vortex/config"
+	"github.com/daybeam/vortex/core/obs"
 	"github.com/daybeam/vortex/core/sieve"
 	"github.com/daybeam/vortex/schemas"
 	"github.com/daybeam/vortex/store"
@@ -168,5 +169,121 @@ func TestSubmitDecision_AnswerRemovesThePendingDecisionDurably(t *testing.T) {
 	s1, _ := steps["s1"].(map[string]any)
 	if s1["status"] != string(schemas.StepSkipped) {
 		t.Fatalf("durable step status = %v, want %q", s1["status"], schemas.StepSkipped)
+	}
+}
+
+// Regression for the F9/E8 explicit-abort defect (2026-11-29): abort changed
+// GraphFailed but skipped terminal finalization, so waiters and event consumers
+// never observed task_failed and the final manifest/cleanup/notification path
+// did not run. Both the multi-step and smart-routed decision entry points must
+// finish exactly once without inventing terminal statuses for dependent steps.
+func TestSubmitDecision_AbortFinalizesTerminalStateOnce(t *testing.T) {
+	for _, smartRouted := range []bool{false, true} {
+		name := "multi_step"
+		if smartRouted {
+			name = "smart_routed"
+		}
+		t.Run(name, func(t *testing.T) {
+			s, outputBase := newAnswerTestEngine(t)
+			taskID := "abort_terminal_" + name
+			graph := newBlockedGraph(taskID)
+			graph.IsSmartRouted = smartRouted
+			graph.FailureClass = "transient"
+			graph.RootCause = "transient"
+			graph.Steps["s2"] = &schemas.Step{ID: "s2", Status: schemas.StepPending, DependsOn: []string{"s1"}}
+			injectTestGraph(t, s, graph)
+			done := make(chan struct{})
+			s.doneChans[taskID] = done
+
+			ctx, cancel := context.WithCancel(s.lifecycleCtx)
+			t.Cleanup(cancel)
+			finished := make(chan struct{})
+			runDone := finished
+			go func() {
+				s.run(ctx, taskID)
+				close(finished)
+			}()
+			time.Sleep(20 * time.Millisecond)
+			// addDecision closes doneChans to wake WaitTask callers. That notification
+			// is not terminal finalization; abort must still run the terminal path.
+			s.broadcastDone(taskID)
+
+			var mu sync.Mutex
+			var failures []obs.AgentEvent
+			unsub := obs.DefaultBus.SubscribeWithCancel(string(obs.EventTaskFailed), func(ev obs.AgentEvent) error {
+				if ev.TaskID != taskID || ev.StepID != "" {
+					return nil
+				}
+				mu.Lock()
+				failures = append(failures, ev)
+				mu.Unlock()
+				return nil
+			})
+			t.Cleanup(unsub)
+
+			if err := s.SubmitDecision(taskID, "dec_o25", "abort"); err != nil {
+				t.Fatalf("SubmitDecision(abort): %v", err)
+			}
+			if runDone != nil {
+				select {
+				case <-runDone:
+				case <-time.After(time.Second):
+					t.Fatal("run loop did not stop after abort was finalized")
+				}
+			}
+			if graph.Status != schemas.GraphFailed {
+				t.Fatalf("graph status = %s, want failed", graph.Status)
+			}
+			if graph.CompletedAt == nil {
+				t.Error("abort left CompletedAt unset: terminal finalization did not run")
+			}
+			if got := graph.Steps["s2"].Status; got != schemas.StepPending {
+				t.Errorf("dependent step status = %s, want pending", got)
+			}
+			if len(graph.PendingDecisions) != 0 {
+				t.Errorf("finalized abort acquired new pending decisions: %v", graph.PendingDecisions)
+			}
+			select {
+			case <-done:
+			default:
+				t.Error("abort left the existing done channel open")
+			}
+
+			if err := s.SubmitDecision(taskID, "dec_o25", "abort"); err == nil {
+				t.Error("duplicate abort unexpectedly succeeded")
+			}
+			s.finalize(graph)
+			s.bgWg.Wait()
+
+			mu.Lock()
+			gotEvents := len(failures)
+			var payload map[string]any
+			if gotEvents == 1 {
+				payload = failures[0].Payload
+			}
+			mu.Unlock()
+			if gotEvents != 1 {
+				t.Fatalf("graph-level task_failed events = %d, want exactly 1", gotEvents)
+			}
+			if payload["failure_class"] != "transient" || payload["root_cause"] != "transient" {
+				t.Errorf("terminal failure payload = %#v, want retained classification", payload)
+			}
+			if got := len(s.GetNotifications()); got != 1 {
+				t.Errorf("terminal notification records = %d, want 1", got)
+			}
+
+			manifest := readManifest(t, outputBase, taskID)
+			if manifest["status"] != string(schemas.GraphFailed) {
+				t.Errorf("manifest status = %v, want failed", manifest["status"])
+			}
+			if manifest["completed_at"] == nil {
+				t.Error("final manifest has no completed_at")
+			}
+			steps, _ := manifest["steps"].(map[string]any)
+			s2, _ := steps["s2"].(map[string]any)
+			if s2["status"] != string(schemas.StepPending) {
+				t.Errorf("manifest dependent step status = %v, want pending", s2["status"])
+			}
+		})
 	}
 }

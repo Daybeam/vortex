@@ -61,6 +61,20 @@ func (s *PromptAssembler) buildRoleAndMemoryBlocks(
 		}
 	}
 
+	// Charter injection (§一): inject TaskCharter into step system prompt so
+	// steps can see the task's intent/constraints. Previously CharterPrompt had
+	// zero production callers — Charter was locked in the graph data structure,
+	// invisible to the steps that must obey it. See
+	// docs/plan/CHARTER_INJECTION_AND_CONTESTED_ADJUDICATION.md §一.
+	if hub != nil && hub.Graph != nil && hub.Graph.Charter != nil {
+		if charterText := hub.Graph.Charter.CharterPrompt(MaxCharterChars); charterText != "" {
+			blocks = append(blocks, TagBlockWithCategory(schemas.ContentBlock{
+				Text:         charterText,
+				CacheControl: "ephemeral",
+			}, GovTier1, CategoryRoleInstruction))
+		}
+	}
+
 	// MemoryBank UserProfile injection (ADDED 2026-10-17).
 	// Sub-agents get the same user context as the gateway agent, so they can
 	// tailor output to user expertise/preferences. Only UserProfile is injected

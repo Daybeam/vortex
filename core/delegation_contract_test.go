@@ -18,8 +18,8 @@ import (
 // It also pins the discriminator. DecisionDelegationRequired covers three
 // situations that look identical from outside but demand opposite reactions:
 // "run this for me", "this step is too big, split it", and (kind=plan) "produce
-// the plan yourself". The consumer rule below only recognises the first; the
-// plan kind is fulfillable too and is left unasserted — register O52.
+// the plan yourself". The consumer rule below recognises both fulfillable kinds
+// and rejects DAG surgery — register O52.
 func TestDelegationDecision_PayloadIsCallerComplete(t *testing.T) {
 	providers.ClearCache()
 	t.Cleanup(providers.ClearCache)
@@ -134,17 +134,28 @@ func TestDelegationDecision_DAGSurgeryIsDistinguishable(t *testing.T) {
 		t.Fatal("the two flavours collapsed into one kind")
 	}
 
-	// The consumer rule, stated once as an assertion: fulfil only when the kind
-	// says external AND an envelope is present.
+	// O52: only DAG surgery is non-fulfillable; plan and external delegation both
+	// require a prompt envelope and accept a fulfill answer.
 	shouldFulfill := func(ctx map[string]any) bool {
 		k, _ := ctx["kind"].(string)
 		_, hasPrompt := ctx["prompt"]
-		return k == DelegationKindExternalSubagent && hasPrompt
+		return (k == DelegationKindExternalSubagent || k == DelegationKindPlan) && hasPrompt
 	}
-	if shouldFulfill(surgery) {
-		t.Error("consumer rule would fulfil a DAG-surgery decision")
+	cases := []struct {
+		name string
+		ctx  map[string]any
+		want bool
+	}{
+		{name: "dag surgery", ctx: surgery, want: false},
+		{name: "external delegation", ctx: map[string]any{"kind": DelegationKindExternalSubagent, "prompt": map[string]any{}}, want: true},
+		{name: "plan delegation", ctx: map[string]any{"kind": DelegationKindPlan, "prompt": map[string]any{}}, want: true},
+		{name: "plan without envelope", ctx: map[string]any{"kind": DelegationKindPlan}, want: false},
 	}
-	if !shouldFulfill(map[string]any{"kind": DelegationKindExternalSubagent, "prompt": map[string]any{}}) {
-		t.Error("consumer rule rejects a genuine external delegation")
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := shouldFulfill(tc.ctx); got != tc.want {
+				t.Errorf("shouldFulfill() = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }

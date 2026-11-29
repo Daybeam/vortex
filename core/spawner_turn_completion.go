@@ -33,6 +33,7 @@ type spawnTurnState struct {
 	midAbandonNudged         bool
 	userBlocks               []schemas.ContentBlock
 	trace                    []store.ToolInteraction
+	usage                    schemas.Usage
 }
 
 // completeTurn handles a turn in which the model produced NO tool calls:
@@ -53,10 +54,20 @@ func (s *Spawner) completeTurn(
 	cleanText := thoughtRe.ReplaceAllString(resp.Text, "")
 
 	output := schemas.ParseOutput(cleanText, role.BaseCapability)
+	cacheWrite := st.usage.CacheWriteTokens
+	if resp.CacheWriteTokens > cacheWrite {
+		cacheWrite = resp.CacheWriteTokens
+	}
+	cacheRead := st.usage.CacheReadTokens
+	if resp.CacheReadTokens > cacheRead {
+		cacheRead = resp.CacheReadTokens
+	}
 	output.Usage = &schemas.Usage{
-		PromptTokens:     resp.PromptTokens,
-		CompletionTokens: resp.CompletionTokens,
-		TotalTokens:      resp.PromptTokens + resp.CompletionTokens,
+		PromptTokens:     st.usage.PromptTokens,
+		CompletionTokens: st.usage.CompletionTokens,
+		TotalTokens:      st.usage.PromptTokens + st.usage.CompletionTokens,
+		CacheWriteTokens: cacheWrite,
+		CacheReadTokens:  cacheRead,
 	}
 	noToolCallsYet := len(st.trace) == 0
 	selfReportedLowConfidence := output.Status == schemas.StatusPartial && output.Confidence < 0.4

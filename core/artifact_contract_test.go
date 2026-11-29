@@ -1,6 +1,7 @@
 package core
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -231,6 +232,44 @@ func TestPersistGraph_Debounce(t *testing.T) {
 	eng.persistGraph(graf)
 	if len(graf.Artifacts) != 1 {
 		t.Errorf("debounced call should not update artifacts: expected 1, got %d", len(graf.Artifacts))
+	}
+}
+
+// Regression for F9/E8 (2026-11-29): a fast task could finish within the
+// persistGraph debounce window, leaving its manifest at GraphRunning. Restart
+// then re-executed the already-terminal task and recreated pending decisions.
+func TestPersistGraph_TerminalStateBypassesDebounce(t *testing.T) {
+	for _, terminal := range []schemas.GraphStatus{
+		schemas.GraphCompleted,
+		schemas.GraphCompletedWithSkips,
+		schemas.GraphFailed,
+		schemas.GraphCancelled,
+		schemas.GraphOrphaned,
+	} {
+		t.Run(string(terminal), func(t *testing.T) {
+			tempDir := t.TempDir()
+			eng := &DirectedEngine{outputBase: tempDir}
+			graph := &schemas.TaskGraph{
+				TaskID: "task_fast_terminal",
+				Status: schemas.GraphRunning,
+				Steps:  map[string]*schemas.Step{"s1": {ID: "s1", Status: schemas.StepOK}},
+			}
+			eng.persistGraph(graph)
+			graph.Status = terminal
+			eng.persistGraph(graph)
+
+			data, err := os.ReadFile(filepath.Join(tempDir, graph.TaskID, "manifest.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var persisted schemas.TaskGraph
+			if err := json.Unmarshal(data, &persisted); err != nil {
+				t.Fatal(err)
+			}
+			if persisted.Status != terminal {
+				t.Fatalf("manifest status = %q, want %q", persisted.Status, terminal)
+			}
+		})
 	}
 }
 

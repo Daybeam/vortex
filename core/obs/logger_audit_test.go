@@ -23,7 +23,7 @@ import (
 //
 // Before fix: close errors were swallowed (defer without check).
 // After fix:  explicit ordered closes with error propagation.
-// Source: docs/archive/audits/AUDIT_REPORT_2026-10-24_COMPREHENSIVE.md §LE-1
+// Source: 2026-10-24 comprehensive audit, finding LE-1 (archived locally).
 // -----------------------------------------------------------------------------
 
 // TestCompressFile_HappyPath verifies that compressFile produces a valid gzip
