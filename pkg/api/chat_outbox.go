@@ -23,6 +23,7 @@ import (
 
 	"github.com/daybeam/vortex/core/obs"
 	"github.com/daybeam/vortex/pkg/chat"
+	"github.com/daybeam/vortex/schemas"
 	"github.com/daybeam/vortex/store"
 )
 
@@ -60,9 +61,10 @@ const (
 // return, which is why a missing notification was indistinguishable from a
 // task that never finished.
 const (
-	dropUnknownTask    = "task_not_in_this_hubs_scheduler"
-	dropNoSessionBound = "task_has_no_session_id"
-	dropSessionEvicted = "session_not_loaded_in_this_process"
+	dropUnknownTask          = "task_not_in_this_hubs_scheduler"
+	dropNoSessionBound       = "task_has_no_session_id"
+	dropSessionEvicted       = "session_not_loaded_in_this_process"
+	dropSessionOwnerMismatch = "task_and_session_owners_differ"
 )
 
 // sessionRef is what the notification path needs to know about a task: the
@@ -94,7 +96,27 @@ func (h *ChatHandler) resolveSessionForTask(taskID string) sessionRef {
 	if session == nil {
 		return sessionRef{statusData: statusData, sessionID: sessionID, dropReason: dropSessionEvicted}
 	}
+	taskOwner := h.App.Scheduler.GetTaskOwner(taskID)
+	if taskOwner != "" && session.GetOwnerID() != taskOwner {
+		return sessionRef{statusData: statusData, sessionID: sessionID, dropReason: dropSessionOwnerMismatch}
+	}
 	return sessionRef{session: session, statusData: statusData, sessionID: sessionID}
+}
+
+func scheduleDeliveryFromStatus(statusData map[string]any) *schemas.ScheduleDelivery {
+	raw, ok := statusData["delivery"]
+	if !ok || raw == nil {
+		return nil
+	}
+	encoded, err := json.Marshal(raw)
+	if err != nil {
+		return nil
+	}
+	var delivery schemas.ScheduleDelivery
+	if err := json.Unmarshal(encoded, &delivery); err != nil || delivery.ScheduleID == "" {
+		return nil
+	}
+	return &delivery
 }
 
 // notifyTaskTerminal records a finished delegated task: the structured event
@@ -108,6 +130,19 @@ func (h *ChatHandler) notifyTaskTerminal(ev obs.AgentEvent) error {
 		// This hub cannot see the task at all, so there is nothing to report --
 		// only a reason worth recording.
 		h.logNotificationDrop(taskID, kindTaskCallback, ref.dropReason, ref.sessionID)
+		return nil
+	}
+
+	if delivery := scheduleDeliveryFromStatus(statusData); delivery != nil {
+		if h.App != nil && h.App.Schedule != nil {
+			if err := h.App.Schedule.QueueCompletedDelivery(*delivery, taskID, statusData); err != nil {
+				h.logNotificationDrop(taskID, "schedule_delivery", "enqueue_failed: "+err.Error(), delivery.Target.SessionID)
+			}
+		} else {
+			h.logNotificationDrop(taskID, "schedule_delivery", "schedule_manager_not_wired", delivery.Target.SessionID)
+		}
+		h.progressLast.Delete(taskID)
+		h.cleanupTaskChatState(taskID)
 		return nil
 	}
 
@@ -206,7 +241,8 @@ func (h *ChatHandler) notifyTaskTerminal(ev obs.AgentEvent) error {
 			// The task's own completion contract. It costs one slice header to
 			// carry and is the only thing that can tell a wake turn what the
 			// deliverable was supposed to be (FINDINGS §6.3d).
-			declared: outcome.Declared,
+			declared:  outcome.Declared,
+			contracts: outcome.Contracts,
 			// Headline figures for content-suppression checking (C-lite).
 			// Computed at enqueue time because delivery happens later, in
 			// another goroutine, and the task outcome is gone by then.
@@ -285,6 +321,10 @@ func (h *ChatHandler) notifyDecisionRequired(ev obs.AgentEvent) error {
 		"decision_type": dtype,
 	}
 
+	notificationSessionID := ref.sessionID
+	if ref.dropReason == dropSessionOwnerMismatch {
+		notificationSessionID = ""
+	}
 	if ref.session == nil {
 		h.logNotificationDrop(taskID, kindDecisionNeeded, ref.dropReason, ref.sessionID)
 	} else {
@@ -301,7 +341,7 @@ func (h *ChatHandler) notifyDecisionRequired(ev obs.AgentEvent) error {
 		key := firstNonEmpty(decisionID, str(ev.Payload["reason"]), "step_"+ev.StepID)
 		h.wakeMain(ref.sessionID, taskID, "decision", decisionWakeText(taskID, ev.StepID, ev.Payload), key)
 	}
-	h.queueNotification(taskID, ref.sessionID, kindDecisionNeeded, decisionDedupeKey(taskID, decisionID, ev), text, meta)
+	h.queueNotification(taskID, notificationSessionID, kindDecisionNeeded, decisionDedupeKey(taskID, decisionID, ev), text, meta)
 	return nil
 }
 

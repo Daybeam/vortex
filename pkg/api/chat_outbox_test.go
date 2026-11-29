@@ -351,6 +351,65 @@ func TestResolveSessionForTask_NamesEveryDropReason(t *testing.T) {
 	}
 }
 
+// Regression for F9-D11: TaskSubmitHandler accepted a caller-supplied session_id.
+// The callback trusted that binding alone, so Bob could bind his task to Alice's
+// session and inject completion/decision notifications into her conversation.
+func TestTaskNotifications_RejectForeignSessionBinding(t *testing.T) {
+	t.Run("matching owner positive control", func(t *testing.T) {
+		hubA := newHub(t, filepath.Join(t.TempDir(), "hub.db"))
+		session := hubA.h.Store.GetOrCreate("alice-session")
+		session.SetOwnerID("alice")
+		hubA.engine.RegisterGraphForTest(&schemas.TaskGraph{
+			TaskID: "alice-task", SessionID: "alice-session", OwnerID: "alice",
+			Status: schemas.GraphCompleted, Steps: map[string]*schemas.Step{},
+		})
+		ref := hubA.h.resolveSessionForTask("alice-task")
+		if ref.session != session || ref.dropReason != "" {
+			t.Fatalf("matching owner binding did not resolve: %+v", ref)
+		}
+	})
+
+	t.Run("terminal", func(t *testing.T) {
+		hubA := newHub(t, filepath.Join(t.TempDir(), "hub.db"))
+		session := hubA.h.Store.GetOrCreate("alice-session")
+		session.SetOwnerID("alice")
+		hubA.engine.RegisterGraphForTest(&schemas.TaskGraph{
+			TaskID: "bob-task", SessionID: "alice-session", OwnerID: "bob",
+			Status: schemas.GraphCompleted, Steps: map[string]*schemas.Step{},
+		})
+		if err := hubA.h.notifyTaskTerminal(obs.NewAgentEvent("bob-task", "", string(obs.EventTaskCompleted), nil)); err != nil {
+			t.Fatal(err)
+		}
+		if got := session.SnapshotMessages(); len(got) != 0 {
+			t.Fatalf("foreign task injected %d message(s) into Alice's session: %+v", len(got), got)
+		}
+		if rows := hubA.rows(); len(rows) != 0 {
+			t.Fatalf("foreign terminal binding queued notifications: %+v", rows)
+		}
+	})
+
+	t.Run("decision", func(t *testing.T) {
+		hubA := newHub(t, filepath.Join(t.TempDir(), "hub.db"))
+		session := hubA.h.Store.GetOrCreate("alice-session")
+		session.SetOwnerID("alice")
+		hubA.engine.RegisterGraphForTest(&schemas.TaskGraph{
+			TaskID: "bob-task", SessionID: "alice-session", OwnerID: "bob",
+			Status: schemas.GraphRunning, Steps: map[string]*schemas.Step{},
+		})
+		payload := map[string]any{"decision_id": "dec_1", "type": "clarification", "options": []string{"retry"}}
+		if err := hubA.h.notifyDecisionRequired(obs.NewAgentEvent("bob-task", "s1", string(obs.EventDecisionRequired), payload)); err != nil {
+			t.Fatal(err)
+		}
+		if events := session.EventsAfter(-1); len(events) != 0 {
+			t.Fatalf("foreign task injected events into Alice's session: %+v", events)
+		}
+		rows := hubA.rows()
+		if len(rows) != 1 || rows[0].sessionID != "" {
+			t.Fatalf("decision must use the admin fallback, never the foreign session: %+v", rows)
+		}
+	})
+}
+
 // TestDecisionDedupeKey_CoversBothPayloadShapes: the readiness gate sends a
 // decision_id, the max-turns path sends none. Both must dedupe on something
 // stable, or the same blocked step notifies once per hub that sees it.

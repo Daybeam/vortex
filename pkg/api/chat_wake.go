@@ -461,6 +461,8 @@ func (h *ChatHandler) cleanupSessionChatState(sessionID string) {
 	// already walked away from.
 	h.forgetDelegatedTasks(sessionID)
 	h.forgetSessionHarness(sessionID)
+	h.lastSubmitterAdmin.Delete(sessionID)
+	h.lastSubmitterOwner.Delete(sessionID)
 	// The follow-up depth counter belongs to the conversation that spent it, and
 	// it is spent for good otherwise: nothing else resets it (CleanupSession
 	// deletes it but has no callers outside tests). Without this line a session

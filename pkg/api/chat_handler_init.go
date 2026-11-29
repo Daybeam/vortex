@@ -11,7 +11,6 @@ import (
 	"github.com/daybeam/vortex/core/sieve"
 	"github.com/daybeam/vortex/pkg/chat"
 	"github.com/daybeam/vortex/providers"
-	"github.com/daybeam/vortex/schemas"
 	"github.com/daybeam/vortex/store"
 	"github.com/daybeam/vortex/tools"
 )
@@ -138,12 +137,6 @@ func NewChatHandler(app *tools.App) *ChatHandler {
 		interval := parseUserProfileIndexerInterval(app.Registry.System.UserProfileIndexerInterval)
 		handler.profileIndexer = chat.NewUserProfileIndexer(mbStore, threshold, interval)
 		go handler.profileIndexer.Start(app.LifecycleCtx)
-	}
-
-	handler.Harness.Delegate = func(prompt string, maxTurnsCap int) (string, error) {
-		isAdmin := tools.EffectiveTier(context.Background(), app) == tools.TierAdmin
-		return handler.submitChatTask(
-			[]schemas.StepInput{{ID: "s1", Task: prompt, SubmitterIsAdmin: isAdmin, MaxTurnsCap: maxTurnsCap}}, "")
 	}
 
 	handler.WireTaskCompletionCallbacks()

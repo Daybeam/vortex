@@ -27,6 +27,9 @@ func (h *APIHandler) TaskCancelHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	if h.denyTaskAccess(w, r, req.TaskID) {
+		return
+	}
 	if err := h.App.Scheduler.CancelTask(req.TaskID); err != nil {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
@@ -53,6 +56,9 @@ func (h *APIHandler) TaskResumeHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if h.denyTaskAccess(w, r, req.TaskID) {
 		return
 	}
 	status, ok := h.App.Scheduler.GetStatus(req.TaskID, "full")
@@ -112,6 +118,9 @@ func (h *APIHandler) TaskSuspendHandler(w http.ResponseWriter, r *http.Request) 
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if h.denyTaskAccess(w, r, req.TaskID) {
 		return
 	}
 	if err := h.App.Scheduler.SuspendTask(req.TaskID); err != nil {
@@ -203,6 +212,9 @@ func (h *APIHandler) TaskDecisionHandler(w http.ResponseWriter, r *http.Request)
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	if h.denyTaskAccess(w, r, taskID) {
+		return
+	}
 
 	// Q4-5's routing rule, shared with the MCP tool (register O41): before this,
 	// a mere non-empty `output` sent the call down FulfillStep, which only answers
@@ -267,6 +279,9 @@ func (h *APIHandler) PublicTaskDecisionHandler(w http.ResponseWriter, r *http.Re
 	}
 	if req.Choice != "approve" && req.Choice != "reject" {
 		http.Error(w, `only "approve" or "reject" are accepted from the public endpoint`, http.StatusBadRequest)
+		return
+	}
+	if h.denyTaskAccess(w, r, taskID) {
 		return
 	}
 	if err := h.App.Scheduler.SubmitDecisionWithResolver(taskID, req.DecisionID, req.Choice, "", core.Resolver{IsOwner: true, Channel: "web"}); err != nil {

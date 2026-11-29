@@ -159,9 +159,10 @@ type ChatHandler struct {
 	// a role; a wake turn that clones it would resume on the default identity.
 	// See chat_session_harness.go for the measurement that found this.
 	sessionHarness sync.Map // sessionID → *chat.ChatHarness
-	// lastSubmitterAdmin lets a follow-up turn delegate with the same
-	// authority as the turn that spawned it, instead of guessing.
-	lastSubmitterAdmin sync.Map // sessionID → bool
+	// lastSubmitterAdmin and lastSubmitterOwner let a follow-up turn delegate
+	// with the same authority and durable owner as the turn that spawned it.
+	lastSubmitterAdmin  sync.Map // sessionID → bool
+	lastSubmitterOwner  sync.Map // sessionID → string
 
 	// profileIndexer asynchronously extracts user preferences from chat
 	// messages. Nil when MemoryBank is disabled or no store is configured.
@@ -318,11 +319,31 @@ func (h *ChatHandler) persistSession(session *chat.ChatSession) {
 // per-request harness is a field-for-field copy of this one (SessionRoot
 // included, pinned by TestCloneHarnessForRequest_CarriesEveryField), so the
 // copy and the original agree by construction.
-func (h *ChatHandler) submitChatTask(steps []schemas.StepInput, sessionID string) (string, error) {
+func (h *ChatHandler) submitChatTask(steps []schemas.StepInput, sessionID, ownerID string) (string, error) {
 	if h == nil || h.App == nil || h.App.Scheduler == nil {
 		return "", fmt.Errorf("orchestrator scheduler is not available")
 	}
-	return h.App.Scheduler.SubmitWithWorkspace(steps, sessionID, chatWorkspaceRoot(h.Harness))
+	if err := h.validateSessionOwner(sessionID, ownerID); err != nil {
+		return "", err
+	}
+	return h.App.Scheduler.SubmitWithSessionIR(
+		steps, nil, nil, nil, "", sessionID, chatWorkspaceRoot(h.Harness), 0, 0, ownerID,
+	)
+}
+
+func (h *ChatHandler) validateSessionOwner(sessionID, ownerID string) error {
+	if sessionID == "" || ownerID == "" || h.Store == nil {
+		return nil
+	}
+	session := h.Store.Get(sessionID)
+	if session == nil {
+		return nil
+	}
+	sessionOwner := session.GetOwnerID()
+	if sessionOwner != "" && sessionOwner != ownerID {
+		return fmt.Errorf("session %q does not belong to owner %q", sessionID, ownerID)
+	}
+	return nil
 }
 
 // ProcessMessage is the transport-agnostic chat message processor.
@@ -608,13 +629,13 @@ func (h *ChatHandler) ProcessMessage(ctx context.Context, req ChatRequest) ChatR
 						"mcps":        redirectMCPs,
 						"reason":      redirectReason,
 					}})
-					submitID, err := h.submitChatTask([]schemas.StepInput{{
-						ID:               "s1",
-						Task:             req.Content,
-						RoleID:           redirectRole,
-						AdditionalMCPs:   redirectMCPs,
-						SubmitterIsAdmin: chatIsAdmin,
-					}}, sessionID)
+				submitID, err := h.submitChatTask([]schemas.StepInput{{
+					ID:               "s1",
+					Task:             req.Content,
+					RoleID:           redirectRole,
+					AdditionalMCPs:   redirectMCPs,
+					SubmitterIsAdmin: chatIsAdmin,
+				}}, sessionID, req.OwnerID)
 					if err != nil {
 						session.AddEvent(chat.ChatEvent{Type: "error", Data: err.Error()})
 						return
@@ -663,7 +684,7 @@ func (h *ChatHandler) ProcessMessage(ctx context.Context, req ChatRequest) ChatR
 	hCopy.Delegate = func(prompt string, maxTurnsCap int) (string, error) {
 		id, err := h.submitChatTask(
 			[]schemas.StepInput{{ID: "s1", Task: prompt, SubmitterIsAdmin: chatIsAdmin, MaxTurnsCap: maxTurnsCap}},
-			sessionID)
+			sessionID, req.OwnerID)
 		// The ledger, not the harness, is what a later wake turn reads: this
 		// harness is discarded when the turn ends. Recorded only on success —
 		// an id that was never handed off must not unlock (or lock) anything.
