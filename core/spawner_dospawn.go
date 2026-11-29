@@ -49,6 +49,11 @@ turnLoop:
 		}
 
 		s.observeSpawnResponse(req, st, resp, currentPCfg)
+		st.usage.PromptTokens += resp.PromptTokens
+		st.usage.CompletionTokens += resp.CompletionTokens
+		st.usage.TotalTokens = st.usage.PromptTokens + st.usage.CompletionTokens
+		st.usage.CacheWriteTokens += resp.CacheWriteTokens
+		st.usage.CacheReadTokens += resp.CacheReadTokens
 		turnDecisionID := s.captureSpawnDecision(ctx, req, st, resp, turn)
 		if result, skip := s.handleSpawnHeartbeat(ctx, req, st, resp, prep.role.BaseCapability, turn); result != nil || skip {
 			if result != nil {

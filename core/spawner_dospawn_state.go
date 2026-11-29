@@ -36,6 +36,7 @@ type spawnLoopState struct {
 
 	effectiveProviderID string
 	effectiveModelID    string
+	usage               schemas.Usage
 	emptyRespRetries    int
 	lastMCPServers      []providers.MCPServerDef
 	stickyContext       string

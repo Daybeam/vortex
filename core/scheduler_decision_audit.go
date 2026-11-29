@@ -89,20 +89,33 @@ func semanticAuditOutputText(result map[string]any) string {
 	return fmt.Sprintf("%v", result)
 }
 
-// runCriticAudit runs a single VerifierModel audit pass on the given content.
-// Returns (passed, critiqueText, failureType).
-func (s *DirectedEngine) runCriticAudit(ctx context.Context, graph *schemas.TaskGraph, step *schemas.Step, content string) (bool, string, schemas.VerificationFailureType) {
-	auditPrompt := fmt.Sprintf(`You are a strict security and correctness auditor.
+// buildCriticAuditPrompt constructs the critic audit prompt string.
+// Extracted from runCriticAudit for testability — allows verifying that
+// Charter injection works without needing a full Spawner setup.
+func buildCriticAuditPrompt(graph *schemas.TaskGraph, step *schemas.Step, content string) string {
+	charterSection := ""
+	if graph.Charter != nil {
+		if ct := graph.Charter.CharterPrompt(MaxCharterChars); ct != "" {
+			charterSection = fmt.Sprintf("\nTASK CHARTER (invariants the output must not violate):\n%s\n", ct)
+		}
+	}
+	return fmt.Sprintf(`You are a strict security and correctness auditor.
 Evaluate if the following agent output successfully satisfies the criteria for task: "%s".
 
 CRITERIA / EXIT CRITERIA:
 %s
-
+%s
 AGENT OUTPUT:
 %s
 
 Respond ONLY with 'PASS' or 'FAIL: <category>: <reason>'.
-Categories: TIMEOUT, PERMISSION, CONFLICT, LOGIC, SCHEMA`, step.Task, step.ExitCriteria, content)
+Categories: TIMEOUT, PERMISSION, CONFLICT, LOGIC, SCHEMA`, step.Task, step.ExitCriteria, charterSection, content)
+}
+
+// runCriticAudit runs a single VerifierModel audit pass on the given content.
+// Returns (passed, critiqueText, failureType).
+func (s *DirectedEngine) runCriticAudit(ctx context.Context, graph *schemas.TaskGraph, step *schemas.Step, content string) (bool, string, schemas.VerificationFailureType) {
+	auditPrompt := buildCriticAuditPrompt(graph, step, content)
 
 	auditRes, err := s.spawner.Spawn(ctx, &SpawnRequest{
 		TaskID:           graph.TaskID,
