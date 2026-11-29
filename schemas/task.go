@@ -110,6 +110,14 @@ type StepInput struct {
 	TargetKey     string            `json:"target_key,omitempty"`     // Key in GlobalWorkspace
 	InputMapping  map[string]string `json:"input_mapping,omitempty"`  // arg_name -> step_id.field
 	Isolation     bool              `json:"isolation,omitempty"`      // If true, skip historical summaries
+
+	// ContextPolicy controls how upstream step results flow into this step's
+	// prompt. See docs/plan/CHARTER_INJECTION_AND_CONTESTED_ADJUDICATION.md §三.
+	// "standard" (default): upstream results flow in full (current behavior).
+	// "labeled": engine injects a source-label header before upstream content,
+	//            e.g. "[context: proposal authored by role X]".
+	// "isolated": no upstream text; only declarative refs (context_refs) received.
+	ContextPolicy string `json:"context_policy,omitempty"`
 }
 
 // UnmarshalJSON implements custom unmarshaling for StepInput to support
@@ -297,6 +305,11 @@ type Step struct {
 	TargetKey     string            `json:"target_key,omitempty"`
 	InputMapping  map[string]string `json:"input_mapping,omitempty"`
 	Isolation     bool              `json:"isolation,omitempty"`
+
+	// ContextPolicy mirrors StepInput.ContextPolicy — controls how upstream
+	// results flow into this step's prompt. Propagated from StepInput at
+	// graph-build time. See docs/plan/CHARTER_INJECTION_AND_CONTESTED_ADJUDICATION.md §三.
+	ContextPolicy string `json:"context_policy,omitempty"`
 
 	// ExecutionProtocol (ADDED 2026-10-26): selects the execution backend for
 	// this step. "" or "internal" = standard Spawner LLM loop (default).
