@@ -9,7 +9,7 @@ import (
 
 // Tests for the unified ResolveDataRoot chain:
 // VORTEX_ROOT → walkUpFrom(exe) → userDataDir() → error
-// Spec: docs/plan/DATAROOT_PATH_UNIFICATION.md §2
+// Spec: docs/completed/2026-11-27/DATAROOT_PATH_UNIFICATION.md §2
 
 func TestResolveDataRoot_EnvSet(t *testing.T) {
 	t.Setenv("VORTEX_ROOT", "/explicit/root")
@@ -24,12 +24,15 @@ func TestResolveDataRoot_EnvSet(t *testing.T) {
 
 func TestResolveDataRoot_EnvEmpty(t *testing.T) {
 	t.Setenv("VORTEX_ROOT", "")
-	// When VORTEX_ROOT is empty, should fall through to walk-up or user dir.
-	// We can't predict the exact result without controlling exe path,
-	// but it must not return the empty string.
+	// Regression for shuffled runs: earlier tests leaked an empty home environment
+	// via os.Unsetenv, making this fallback case fail depending on test order.
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
 	got, err := ResolveDataRoot()
-	if err != nil && got == "" {
-		t.Fatalf("ResolveDataRoot() returned empty string with error: %v", err)
+	if err != nil {
+		t.Fatalf("ResolveDataRoot() error with XDG fallback available: %v", err)
+	}
+	if got == "" {
+		t.Fatal("ResolveDataRoot() returned an empty data root")
 	}
 }
 
@@ -90,8 +93,8 @@ func TestResolveDataRoot_WalkUpNotFound(t *testing.T) {
 func TestResolveDataRoot_UserDir_XDG(t *testing.T) {
 	t.Setenv("VORTEX_ROOT", "")
 	t.Setenv("XDG_DATA_HOME", "/custom/xdg")
-	// Unset HOME to ensure XDG takes priority
-	os.Unsetenv("HOME")
+	// Clear HOME to ensure XDG takes priority
+	t.Setenv("HOME", "")
 
 	got, err := userDataDir()
 	if err != nil {
@@ -105,7 +108,7 @@ func TestResolveDataRoot_UserDir_XDG(t *testing.T) {
 
 func TestResolveDataRoot_UserDir_HomeFallback(t *testing.T) {
 	t.Setenv("VORTEX_ROOT", "")
-	os.Unsetenv("XDG_DATA_HOME")
+	t.Setenv("XDG_DATA_HOME", "")
 	// os.UserHomeDir uses %USERPROFILE% on Windows, $HOME on Unix
 	if runtime.GOOS == "windows" {
 		t.Setenv("USERPROFILE", `C:\fake\home`)
@@ -130,13 +133,13 @@ func TestResolveDataRoot_UserDir_HomeFallback(t *testing.T) {
 
 func TestResolveDataRoot_AllFail_Error(t *testing.T) {
 	t.Setenv("VORTEX_ROOT", "")
-	os.Unsetenv("XDG_DATA_HOME")
+	t.Setenv("XDG_DATA_HOME", "")
 	// Clear all home-related env vars so os.UserHomeDir() fails
 	if runtime.GOOS == "windows" {
-		os.Unsetenv("USERPROFILE")
-		os.Unsetenv("HOME")
+		t.Setenv("USERPROFILE", "")
+		t.Setenv("HOME", "")
 	} else {
-		os.Unsetenv("HOME")
+		t.Setenv("HOME", "")
 	}
 
 	_, err := userDataDir()

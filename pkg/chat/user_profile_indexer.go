@@ -60,10 +60,18 @@ func NewUserProfileIndexer(mbStore *store.MemoryBankStore, threshold int, interv
 	if interval <= 0 {
 		interval = DefaultUserProfileIndexerInterval
 	}
+	// Initialize ctx/cancel here (not in Start) to avoid a data race:
+	// Start runs in a goroutine writing u.ctx/u.cancel while Stop may
+	// read u.cancel from another goroutine. With constructor init,
+	// Start only reads u.ctx (never writes), and Stop only reads/calls
+	// u.cancel (never writes) — no concurrent writes.
+	ctx, cancel := context.WithCancel(context.Background())
 	return &UserProfileIndexer{
 		store:     mbStore,
 		threshold: threshold,
 		interval:  interval,
+		ctx:       ctx,
+		cancel:    cancel,
 	}
 }
 
@@ -91,18 +99,20 @@ func (u *UserProfileIndexer) OnUserMessage(msg ChatMessage) {
 }
 
 // Start launches the timer-fallback goroutine. The goroutine exits when
-// ctx is cancelled or Stop is called.
-func (u *UserProfileIndexer) Start(ctx context.Context) {
+// the internal ctx (cancelled by Stop) or parentCtx is cancelled.
+func (u *UserProfileIndexer) Start(parentCtx context.Context) {
 	if u == nil {
 		return
 	}
-	u.ctx, u.cancel = context.WithCancel(ctx)
 	ticker := time.NewTicker(u.interval)
 	defer ticker.Stop()
 
 	for {
 		select {
 		case <-u.ctx.Done():
+			return
+		case <-parentCtx.Done():
+			u.cancel()
 			return
 		case <-ticker.C:
 			if u.msgCounter.Load() == 0 {
