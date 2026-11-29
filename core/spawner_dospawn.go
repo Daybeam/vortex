@@ -82,6 +82,7 @@ turnLoop:
 				consecutiveParseFailures: st.consecutiveParseFailures,
 				zeroEffectNudged:         st.zeroEffectNudged, midAbandonNudged: st.midAbandonNudged,
 				userBlocks: st.userBlocks, trace: st.trace,
+				usage: st.usage,
 			}
 			out := s.completeTurn(ctx, req, prep.role, resp, turnState, turn, maxTurns, turnDecisionID,
 				st.effectiveProviderID, st.effectiveModelID, st.decisionIDs, st.statesVisited, maxConsecutiveParseFailures)

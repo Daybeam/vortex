@@ -154,11 +154,18 @@ func (s *DirectedEngine) persistGraph(graph *schemas.TaskGraph) {
 	// transitions (e.g., scheduler_dag.go:147+162 are < 10ms apart).
 	// 200ms is conservative: step transitions involve LLM calls (> 1s),
 	// so meaningful persists are never skipped.
+	//
+	// Terminal states bypass debounce: a completed/failed/cancelled/orphaned
+	// graph must be persisted immediately so that a process crash or rehydrate
+	// after the terminal transition reads the correct final status, not a
+	// stale "running" from the previous checkpoint.
 	now := time.Now()
-	if last, ok := s.lastPersistAt.Load(graph.TaskID); ok {
-		if t, ok := last.(time.Time); ok {
-			if now.Sub(t) < 200*time.Millisecond {
-				return
+	if !isGraphTerminalStatus(graph.Status) {
+		if last, ok := s.lastPersistAt.Load(graph.TaskID); ok {
+			if t, ok := last.(time.Time); ok {
+				if now.Sub(t) < 200*time.Millisecond {
+					return
+				}
 			}
 		}
 	}
@@ -288,6 +295,14 @@ func (s *DirectedEngine) buildArtifactsLocked(graph *schemas.TaskGraph) []schema
 // before returning, so callers looping over many artifacts do not accumulate
 // open handles (a defer inside the loop would hold every handle until the
 // enclosing function returns).
+func isGraphTerminalStatus(status schemas.GraphStatus) bool {
+	switch status {
+	case schemas.GraphCompleted, schemas.GraphCompletedWithSkips, schemas.GraphFailed, schemas.GraphCancelled, schemas.GraphOrphaned:
+		return true
+	}
+	return false
+}
+
 func sha256File(path string) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
