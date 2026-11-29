@@ -14,6 +14,9 @@ import (
 // Pattern follows sop_load_path_test.go.
 func TestSOPLoadPath_RenderReviewRefine(t *testing.T) {
 	path := filepath.Join("..", "workspace", "sops", "render_review_refine.json")
+	if _, err := os.Stat(path); err != nil {
+		t.Skipf("SOP file not found at %s (likely CI/Docker without workspace/): %v", path, err)
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("read SOP file: %v", err)
