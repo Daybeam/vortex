@@ -9,14 +9,17 @@ import (
 	"github.com/daybeam/vortex/store"
 )
 
-func wireScheduleDelivery(sm *core.ScheduleManager, db *sql.DB) {
+func wireScheduleDelivery(sm *core.ScheduleManager, db *sql.DB, tr store.TaskRegistry) {
 	if db != nil {
 		sm.SetDeliveryOutbox(store.NewSQLiteChatOutbox(db))
+		sm.SetTaskRegistry(tr)
+		sm.SetRunHistoryStore(store.NewSQLiteScheduleRunHistoryBackend(db))
 	}
 }
 
 func registerScheduleRoutes(mux *http.ServeMux, h *api.APIHandler) {
 	mux.HandleFunc("/api/schedules/inbox", h.ScheduleInboxHandler)
+	mux.HandleFunc("/api/schedules/history", h.ScheduleHistoryHandler)
 	mux.HandleFunc("/api/schedules", h.SchedulesHandler)
 	mux.HandleFunc("/api/schedules/create", h.ScheduleCreateHandler)
 	mux.HandleFunc("/api/schedules/pause", h.SchedulePauseHandler)

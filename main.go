@@ -484,7 +484,7 @@ func runHub(reg *config.Registry, logger *obs.Logger, root, outputBase, tmpBase,
 
 	// ── Schedule Manager ──────────────────────────────────────────────────
 	sm := core.NewScheduleManager(scheduler, es, ss, logger)
-	wireScheduleDelivery(sm, s.DB)
+	wireScheduleDelivery(sm, s.DB, s.TaskRegistry)
 	sm.SetLifecycleCtx(rootCtx)
 	sm.Start()
 	defer sm.Stop()
@@ -524,6 +524,7 @@ func runHub(reg *config.Registry, logger *obs.Logger, root, outputBase, tmpBase,
 		MemoryBankStore: mbStore,
 		DB:              s.DB,
 		CapProfile:      capProfileStore,
+		ScheduleHistory: s.ScheduleHistory,
 	}
 	app.InitArchive(outputBase)
 	defer app.StopArchive() // audit M12: stop pruning goroutine on shutdown

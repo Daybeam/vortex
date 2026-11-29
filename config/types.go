@@ -495,6 +495,14 @@ type Role struct {
 	BestFor         string            `json:"best_for,omitempty"`
 	Examples        []string          `json:"examples,omitempty"`
 	Metadata        map[string]string `json:"metadata,omitempty"`
+
+	// ContextPolicy is the role-level default for how upstream context flows
+	// into this role's prompt. Step-level ContextPolicy takes precedence.
+	// "standard" (default): upstream results flow in full.
+	// "labeled": engine injects a source-label header before upstream content.
+	// "isolated": no upstream text; only declarative refs received.
+	// See docs/plan/CHARTER_INJECTION_AND_CONTESTED_ADJUDICATION.md §三.
+	ContextPolicy string `json:"context_policy,omitempty"`
 }
 
 // ─── RoleGroup Types ─────────────────────────────────────────────────────

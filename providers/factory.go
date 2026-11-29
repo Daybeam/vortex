@@ -55,7 +55,21 @@ func providerCacheKey(cfg *config.ProviderConfig) string {
 	// direct api_key (rather than api_key_env) don't collide into the same
 	// cache/router slot. Harmless for the common case where APIKey is empty
 	// and instances are distinguished by APIKeyEnv instead.
-	return fmt.Sprintf("%s::%s::%s::%s", cfg.Provider, cfg.BaseURL, cfg.APIKeyEnv, cfg.APIKey)
+	key := fmt.Sprintf("%s::%s::%s::%s", cfg.Provider, cfg.BaseURL, cfg.APIKeyEnv, cfg.APIKey)
+	protocol := cfg.Protocol
+	if protocol == "" {
+		protocol = cfg.Provider
+	}
+	if protocol == "script" || protocol == "external" {
+		scriptPath, _ := cfg.Extra["script_path"].(string)
+		key += "::" + protocol + "::" + scriptPath
+		if protocol == "script" {
+			if workspaceRoot, _ := cfg.Extra["workspace_root"].(string); workspaceRoot != "" {
+				key += "::" + workspaceRoot
+			}
+		}
+	}
+	return key
 }
 
 // PoolIDFor returns the GlobalRouter failover pool identifier for cfg.

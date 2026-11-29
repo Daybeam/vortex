@@ -253,6 +253,83 @@ func writeSection[T any](baseDir, sectionPath string, items []T, getID func(T) s
 	return nil
 }
 
+// ValidateAssetID accepts one portable filename and JSON Pointer component.
+// filepath.Base is not validation: it accepts traversal and leaves the registry
+// key different from the sidecar filename.
+func ValidateAssetID(id string) error {
+	if id == "" {
+		return fmt.Errorf("ID is required")
+	}
+	if id[len(id)-1] == '.' {
+		return fmt.Errorf("ID %q must not end with '.'", id)
+	}
+	stem := strings.ToUpper(strings.SplitN(id, ".", 2)[0])
+	if stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL" ||
+		len(stem) == 4 && (strings.HasPrefix(stem, "COM") || strings.HasPrefix(stem, "LPT")) && stem[3] >= '1' && stem[3] <= '9' {
+		return fmt.Errorf("ID %q is a reserved Windows device name", id)
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		isAlphaNum := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+		if isAlphaNum || c == '_' || c == '-' || (i > 0 && c == '.') {
+			continue
+		}
+		return fmt.Errorf("ID %q must be a single component using letters, digits, '_', '-' or '.'", id)
+	}
+	return nil
+}
+
+// CommitWorkspaceAsset applies a registry patch and then atomically writes its
+// runtime sidecar. The two writes are not transactional: CommitOps does not roll
+// back memory when WAL append fails, and a later sidecar failure is returned.
+func (r *Registry) CommitWorkspaceAsset(section, id string, value any, sidecarDir, actor, taskID string) error {
+	if section != "skills" && section != "sops" {
+		return fmt.Errorf("unsupported workspace asset section %q", section)
+	}
+	if err := ValidateAssetID(id); err != nil {
+		return err
+	}
+	data, err := json.Marshal(value)
+	if err != nil {
+		return fmt.Errorf("marshal %s asset %q: %w", section, id, err)
+	}
+
+	r.Mu.RLock()
+	exists := r.assetExistsLocked(section, id)
+	r.Mu.RUnlock()
+	op := OpAdd
+	if exists {
+		op = OpReplace
+	}
+	if err := r.CommitOps([]PatchOp{{Op: op, Path: "/" + section + "/" + id, Value: data}}, actor, taskID); err != nil {
+		return err
+	}
+
+	sidecar, err := json.MarshalIndent(value, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal %s sidecar %q: %w", section, id, err)
+	}
+	if sidecarDir == "" {
+		sidecarDir = filepath.Join(ConfigDir(r.GetConfigPath()), "workspace", section)
+	}
+	if err := os.MkdirAll(sidecarDir, 0755); err != nil {
+		return fmt.Errorf("create %s directory: %w", section, err)
+	}
+	if err := WriteConfigFileAtomic(filepath.Join(sidecarDir, id+".json"), sidecar, 0644); err != nil {
+		return fmt.Errorf("write %s sidecar: %w", section, err)
+	}
+	return nil
+}
+
+func (r *Registry) assetExistsLocked(section, id string) bool {
+	if section == "skills" {
+		_, ok := r.Skills[id]
+		return ok
+	}
+	_, ok := r.SOPs[id]
+	return ok
+}
+
 // WriteConfigFileAtomic exposes the registry's temp-file-and-rename writer for
 // runtime asset sidecars. Callers must validate the path/ID before writing; this
 // only guarantees replacement is atomic, not that a multi-file update is a
