@@ -94,7 +94,12 @@ func (s *DirectedEngine) run(ctx context.Context, taskID string) {
 			s.Mu.RUnlock()
 			return
 		}
-		graphBlocked := graph.Status == schemas.GraphBlocked
+		graphStatus := graph.Status
+		if graphStatus != schemas.GraphRunning && graphStatus != schemas.GraphBlocked {
+			s.Mu.RUnlock()
+			return
+		}
+		graphBlocked := graphStatus == schemas.GraphBlocked
 		ready := graph.ReadySteps()
 		s.Mu.RUnlock()
 

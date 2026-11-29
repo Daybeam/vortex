@@ -56,9 +56,34 @@ func (s *DirectedEngine) ApprovePlan(taskID string) error {
 // Used by tool handlers for ownership guard checks.
 func (s *DirectedEngine) GetTaskOwner(taskID string) string {
 	s.Mu.RLock()
-	defer s.Mu.RUnlock()
 	if graph, ok := s.graphs[taskID]; ok {
-		return graph.OwnerID
+		owner := graph.OwnerID
+		s.Mu.RUnlock()
+		return owner
+	}
+	s.Mu.RUnlock()
+
+	if tr := s.taskRegistry(); tr != nil {
+		_, graphJSON, err := tr.LoadTask(s.lifecycleCtx, taskID)
+		if err == nil && len(graphJSON) > 0 {
+			var graph schemas.TaskGraph
+			if json.Unmarshal(graphJSON, &graph) == nil {
+				return graph.OwnerID
+			}
+		}
+	}
+
+	if validateID(taskID) == nil {
+		taskDir, err := safeJoin(s.outputBase, taskID)
+		if err == nil {
+			data, err := os.ReadFile(filepath.Join(taskDir, "manifest.json"))
+			if err == nil {
+				var graph schemas.TaskGraph
+				if json.Unmarshal(data, &graph) == nil {
+					return graph.OwnerID
+				}
+			}
+		}
 	}
 	return ""
 }

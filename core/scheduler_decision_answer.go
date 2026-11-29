@@ -112,6 +112,17 @@ func (s *DirectedEngine) SubmitDecisionWithPayload(taskID, decisionID, choice, p
 		graph.ConsecutiveSkips = 0
 	}
 
+	if graph.Status == schemas.GraphFailed {
+		s.finalizeForcedFailureLocked(graph)
+		unlocked = true
+		s.logger.Log(obs.EventDecisionSubmitted, taskID, dec.StepID, map[string]any{
+			"decision_id": decisionID,
+			"choice":      choice,
+		})
+		s.Broadcast()
+		return nil
+	}
+
 	// Remove decision from pending
 	filtered := graph.PendingDecisions[:0]
 	for _, d := range graph.PendingDecisions {
