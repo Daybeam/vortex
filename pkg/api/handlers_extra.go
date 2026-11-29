@@ -12,6 +12,7 @@ import (
 
 	"github.com/daybeam/vortex/config"
 	"github.com/daybeam/vortex/schemas"
+	"github.com/daybeam/vortex/tools"
 )
 
 // SOPsHandler returns the list of registered SOPs for the frontend SOP library.
@@ -90,7 +91,7 @@ func (h *APIHandler) SubmitSOPHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Submit via the existing TaskSubmitHandler logic
-	taskID, err := h.submitSteps(steps)
+	taskID, err := h.submitSteps(r.Context(), steps)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -101,10 +102,10 @@ func (h *APIHandler) SubmitSOPHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 // submitSteps is a helper that submits task steps to the scheduler.
-func (h *APIHandler) submitSteps(steps []map[string]any) (string, error) {
+func (h *APIHandler) submitSteps(ctx context.Context, steps []map[string]any) (string, error) {
 	body, _ := json.Marshal(map[string]any{"steps": steps})
 	// audit L-15-2: check NewRequest error to prevent nil-deref panic.
-	req, err := http.NewRequestWithContext(context.Background(), "POST", "/api/tasks/submit", strings.NewReader(string(body)))
+	req, err := http.NewRequestWithContext(ctx, "POST", "/api/tasks/submit", strings.NewReader(string(body)))
 	if err != nil {
 		return "", fmt.Errorf("build submit request: %w", err)
 	}
@@ -554,6 +555,9 @@ func (h *APIHandler) StepResultHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	taskID := parts[3]
 	stepID := parts[5]
+	if h.denyTaskAccess(w, r, taskID) {
+		return
+	}
 
 	status, ok := h.App.Scheduler.GetStatus(taskID, "full")
 	if !ok {
@@ -680,7 +684,11 @@ func (h *APIHandler) PromoteSOPHandler(w http.ResponseWriter, r *http.Request) {
 		},
 	}
 
-	if err := h.App.SOPManager.SaveSOP(r.Context(), sop, false, false); err != nil {
+	actor := tools.CallerOwnerID(r.Context())
+	if actor == "" {
+		actor = "api_user"
+	}
+	if err := h.App.SOPManager.SaveSOP(r.Context(), sop, false, false, actor, req.TaskID); err != nil {
 		http.Error(w, "failed to save SOP: "+err.Error(), http.StatusInternalServerError)
 		return
 	}

@@ -2,11 +2,13 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/daybeam/vortex/config"
@@ -261,7 +263,7 @@ func TestSubmitSteps_NilSchedulerReturnsError(t *testing.T) {
 	steps := []map[string]any{
 		{"id": "s1", "task": "test"},
 	}
-	taskID, err := handler.submitSteps(steps)
+	taskID, err := handler.submitSteps(context.Background(), steps)
 	if err == nil {
 		t.Fatalf("expected error for nil scheduler, got taskID=%q err=nil (audit L-15-1: error was silently ignored)", taskID)
 	}
@@ -293,12 +295,59 @@ func TestSubmitSteps_ValidReturnsNonEmptyID(t *testing.T) {
 	steps := []map[string]any{
 		{"id": "s1", "task": "test task", "role": "default"},
 	}
-	taskID, err := handler.submitSteps(steps)
+	taskID, err := handler.submitSteps(context.Background(), steps)
 	if err != nil {
 		t.Fatalf("submitSteps failed on valid input: %v", err)
 	}
 	if taskID == "" {
 		t.Fatal("expected non-empty taskID, got empty string (audit L-15-1: non-empty check should pass for valid scheduler)")
+	}
+}
+
+// Regression for F9-D10: the SOP HTTP route rebuilt its submit request with
+// context.Background(), dropping the authenticated caller and creating an
+// ownerless task that the legacy compatibility rule exposed to every owner.
+func TestSubmitSOPHandler_PreservesCallerOwner(t *testing.T) {
+	reg, err := config.NewRegistry("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	logger, err := obs.NewLogger(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { logger.Close() })
+	dir := t.TempDir()
+	engine := core.NewDirectedEngine(reg, nil, nil, nil, logger, nil, dir, dir, nil)
+	t.Cleanup(engine.Stop)
+	reg.Mu.Lock()
+	reg.SOPs["owner-sop"] = &schemas.SOP{
+		ID: "owner-sop",
+		Steps: map[string]schemas.SOPStep{
+			"s1": {ID: "s1", Role: "default", Task: "inspect the report"},
+		},
+	}
+	reg.Mu.Unlock()
+	app := &tools.App{
+		Registry: reg, Scheduler: engine, Logger: logger,
+		SOPManager: core.NewSOPManager(reg, t.TempDir()), OwnerIsolation: true,
+	}
+	h := NewAPIHandler(app)
+	req := httptest.NewRequest(http.MethodPost, "/api/tasks/submit-sop",
+		strings.NewReader(`{"sop_id":"owner-sop"}`)).WithContext(taskAccessContext("alice", tools.TierPublic))
+	rr := httptest.NewRecorder()
+	h.SubmitSOPHandler(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("SOP submit = %d: %s", rr.Code, rr.Body.String())
+	}
+	var result struct {
+		TaskID string `json:"task_id"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if got := engine.GetTaskOwner(result.TaskID); got != "alice" {
+		t.Fatalf("SOP task owner = %q, want alice", got)
 	}
 }
 
