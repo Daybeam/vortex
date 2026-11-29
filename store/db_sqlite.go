@@ -283,6 +283,25 @@ func runMigrations(db *sql.DB) error {
 		schedule_json TEXT
 	);
 
+	-- Per-run history for schedules (2026-11-28). New table, so CREATE IF NOT
+	-- EXISTS is enough for existing databases — no ALTER backfill required.
+	CREATE TABLE IF NOT EXISTS schedule_run_history (
+		id TEXT PRIMARY KEY,
+		schedule_id TEXT NOT NULL,
+		task_id TEXT,
+		trigger TEXT,
+		owner_id TEXT,
+		status TEXT,
+		started_at DATETIME,
+		finished_at DATETIME,
+		duration_ms INTEGER,
+		error TEXT,
+		result_summary TEXT,
+		created_at DATETIME
+	);
+	CREATE INDEX IF NOT EXISTS idx_schedule_run_history_schedule_started ON schedule_run_history(schedule_id, started_at DESC);
+	CREATE INDEX IF NOT EXISTS idx_schedule_run_history_owner_started ON schedule_run_history(owner_id, started_at DESC);
+
 	CREATE TABLE IF NOT EXISTS memory_bank (
 		category TEXT,
 		key TEXT,

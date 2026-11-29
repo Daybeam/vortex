@@ -23,6 +23,7 @@ func FileFallbackWarning(dbErr error) string {
 		"role/SOP database sync, capability profiles (theta/Pareto routing has nothing to read), "+
 		"anti-pattern precedents (never saved, never loaded), decision outcomes, "+
 		"memory-bank item mirror with semantic search and profile deletion, "+
+		"schedule run history (history view is empty), "+
 		"stored OAuth tokens (lost on restart), and storage compaction", dbErr)
 }
 
@@ -35,6 +36,9 @@ type Store struct {
 	AntiPatterns *AntiPatternStore
 	MemoryBank   *MemoryBankStore
 	DB           *sql.DB
+	// ScheduleHistory persists per-run schedule history. Nil in File mode;
+	// callers must fall back to an empty result rather than a 500.
+	ScheduleHistory IScheduleRunHistoryBackend
 	// TaskRegistry persists task-level lifecycle state (separate from the
 	// step-scoped Tasks store). Nil in File mode.
 	TaskRegistry TaskRegistry
@@ -48,6 +52,7 @@ func NewStore(root, expDir, schedulePath string, sys *config.SystemSettings, db 
 	var mbBackend IMemoryBankBackend
 	var apBackend IAntiPatternBackend
 	var configRepo ConfigRepository
+	var scheduleHistory IScheduleRunHistoryBackend
 	if db != nil {
 		backend = NewSQLiteTaskBackend(db)
 		expBackend = NewSQLiteExperienceBackend(db)
@@ -55,6 +60,7 @@ func NewStore(root, expDir, schedulePath string, sys *config.SystemSettings, db 
 		mbBackend = NewSQLiteMemoryBankBackend(db)
 		apBackend = NewSQLiteAntiPatternBackend(db)
 		configRepo = NewSQLiteRepo(db)
+		scheduleHistory = NewSQLiteScheduleRunHistoryBackend(db)
 	} else {
 		backend = NewFileTaskBackend("tasks")
 		expBackend = &FileExperienceBackend{dir: expDir}
@@ -78,13 +84,14 @@ func NewStore(root, expDir, schedulePath string, sys *config.SystemSettings, db 
 	}
 
 	return &Store{
-		Tasks:        ts,
-		Experience:   es,
-		Schedules:    ss,
-		Config:       configRepo,
-		AntiPatterns: es.AntiPatternStore,
-		MemoryBank:   mb,
-		DB:           db,
-		TaskRegistry: taskRegistry,
+		Tasks:           ts,
+		Experience:      es,
+		Schedules:       ss,
+		Config:          configRepo,
+		AntiPatterns:    es.AntiPatternStore,
+		MemoryBank:      mb,
+		DB:              db,
+		ScheduleHistory: scheduleHistory,
+		TaskRegistry:    taskRegistry,
 	}, nil
 }

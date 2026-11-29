@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/daybeam/vortex/core/obs"
 	"github.com/daybeam/vortex/schemas"
 	"github.com/daybeam/vortex/store"
@@ -29,7 +30,9 @@ type ScheduleManager struct {
 	httpClient       *http.Client   // injectable for tests; defaults to http.DefaultClient
 	sessionDeliverer SessionDeliverer
 	deliveryOutbox   store.IChatOutbox
-	lifecycleCtx     context.Context // audit FIX 2026-11-24: derive monitor ctx from engine lifecycle
+	taskRegistry     store.TaskRegistry
+	runHistory       store.IScheduleRunHistoryBackend // nil = history writer unavailable (file mode / tests)
+	lifecycleCtx     context.Context                  // audit FIX 2026-11-24: derive monitor ctx from engine lifecycle
 }
 
 func NewScheduleManager(
@@ -50,6 +53,12 @@ func NewScheduleManager(
 
 func (sm *ScheduleManager) SetSessionDeliverer(d SessionDeliverer) {
 	sm.sessionDeliverer = d
+}
+
+// SetRunHistoryStore wires the per-run history backend. Nil-safe: without it
+// schedule triggering behaves exactly as before, only no history is recorded.
+func (sm *ScheduleManager) SetRunHistoryStore(h store.IScheduleRunHistoryBackend) {
+	sm.runHistory = h
 }
 
 // SetLifecycleCtx wires the engine's lifecycle context so monitor goroutines
@@ -107,17 +116,55 @@ func (sm *ScheduleManager) loop() {
 	}
 }
 
+// scheduleRunStaleAfter is the residue-convergence threshold, NOT a task
+// timeout: 24h is deliberately generous so a legitimately long-running task is
+// never judged here. This is only a fallback for rows whose monitor disappeared
+// (process crash / lost goroutine) after the schedule triggered the task.
+const scheduleRunStaleAfter = 24 * time.Hour
+
+// convergeStaleRuns runs on the existing 30s scan tick. It only touches the
+// history rows, never the task itself. Finish keeps its status='running' guard,
+// so repeated passes are idempotent and a late real result cannot be replaced.
+func (sm *ScheduleManager) convergeStaleRuns(now time.Time) {
+	if sm.runHistory == nil {
+		return
+	}
+	cutoff := now.Add(-scheduleRunStaleAfter)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// List's To filter is started_at <= cutoff (inclusive); IncludeAll avoids
+	// owner scoping because this is a process-wide residue sweep.
+	records, _, err := sm.runHistory.List(ctx, store.ScheduleRunHistoryFilter{
+		Status:     schemas.ScheduleRunStatusRunning,
+		To:         &cutoff,
+		IncludeAll: true,
+		Limit:      200,
+		Offset:     0,
+	})
+	if err != nil {
+		sm.logger.Log("schedule_run_history_stale_converge_failed", "", "", map[string]any{"error": err.Error()})
+		return
+	}
+	for _, rec := range records {
+		sm.finishRun(rec.ID, schemas.ScheduleRunStatusTimeout, "stale running run converged", "", now)
+	}
+}
+
 func (sm *ScheduleManager) scan() {
 	// 1. Check for file updates (mtime)
 	sm.checkReload()
+	now := time.Now()
 
 	// 2. Cleanup old locks occasionally
-	if time.Since(sm.lastLoaded).Minutes() > 60 {
+	if now.Sub(sm.lastLoaded).Minutes() > 60 {
 		sm.cleanupLocks()
 	}
 
+	// 2b. Converge stale history rows on the same 30s tick.
+	sm.convergeStaleRuns(now)
+
 	// 3. Scan and trigger
-	now := time.Now()
 	schedules := sm.scheduleStore.List()
 
 	for _, s := range schedules {
@@ -268,6 +315,7 @@ func (sm *ScheduleManager) submitAndTrack(s *schemas.Schedule, event string) (st
 			s.TaskInputs[i].Delivery = &delivery
 		}
 	}
+	startedAt := time.Now()
 	var taskID string
 	var err error
 	if owned, ok := sm.scheduler.(interface {
@@ -276,6 +324,36 @@ func (sm *ScheduleManager) submitAndTrack(s *schemas.Schedule, event string) (st
 		taskID, err = owned.SubmitOwned(s.TaskInputs, s.OwnerID)
 	} else {
 		taskID, err = sm.scheduler.Submit(s.TaskInputs)
+	}
+
+	// Write the run record BEFORE taking sm.Mu: this is DB I/O and must not run
+	// while the manager lock is held (scheduleStore.Set below already is).
+	// History is observational only — a failure never changes trigger behavior.
+	var recordID string
+	if sm.runHistory != nil {
+		rec := &schemas.ScheduleRunRecord{
+			ID:         uuid.NewString(),
+			ScheduleID: s.ID,
+			TaskID:     taskID,
+			Trigger:    event,
+			OwnerID:    s.OwnerID,
+			Status:     schemas.ScheduleRunStatusRunning,
+			StartedAt:  startedAt,
+		}
+		recordID = rec.ID
+		if err != nil {
+			now := time.Now()
+			rec.Status = schemas.ScheduleRunStatusSubmitFailed
+			rec.TaskID = ""
+			rec.FinishedAt = &now
+			rec.DurationMS = now.Sub(startedAt).Milliseconds()
+			rec.Error = err.Error()
+		}
+		if saveErr := sm.runHistory.Save(context.Background(), rec); saveErr != nil {
+			sm.logger.Log("schedule_run_history_save_failed", taskID, "", map[string]any{
+				"schedule_id": s.ID, "error": saveErr.Error(),
+			})
+		}
 	}
 
 	sm.Mu.Lock()
@@ -311,7 +389,7 @@ func (sm *ScheduleManager) submitAndTrack(s *schemas.Schedule, event string) (st
 						log.Printf("PANIC in ScheduleManager.monitorTask: %v\n%s", r, debug.Stack())
 					}
 				}()
-				sm.monitorTask(ctx, taskID, s.ID)
+				sm.monitorTask(ctx, taskID, s.ID, recordID, event, startedAt)
 			}()
 		} else {
 			// Legacy path: context.Background() + cancel-propagator (backward compatible)
@@ -338,7 +416,7 @@ func (sm *ScheduleManager) submitAndTrack(s *schemas.Schedule, event string) (st
 						log.Printf("PANIC in ScheduleManager.monitorTask: %v\n%s", r, debug.Stack())
 					}
 				}()
-				sm.monitorTask(ctx, taskID, s.ID)
+				sm.monitorTask(ctx, taskID, s.ID, recordID, event, startedAt)
 			}()
 		}
 	}
@@ -361,13 +439,23 @@ func (sm *ScheduleManager) submitAndTrack(s *schemas.Schedule, event string) (st
 	return taskID, nil
 }
 
-func (sm *ScheduleManager) monitorTask(ctx context.Context, taskID string, scheduleID string) {
+func (sm *ScheduleManager) monitorTask(ctx context.Context, taskID string, scheduleID string, recordID string, trigger string, startedAt time.Time) {
+	// trigger/startedAt travel with the monitor so the run record keeps the
+	// metadata captured at submit time even if the schedule row changes later.
+	_ = trigger
+	_ = startedAt
+
 	// Event-driven via WaitTask (uses doneChans internally) with 5s timeout fallback.
 	// Eliminates the fixed 5s polling delay — returns immediately when the task
 	// signals completion via doneChan.
 	for {
 		result, ok := sm.scheduler.WaitTask(ctx, taskID, 5*time.Second)
 		if !ok {
+			status := schemas.ScheduleRunStatusTimeout
+			if ctx.Err() != nil {
+				status = schemas.ScheduleRunStatusCancelled
+			}
+			sm.finishRun(recordID, status, "", "", time.Now())
 			return
 		}
 		// F4 (2026-10-30): ToStatusDictView now puts a plain string in the map.
@@ -396,9 +484,25 @@ func (sm *ScheduleManager) monitorTask(ctx context.Context, taskID string, sched
 			}
 			continue
 		}
-		if graphStatus == schemas.GraphCompleted || graphStatus == schemas.GraphFailed {
+		succeeded := graphStatus == schemas.GraphCompleted || graphStatus == schemas.GraphCompletedWithSkips
+		if succeeded || graphStatus == schemas.GraphFailed {
+			result["task_id"] = taskID
+			status := schemas.ScheduleRunStatusFailed
+			errText := ""
+			if succeeded {
+				status = schemas.ScheduleRunStatusCompleted
+			} else if v, exists := result["error"]; exists && v != nil {
+				if s, ok := v.(string); ok {
+					errText = s
+				} else {
+					errText = fmt.Sprint(v)
+				}
+			}
+			// Finish must precede delivery: a webhook that hangs must not leave
+			// the run stuck in "running" forever.
+			sm.finishRun(recordID, status, errText, summarizeScheduleResult(result), time.Now())
+
 			if sched := sm.scheduleStore.Get(scheduleID); sched != nil {
-				result["task_id"] = taskID
 				var deliveryErr error
 				if sm.deliveryOutbox != nil && sched.Deliver.Mode != "" {
 					deliveryErr = sm.QueueCompletedDelivery(scheduleDeliveryFor(sched), taskID, result)
@@ -411,13 +515,13 @@ func (sm *ScheduleManager) monitorTask(ctx context.Context, taskID string, sched
 					})
 				}
 			}
-			sm.afterRun(scheduleID, graphStatus == schemas.GraphCompleted)
+			sm.afterRun(scheduleID, succeeded)
 			return
 		}
 		// Non-terminal status (GraphRunning with pending decisions or
 		// GraphBlocked): WaitTask returns immediately (fast path), so sleep
 		// to avoid busy-looping while waiting for a decision to unblock.
-		if graphStatus != schemas.GraphCompleted && graphStatus != schemas.GraphFailed {
+		if !succeeded && graphStatus != schemas.GraphFailed {
 			// audit P-8-sibling: use NewTimer + Stop instead of time.After.
 			timer := time.NewTimer(5 * time.Second)
 			select {
@@ -428,6 +532,37 @@ func (sm *ScheduleManager) monitorTask(ctx context.Context, taskID string, sched
 			}
 		}
 	}
+}
+
+// finishRun closes a history record. Failures are logged only: history is
+// observational and must never alter schedule behavior.
+func (sm *ScheduleManager) finishRun(recordID, status, errText, summary string, finishedAt time.Time) {
+	if sm.runHistory == nil || recordID == "" {
+		return
+	}
+	if err := sm.runHistory.Finish(context.Background(), recordID, status, errText, summary, finishedAt); err != nil {
+		sm.logger.Log("schedule_run_history_finish_failed", "", "", map[string]any{
+			"run_id": recordID, "error": err.Error(),
+		})
+	}
+}
+
+// summarizeScheduleResult returns the first non-empty string among the three
+// conventional result keys, truncated to 500 runes. It deliberately does NOT
+// marshal the whole map: task results can contain webhook URLs and tokens.
+func summarizeScheduleResult(result map[string]any) string {
+	for _, key := range []string{"result", "output", "summary"} {
+		s, _ := result[key].(string)
+		if s == "" {
+			continue
+		}
+		runes := []rune(s)
+		if len(runes) > 500 {
+			return string(runes[:500])
+		}
+		return s
+	}
+	return ""
 }
 
 func (sm *ScheduleManager) afterRun(scheduleID string, success bool) {
