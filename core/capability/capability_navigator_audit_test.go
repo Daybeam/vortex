@@ -20,7 +20,7 @@ import (
 //
 // Before fix: this test deadlocks (times out).
 // After fix:  the lock is released before ResolveProviderConfig is called.
-// Source: docs/archive/audits/AUDIT_REPORT_2026-10-24_COMPREHENSIVE.md §PF-1
+// Source: 2026-10-24 comprehensive audit, finding PF-1 (archived locally).
 // -----------------------------------------------------------------------------
 func TestClassifyIntent_NoReentrantRLockDeadlock(t *testing.T) {
 	reg := &config.Registry{

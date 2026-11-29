@@ -87,6 +87,16 @@ const (
 	MarkerHistoryCompressed = "[... earlier conversation history compressed to fit within context budget ...]"
 )
 
+// ── Charter Injection ─────────────────────────────────────────────────
+
+const (
+	// MaxCharterChars caps the Charter text injected into step/critic prompts.
+	// Charter is a task-level constant (1-3 sentences intent + few constraints),
+	// so per-step injection cost is negligible. CharterPrompt already has
+	// rune-safe truncation at this boundary.
+	MaxCharterChars = 2000
+)
+
 // ── System Prompt Templates ───────────────────────────────────────────
 
 const (

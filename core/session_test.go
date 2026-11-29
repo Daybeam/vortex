@@ -216,3 +216,88 @@ func TestSeedTaskInputs_SkipsMissingSource(t *testing.T) {
 		t.Fatalf("missing source should be skipped, not error: %v", err)
 	}
 }
+
+// Regression for F9-D12: model-controlled input_dir was joined directly to both
+// roots, so "../secret.txt" read outside the workspace and wrote outside the task.
+func TestSeedTaskInputs_RejectsPathEscape(t *testing.T) {
+	outer := t.TempDir()
+	wsRoot := filepath.Join(outer, "workspace")
+	outputBase := filepath.Join(outer, "outputs")
+	if err := os.MkdirAll(wsRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outer, "secret.txt"), []byte("TOP-SECRET-VALUE"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	engine := &DirectedEngine{logger: newSessionTestLogger(t)}
+	graph := &schemas.TaskGraph{
+		TaskID:        "task1",
+		WorkspaceRoot: wsRoot,
+		Steps:         map[string]*schemas.Step{"s1": {ID: "s1", InputDir: "../secret.txt"}},
+	}
+
+	err := engine.seedTaskInputs(graph, outputBase)
+	if err == nil {
+		t.Fatal("input_dir escaping the workspace was accepted")
+	}
+	for _, path := range []string{
+		filepath.Join(outputBase, "task1", "secret.txt"),
+		filepath.Join(outputBase, "secret.txt"),
+	} {
+		if data, readErr := os.ReadFile(path); readErr == nil {
+			t.Fatalf("escaped input was copied to %s: %q", path, data)
+		}
+	}
+}
+
+// Regression for F9-D13: safeJoin is lexical, and file reads followed a
+// directory link inside the declared input path to content outside the workspace.
+func TestSeedTaskInputs_RejectsDirectoryLinkEscape(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		input  string
+		nested bool
+	}{
+		{name: "direct directory link", input: "link/secret.txt"},
+		{name: "nested directory link", input: "input", nested: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			outer := t.TempDir()
+			wsRoot := filepath.Join(outer, "workspace")
+			outputBase := filepath.Join(outer, "outputs")
+			if err := os.MkdirAll(wsRoot, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(outer, "secret.txt"), []byte("TOP-SECRET-VALUE"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			link := filepath.Join(wsRoot, "link")
+			if tc.nested {
+				if err := os.MkdirAll(filepath.Join(wsRoot, "input"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				link = filepath.Join(wsRoot, "input", "link")
+			}
+			createTestDirectoryLink(t, outer, link)
+
+			engine := &DirectedEngine{logger: newSessionTestLogger(t)}
+			graph := &schemas.TaskGraph{
+				TaskID:        "task1",
+				WorkspaceRoot: wsRoot,
+				Steps:         map[string]*schemas.Step{"s1": {ID: "s1", InputDir: tc.input}},
+			}
+			if err := engine.seedTaskInputs(graph, outputBase); err == nil {
+				t.Fatal("input directory link escaping the workspace was accepted")
+			}
+			for _, path := range []string{
+				filepath.Join(outputBase, "task1", "workspace", "link", "secret.txt"),
+				filepath.Join(outputBase, "task1", "workspace", "input", "link", "secret.txt"),
+			} {
+				if data, readErr := os.ReadFile(path); readErr == nil {
+					t.Fatalf("linked input was copied to %s: %q", path, data)
+				}
+			}
+		})
+	}
+}

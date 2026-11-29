@@ -45,7 +45,7 @@ func TestSOPManager_Governance(t *testing.T) {
 		},
 	}
 
-	if err := mgr.SaveSOP(ctx, humanSOP, false, false); err != nil {
+	if err := mgr.SaveSOP(ctx, humanSOP, false, false, "test", ""); err != nil {
 		t.Fatalf("failed to save human SOP: %v", err)
 	}
 
@@ -61,7 +61,7 @@ func TestSOPManager_Governance(t *testing.T) {
 	// 3. Attempt agent overwrite (should fail)
 	agentAttempt := humanSOP
 	agentAttempt.Description = "Corrupted by agent"
-	err = mgr.SaveSOP(ctx, agentAttempt, true, false)
+	err = mgr.SaveSOP(ctx, agentAttempt, true, false, "test-agent", "")
 	if err == nil {
 		t.Error("expected agent overwrite to fail for immutable human SOP, but it succeeded")
 	} else if !strings.Contains(err.Error(), "immutable and human-authored") {
@@ -84,7 +84,7 @@ func TestSOPManager_Governance(t *testing.T) {
 	}
 
 	// 6. Admin override (should succeed)
-	err = mgr.SaveSOP(ctx, agentAttempt, false, true)
+	err = mgr.SaveSOP(ctx, agentAttempt, false, true, "test-admin", "")
 	if err != nil {
 		t.Fatalf("admin override failed: %v", err)
 	}
@@ -95,13 +95,10 @@ func TestSOPManager_Governance(t *testing.T) {
 	}
 }
 
-// TestSOPManager_SaveSOP_SanitizesPathTraversalID reproduces the path-traversal
-// gap found on 2026-09-11 review: SaveSOP built its write path from the
-// caller-supplied sop.ID with no sanitization, unlike the equivalent
-// tools/subsystems.go update_sop action, which already applies
-// filepath.Base(sop.ID). Confirms a malicious ID cannot escape sopsDir, and
-// that the resulting file is confined to the intended directory.
-func TestSOPManager_SaveSOP_SanitizesPathTraversalID(t *testing.T) {
+// Regression: O24_O52_RESIDUAL_REMEDIATION.md §1 — filepath.Base silently
+// accepted traversal while the registry key kept the unsafe input. Reject the
+// ID before either persistence channel is touched.
+func TestSOPManager_SaveSOP_RejectsPathTraversalID(t *testing.T) {
 	tmpDir := t.TempDir()
 	configPath := filepath.Join(tmpDir, "config.json")
 	os.WriteFile(configPath, []byte(`{
@@ -130,20 +127,14 @@ func TestSOPManager_SaveSOP_SanitizesPathTraversalID(t *testing.T) {
 		},
 	}
 
-	if err := mgr.SaveSOP(ctx, maliciousSOP, false, false); err != nil {
-		t.Fatalf("SaveSOP failed: %v", err)
+	if err := mgr.SaveSOP(ctx, maliciousSOP, false, false, "test", ""); err == nil {
+		t.Fatal("expected traversal ID to be rejected")
 	}
-
-	// The file must NOT have escaped upward out of tmpDir.
-	escapedPath := filepath.Join(filepath.Dir(filepath.Dir(filepath.Dir(tmpDir))), "escaped_sop.json")
-	if _, err := os.Stat(escapedPath); err == nil {
-		t.Fatalf("path traversal succeeded: file written outside sopsDir at %s", escapedPath)
+	if _, exists := reg.SOPs[maliciousSOP.ID]; exists {
+		t.Fatal("traversal ID reached registry")
 	}
-
-	// The file must land inside sopsDir, using only the base name.
-	expectedPath := filepath.Join(sopsDir, "escaped_sop.json")
-	if _, err := os.Stat(expectedPath); err != nil {
-		t.Fatalf("expected sanitized file at %s, got error: %v", expectedPath, err)
+	if _, err := os.Stat(sopsDir); !os.IsNotExist(err) {
+		t.Fatalf("rejected ID created SOP sidecar directory: %v", err)
 	}
 }
 
@@ -179,7 +170,7 @@ func TestSOPManager_AgentCreateNewSOP(t *testing.T) {
 		},
 	}
 
-	if err := mgr.SaveSOP(ctx, newSOP, true, false); err != nil {
+	if err := mgr.SaveSOP(ctx, newSOP, true, false, "test-agent", ""); err != nil {
 		t.Fatalf("agent creation should succeed for new SOP: %v", err)
 	}
 
@@ -234,7 +225,7 @@ func TestSOPManager_AgentOverwriteMutableSOP(t *testing.T) {
 			"step1": {ID: "step1", Role: "engineer", Task: "original task"},
 		},
 	}
-	if err := mgr.SaveSOP(ctx, mutableSOP, false, false); err != nil {
+	if err := mgr.SaveSOP(ctx, mutableSOP, false, false, "test", ""); err != nil {
 		t.Fatalf("failed to save initial SOP: %v", err)
 	}
 
@@ -244,7 +235,7 @@ func TestSOPManager_AgentOverwriteMutableSOP(t *testing.T) {
 	updated.Steps = map[string]schemas.SOPStep{
 		"step1": {ID: "step1", Role: "engineer", Task: "updated task"},
 	}
-	if err := mgr.SaveSOP(ctx, updated, true, false); err != nil {
+	if err := mgr.SaveSOP(ctx, updated, true, false, "test-agent", ""); err != nil {
 		t.Fatalf("agent should be able to overwrite mutable SOP: %v", err)
 	}
 
@@ -269,7 +260,7 @@ func TestSOPManager_SaveSOP_EmptyID(t *testing.T) {
 	err := mgr.SaveSOP(context.Background(), schemas.SOP{
 		ID:    "",
 		Steps: map[string]schemas.SOPStep{"s1": {ID: "s1"}},
-	}, false, false)
+	}, false, false, "test", "")
 	if err == nil {
 		t.Fatal("expected error for empty ID, got nil")
 	}
@@ -290,7 +281,7 @@ func TestSOPManager_SaveSOP_EmptySteps(t *testing.T) {
 	err := mgr.SaveSOP(context.Background(), schemas.SOP{
 		ID:    "empty_steps_sop",
 		Steps: map[string]schemas.SOPStep{},
-	}, false, false)
+	}, false, false, "test", "")
 	if err == nil {
 		t.Fatal("expected error for empty steps, got nil")
 	}
@@ -432,7 +423,7 @@ func TestSOPManager_ValidateDAG_SaveSOPRejectsCycle(t *testing.T) {
 			"B": {ID: "B", DependsOn: []string{"A"}},
 		},
 	}
-	err := mgr.SaveSOP(context.Background(), cyclicSOP, false, false)
+	err := mgr.SaveSOP(context.Background(), cyclicSOP, false, false, "test", "")
 	if err == nil {
 		t.Fatal("expected SaveSOP to reject cyclic DAG, got nil")
 	}
@@ -460,7 +451,7 @@ func TestSOPManager_ValidateDAG_SaveSOPRejectsUnknownDep(t *testing.T) {
 			"A": {ID: "A", DependsOn: []string{"ghost"}},
 		},
 	}
-	err := mgr.SaveSOP(context.Background(), badDepSOP, false, false)
+	err := mgr.SaveSOP(context.Background(), badDepSOP, false, false, "test", "")
 	if err == nil {
 		t.Fatal("expected SaveSOP to reject unknown dep, got nil")
 	}

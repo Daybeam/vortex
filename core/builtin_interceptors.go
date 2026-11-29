@@ -230,8 +230,12 @@ func HealthCheckInterceptor(registry *config.Registry, logger *obs.Logger) Inter
 			mcpIDs = append(mcpIDs, req.AdditionalMCPs...)
 			var degradedMCPs []string
 			for _, mcpID := range mcpIDs {
-				if mcpDef := registry.GetMCP(mcpID); mcpDef != nil && mcpDef.Command != "" {
-					cmdName := strings.Fields(mcpDef.Command)[0]
+			if mcpDef := registry.GetMCP(mcpID); mcpDef != nil && strings.TrimSpace(mcpDef.Command) != "" {
+				fields := strings.Fields(mcpDef.Command)
+				if len(fields) == 0 {
+					continue
+				}
+				cmdName := fields[0]
 					if _, err := exec.LookPath(cmdName); err != nil {
 						logger.Log("EventMCPDependencyMissing", req.TaskID, req.StepID, map[string]any{
 							"message": fmt.Sprintf("Missing dependency for MCP %s: %s", mcpID, cmdName),

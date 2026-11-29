@@ -75,7 +75,7 @@ func (m *SOPManager) GetSOP(id string) (*schemas.SOP, error) {
 
 // SaveSOP persists an SOP to disk and hot-reloads it.
 // It enforces the immutability guard for human-authored SOPs.
-func (m *SOPManager) SaveSOP(ctx context.Context, sop schemas.SOP, isAgent bool, override bool) error {
+func (m *SOPManager) SaveSOP(ctx context.Context, sop schemas.SOP, isAgent, override bool, actor, taskID string) error {
 	if sop.ID == "" {
 		return fmt.Errorf("sop ID is required")
 	}
@@ -101,21 +101,11 @@ func (m *SOPManager) SaveSOP(ctx context.Context, sop schemas.SOP, isAgent bool,
 	}
 
 	// 3. Persistence
-	data, err := json.MarshalIndent(sop, "", "  ")
-	if err != nil {
-		return fmt.Errorf("failed to marshal SOP: %w", err)
+	if actor == "" {
+		actor = "system"
 	}
-
-	// Sanitize ID to prevent path traversal (matches the established pattern
-	// in tools/subsystems.go's update_sop action).
-	safeID := filepath.Base(sop.ID)
-	path := filepath.Join(m.sopsDir, safeID+".json")
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-		return fmt.Errorf("failed to create SOPs directory: %w", err)
-	}
-
-	if err := os.WriteFile(path, data, 0644); err != nil {
-		return fmt.Errorf("failed to write SOP file: %w", err)
+	if err := m.registry.CommitWorkspaceAsset("sops", sop.ID, sop, m.sopsDir, actor, taskID); err != nil {
+		return fmt.Errorf("failed to persist SOP: %w", err)
 	}
 
 	// 4. Hot Reload

@@ -250,17 +250,9 @@ func (a *ContextArchive) Append(item MemoryItem) error {
 		return err
 	}
 
-	a.mu.Lock()
-	defer a.mu.Unlock()
-
-	a.items = append(a.items, item)
-	if len(a.items) > maxInMemoryItems {
-		a.items = a.items[len(a.items)-maxInMemoryItems:]
-	}
-	a.rebuildNodeIndexLocked() // audit 2026-11-25: maintain NodeID→index for O(1) lookups
-	a.indexDirty = true
-
-	// Create directory if not exists
+	// Ensure directory exists before acquiring the lock — MkdirAll is
+	// idempotent and doesn't need lock protection. Moving it outside the
+	// lock reduces contention on the RWMutex for concurrent readers.
 	dir := strings.ReplaceAll(a.path, "\\", "/")
 	lastSlash := strings.LastIndex(dir, "/")
 	if lastSlash != -1 {
@@ -270,6 +262,16 @@ func (a *ContextArchive) Append(item MemoryItem) error {
 			log.Printf("[context-archive] MkdirAll failed for %s: %v", dir[:lastSlash], mkErr)
 		}
 	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	a.items = append(a.items, item)
+	if len(a.items) > maxInMemoryItems {
+		a.items = a.items[len(a.items)-maxInMemoryItems:]
+	}
+	a.rebuildNodeIndexLocked() // audit 2026-11-25: maintain NodeID→index for O(1) lookups
+	a.indexDirty = true
 
 	f, err := os.OpenFile(a.path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
 	if err != nil {
