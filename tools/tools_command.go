@@ -66,9 +66,9 @@ func startSandboxRunCleaner() {
 			defer ticker.Stop()
 			for {
 				select {
-			case <-ticker.C:
-				cleanSandboxRunDir()
-				cleanCommandRunDir()
+				case <-ticker.C:
+					cleanSandboxRunDir()
+					cleanCommandRunDir()
 				case <-sandboxRunCleanerStop:
 					return
 				}
@@ -137,7 +137,7 @@ func cleanCommandRunDir() {
 }
 
 func registerCommandList(s *server.MCPServer, app *App) {
-	app.register(s, mcp.NewTool("orchestrator_run_command",
+	app.registerTier2(s, mcp.NewTool("orchestrator_run_command",
 		mcp.WithDescription("[Admin] Execute a single, direct shell command with timeout & tracking. Use this for atomic operations (e.g., checking a file version, running a build script). For multi-step work involving judgment or coordination, use orchestrator_submit_task instead."),
 		mcp.WithString("command", mcp.Required(), mcp.Description("The executable to run (e.g. 'git', 'go', 'powershell')")),
 		mcp.WithAny("args", mcp.Description("Arguments for the command. JSON array preferred: [\"arg1\", \"arg2\"]. Example for powershell: [\"-NoProfile\", \"-Command\", \"Get-Date\"]")),
@@ -251,14 +251,14 @@ func registerCommandList(s *server.MCPServer, app *App) {
 					defer activeSandboxRuns.Delete(sandboxDir)
 				}
 
-			// Lifecycle-aware context: derive from app.LifecycleCtx so the
-			// background command is cancelled on shutdown (audit RL-3).
-			// Falls back to Background when LifecycleCtx is not wired.
-			baseCtx := app.LifecycleCtx
-			if baseCtx == nil {
-				baseCtx = context.Background()
-			}
-			bgCtx, cancel := context.WithTimeout(baseCtx, exec.TotalTimeout)
+				// Lifecycle-aware context: derive from app.LifecycleCtx so the
+				// background command is cancelled on shutdown (audit RL-3).
+				// Falls back to Background when LifecycleCtx is not wired.
+				baseCtx := app.LifecycleCtx
+				if baseCtx == nil {
+					baseCtx = context.Background()
+				}
+				bgCtx, cancel := context.WithTimeout(baseCtx, exec.TotalTimeout)
 				defer cancel()
 
 				var res *core.ExecutionResult
@@ -357,7 +357,7 @@ func registerCommandList(s *server.MCPServer, app *App) {
 // orchestrator_run_command background=true. Reads result.json (completed) or
 // meta.json (still running) from outputs/command_runs/<command_id>/.
 func registerGetCommandResult(s *server.MCPServer, app *App) {
-	app.register(s, mcp.NewTool("orchestrator_get_command_result",
+	app.registerTier2(s, mcp.NewTool("orchestrator_get_command_result",
 		mcp.WithDescription("[Admin] Retrieve the result of a background command started with orchestrator_run_command background=true. Returns status, exit_code, stdout, stderr if completed; status='running' if still in progress; or not found if the command_id doesn't exist."),
 		mcp.WithString("command_id", mcp.Required(), mcp.Description("The command_id returned by orchestrator_run_command with background=true")),
 	), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {

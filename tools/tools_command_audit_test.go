@@ -14,7 +14,7 @@ import (
 //
 // Before fix: stopSandboxRunCleaner did not exist; the goroutine ran forever.
 // After fix:  stopSandboxRunCleaner closes a stop channel; the goroutine exits.
-// Source: docs/archive/audits/AUDIT_REPORT_2026-10-24_COMPREHENSIVE.md §RL-1
+// Source: 2026-10-24 comprehensive audit, finding RL-1 (archived locally).
 // -----------------------------------------------------------------------------
 func TestSandboxRunCleaner_StartStopNoLeak(t *testing.T) {
 	// Count goroutines before starting the cleaner.

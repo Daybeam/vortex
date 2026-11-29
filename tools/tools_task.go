@@ -185,19 +185,19 @@ func executionHintForTier(tier string) *core.ExecutionHint {
 // the MCP framework, causing delayed failures (O61). mcp_bindings is an
 // alias for additional_mcps (accepted for backward compatibility).
 var submitTaskKnownFields = map[string]bool{
-	"steps":            true,
-	"group_id":         true,
-	"task":             true,
-	"context_refs":     true,
-	"additional_mcps":  true,
-	"mcp_bindings":     true, // alias for additional_mcps
-	"session_roles":    true,
-	"session_skills":   true,
-	"session_id":       true,
-	"workspace_root":   true,
-	"timeout":          true,
-	"token_budget":     true,
-	"charter":          true,
+	"steps":             true,
+	"group_id":          true,
+	"task":              true,
+	"context_refs":      true,
+	"additional_mcps":   true,
+	"mcp_bindings":      true, // alias for additional_mcps
+	"session_roles":     true,
+	"session_skills":    true,
+	"session_id":        true,
+	"workspace_root":    true,
+	"timeout":           true,
+	"token_budget":      true,
+	"charter":           true,
 	"host_capabilities": true,
 }
 
@@ -787,11 +787,11 @@ orchestrator_submit_task(steps:[{"id":"s1","role_id":"software_engineer","task":
 	}
 
 	app.register(s, mcp.NewTool("orchestrator_submit_decision",
-		mcp.WithDescription("Respond to a blocked step decision. Choices: skip|abort|retry|refine_and_retry (public tier), retry_with_skill:ID|retry_with_context:TEXT|escalate_model:MODEL|create_skill|rewrite_dag|goal_change_requested (admin tier only). For rewrite_dag, pass surgery JSON in 'output' with deprecated_step_id and replacement_steps. For goal_change_requested, pass a TaskCharter JSON in 'output' with intent, non_goals, constraints. For delegation-required decisions, pass choice='fulfill' plus an 'output' JSON string containing the subagent/human result payload. The engine routes by the decision's type, read from decision_id: skip|abort|retry are answered payload-free, so an 'output' you send for one is dropped (the response says output_ignored) instead of being treated as a delegation hand-back. Optionally attach 'human_approval' {enabled, evidence_text, evidence_ref} to log a human review trail."),
+		mcp.WithDescription("Respond to a blocked step decision. Choices: skip|abort|retry|refine_and_retry (public tier), retry_with_skill:ID|retry_with_context:TEXT|escalate_model:MODEL|create_skill|rewrite_dag|goal_change_requested (admin tier only). For rewrite_dag, pass surgery JSON in 'output' with deprecated_step_id and replacement_steps. For goal_change_requested, pass a TaskCharter JSON in 'output' with intent, non_goals, constraints. For a delegation decision, inspect context.kind before choosing fulfill: external_subagent requires an 'output' JSON string containing a SubagentOutput (status, confidence, result, and optional usage/attachments/missing_context); plan requires an 'output' JSON string containing a plan DAG, {\"steps\":[{\"id\":\"s1\",\"role_id\":\"...\",\"task\":\"...\",\"depends_on\":[]}]}; dag_surgery has no prompt and is not fulfillable, so use only its offered choices (currently skip|abort). The engine routes by the decision's type, read from decision_id: skip|abort|retry are answered payload-free, so an 'output' you send for one is dropped (the response says output_ignored) instead of being treated as a delegation hand-back. Optionally attach 'human_approval' {enabled, evidence_text, evidence_ref} to log a human review trail."),
 		mcp.WithString("task_id", mcp.Required()),
 		mcp.WithString("decision_id", mcp.Required()),
 		mcp.WithString("choice", mcp.Required()),
-		mcp.WithString("output", mcp.Description("Optional. The result payload for a delegation decision, with choice='fulfill'; for rewrite_dag/goal_change_requested the surgery/charter JSON. Send nothing for skip|abort|retry — a non-delegation decision ignores it (output_ignored).")),
+		mcp.WithString("output", mcp.Description("Optional. For choice='fulfill', send SubagentOutput JSON when context.kind=external_subagent, or {\"steps\":[...]} plan DAG JSON when context.kind=plan; dag_surgery is not fulfillable. For rewrite_dag/goal_change_requested the surgery/charter JSON. Send nothing for skip|abort|retry — a non-delegation decision ignores it (output_ignored).")),
 		mcp.WithObject("human_approval", mcp.Description("Optional. Attach a structured human-review trail. Fields: enabled (bool), evidence_text (string), evidence_ref (string, e.g. @session:... or a URL). All fields optional; only effective when provided.")),
 	), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		return handleSubmitDecision(app, ctx, req)

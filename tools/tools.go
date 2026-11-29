@@ -142,12 +142,15 @@ const (
 
 // App holds all dependencies injected into tool handlers.
 type App struct {
-	Registry          *config.Registry
-	Scheduler         *core.DirectedEngine
-	TaskStore         store.ITaskStore
-	ExpStore          store.IExperienceStore
-	Schedule          *core.ScheduleManager
-	SStore            *store.ScheduleStore
+	Registry  *config.Registry
+	Scheduler *core.DirectedEngine
+	TaskStore store.ITaskStore
+	ExpStore  store.IExperienceStore
+	Schedule  *core.ScheduleManager
+	SStore    *store.ScheduleStore
+	// ScheduleHistory is nil in file mode; the history endpoint then returns
+	// an empty list instead of an error.
+	ScheduleHistory   store.IScheduleRunHistoryBackend
 	JIT               *jit.JITManager
 	Logger            *obs.Logger
 	CodeIntel         *ci.Handler
@@ -354,6 +357,15 @@ func (app *App) loggedHandler(name string, handler func(context.Context, mcp.Cal
 // register adds a tool to s and wraps its handler with logging.
 func (app *App) register(s *server.MCPServer, tool mcp.Tool, handler func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error)) {
 	s.AddTool(tool, app.loggedHandler(tool.Name, handler))
+}
+
+func (app *App) registerTier2(s *server.MCPServer, tool mcp.Tool, handler func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error)) {
+	app.register(s, tool, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		if EffectiveTier(ctx, app) != TierAdmin {
+			return errResult("permission denied: tool requires admin tier")
+		}
+		return handler(ctx, req)
+	})
 }
 
 func errResult(msg string) (*mcp.CallToolResult, error) {
