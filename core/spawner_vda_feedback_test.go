@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"os"
 	"path/filepath"
@@ -41,7 +42,7 @@ func TestF6_ForcedVisualAuditReportsCaptureOutcome(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(logger.Close)
-	spawner := &Spawner{logger: logger}
+	spawner := &Spawner{logger: logger, outputBase: t.TempDir()}
 	req := &SpawnRequest{TaskID: "task-f6", StepID: "step-f6"}
 	image := filepath.Join(t.TempDir(), "screen.png")
 	if err := os.WriteFile(image, []byte("png-data"), 0600); err != nil {
@@ -62,6 +63,47 @@ func TestF6_ForcedVisualAuditReportsCaptureOutcome(t *testing.T) {
 			wantStatus: "captured",
 			wantCount:  1,
 		},
+		{
+			name: "captured from stdio map",
+			sender: fakeScreenshotSender{result: map[string]any{
+				"attachments": []any{map[string]any{"mime_type": "image/png", "path": image, "label": "screen"}},
+			}},
+			wantStatus: "captured",
+			wantCount:  1,
+		},
+		{
+			name: "captured from MCP image content",
+			sender: fakeScreenshotSender{result: map[string]any{"content": []any{
+				map[string]any{"type": "text", "text": "screenshot captured"},
+				map[string]any{"type": "image", "data": base64.StdEncoding.EncodeToString([]byte("png-data")), "mimeType": "image/png"},
+			}}},
+			wantStatus: "captured",
+			wantCount:  1,
+		},
+		{
+			name: "malformed MCP image content",
+			sender: fakeScreenshotSender{result: map[string]any{"content": []any{
+				map[string]any{"type": "image", "data": "not-base64", "mimeType": "image/png"},
+			}}},
+			wantStatus: "invalid_response",
+		},
+		{
+			name: "MCP tool error",
+			sender: fakeScreenshotSender{result: map[string]any{
+				"isError": true, "content": []any{map[string]any{"type": "text", "text": "no browser connected"}},
+			}},
+			wantStatus: "capture_error",
+		},
+		{
+			name:       "MCP text-only result",
+			sender:     fakeScreenshotSender{result: map[string]any{"content": []any{map[string]any{"type": "text", "text": "done"}}}},
+			wantStatus: "empty",
+		},
+		{
+			name:       "malformed stdio map",
+			sender:     fakeScreenshotSender{result: map[string]any{"attachments": "not-an-array"}},
+			wantStatus: "invalid_response",
+		},
 		{name: "capture error", sender: fakeScreenshotSender{err: errors.New("capture failed")}, wantStatus: "capture_error"},
 		{name: "empty", sender: fakeScreenshotSender{result: schemas.SubagentOutput{}}, wantStatus: "empty"},
 		{name: "invalid response", sender: fakeScreenshotSender{result: "not an output"}, wantStatus: "invalid_response"},
@@ -69,7 +111,7 @@ func TestF6_ForcedVisualAuditReportsCaptureOutcome(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			st := &vdaState{}
-			spawner.captureForcedVisualAudit(context.Background(), tt.sender, req, "ghost", st)
+			spawner.captureForcedVisualAudit(context.Background(), tt.sender, req, "ghost", "capture_screenshot", st)
 			if len(st.captured) != tt.wantCount || len(st.turnAttachments) != tt.wantCount {
 				t.Fatalf("captured=%d turnAttachments=%d, want %d", len(st.captured), len(st.turnAttachments), tt.wantCount)
 			}
@@ -89,6 +131,30 @@ func TestF6_ForcedVisualAuditReportsCaptureOutcome(t *testing.T) {
 				t.Fatalf("successful capture missing evidence: %q", joined)
 			}
 		})
+	}
+}
+
+// F6 regression: ENGINE_EVAL_VALIDATION_PLAN-2026-11-27.md — screenshot files
+// must stay under the task output directory even when IDs are malformed.
+func TestF6_ScreenshotOutputDirRejectsTraversal(t *testing.T) {
+	base := t.TempDir()
+	for _, ids := range [][2]string{
+		{"../escape", "step"},
+		{"task", "../../escape"},
+		{`..\escape`, "step"},
+		{"task", `..\escape`},
+		{"C:/escape", "step"},
+	} {
+		if dir, err := screenshotOutputDir(base, ids[0], ids[1]); err == nil {
+			t.Fatalf("screenshotOutputDir(%q, %q)=%q, want rejection", ids[0], ids[1], dir)
+		}
+	}
+	dir, err := screenshotOutputDir(base, "task", "step")
+	if err != nil {
+		t.Fatalf("screenshotOutputDir: %v", err)
+	}
+	if want := filepath.Join(base, "task", "step", "vda"); dir != want {
+		t.Fatalf("screenshotOutputDir=%q, want %q", dir, want)
 	}
 }
 

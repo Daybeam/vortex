@@ -114,7 +114,13 @@ func (p *RemoteProvider) Execute(ctx context.Context, req ExecRequest) (*ExecRes
 }
 
 func (p *RemoteProvider) CloseSession(sessionID string) error {
-	httpReq, err := http.NewRequest(http.MethodPost, p.baseURL+"/session/"+sessionID+"/close", nil)
+	// audit NEW-RL-1: use context-aware request so shutdown can cancel
+	// an in-flight close. The interface doesn't pass ctx, so create one
+	// with a timeout aligned to the client's 120s default.
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+"/session/"+sessionID+"/close", nil)
 	if err != nil {
 		return fmt.Errorf("remote-sandbox: create close request: %w", err)
 	}
