@@ -1,7 +1,6 @@
 package core
 
 import (
-	"os"
 	"sync"
 	"testing"
 )
@@ -9,8 +8,7 @@ import (
 // TestInvalidateMCPEnvCache verifies that InvalidateMCPEnvCache clears the
 // mcpEnvCache so subsequent cachedGetenv calls re-read os.Getenv.
 func TestInvalidateMCPEnvCache(t *testing.T) {
-	os.Setenv("TEST_MCP_CACHE_KEY", "first_value")
-	defer os.Unsetenv("TEST_MCP_CACHE_KEY")
+	t.Setenv("TEST_MCP_CACHE_KEY", "first_value")
 
 	// Populate cache
 	val := cachedGetenv("TEST_MCP_CACHE_KEY")
@@ -24,7 +22,7 @@ func TestInvalidateMCPEnvCache(t *testing.T) {
 	}
 
 	// Change env var (simulating .env hot-reload)
-	os.Setenv("TEST_MCP_CACHE_KEY", "second_value")
+	t.Setenv("TEST_MCP_CACHE_KEY", "second_value")
 
 	// Without invalidation, cache returns stale value
 	val = cachedGetenv("TEST_MCP_CACHE_KEY")
@@ -47,8 +45,7 @@ func TestInvalidateMCPEnvCache(t *testing.T) {
 // re-call os.Getenv).
 func TestCachedGetenv_NonExistentKey(t *testing.T) {
 	key := "TEST_MCP_CACHE_NONEXISTENT_KEY"
-	os.Unsetenv(key)
-	defer os.Unsetenv(key)
+	t.Setenv(key, "")
 
 	// First call: os.Getenv returns "", caches ""
 	val := cachedGetenv(key)
@@ -93,8 +90,7 @@ func TestInvalidateMCPEnvCache_EmptyCache(t *testing.T) {
 func TestInvalidateMCPEnvCache_MultipleKeys(t *testing.T) {
 	keys := []string{"TEST_MCP_MULTI_1", "TEST_MCP_MULTI_2", "TEST_MCP_MULTI_3"}
 	for i, k := range keys {
-		os.Setenv(k, "val"+string(rune('0'+i)))
-		defer os.Unsetenv(k)
+		t.Setenv(k, "val"+string(rune('0'+i)))
 	}
 
 	// Populate cache for all keys
@@ -125,8 +121,7 @@ func TestInvalidateMCPEnvCache_MultipleKeys(t *testing.T) {
 // Run with -race to detect data races.
 func TestCachedGetenv_ConcurrentAccess(t *testing.T) {
 	key := "TEST_MCP_CACHE_CONCURRENT"
-	os.Setenv(key, "concurrent_value")
-	defer os.Unsetenv(key)
+	t.Setenv(key, "concurrent_value")
 
 	var wg sync.WaitGroup
 	for i := 0; i < 50; i++ {

@@ -1,6 +1,7 @@
 package core
 
 import (
+	"runtime"
 	"testing"
 	"time"
 
@@ -49,6 +50,11 @@ func newDelegationTestEngine(t *testing.T) *DirectedEngine {
 
 	engine := NewDirectedEngine(reg, ts, expStore, nil, logger, nil, outDir, outDir, nil)
 	t.Cleanup(func() { engine.Stop() })
+	t.Cleanup(func() {
+		if runtime.GOOS == "windows" {
+			time.Sleep(200 * time.Millisecond)
+		}
+	})
 	return engine
 }
 

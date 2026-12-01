@@ -87,7 +87,7 @@ func TestExecuteCode_FailureIncludesExitCode(t *testing.T) {
 // Default: _core is first (backward compat). With
 // VORTEX_CORE_TOOLS_ORDER=last, _core is appended after domain MCPs.
 func TestBuildMCPServers_CoreToolsOrderDefault(t *testing.T) {
-	os.Unsetenv("VORTEX_CORE_TOOLS_ORDER")
+	t.Setenv("VORTEX_CORE_TOOLS_ORDER", "")
 	servers := buildMCPServersForTest(t, false)
 	if len(servers) == 0 {
 		t.Fatal("expected at least one server")
@@ -98,8 +98,7 @@ func TestBuildMCPServers_CoreToolsOrderDefault(t *testing.T) {
 }
 
 func TestBuildMCPServers_CoreToolsOrderLast(t *testing.T) {
-	os.Setenv("VORTEX_CORE_TOOLS_ORDER", "last")
-	defer os.Unsetenv("VORTEX_CORE_TOOLS_ORDER")
+	t.Setenv("VORTEX_CORE_TOOLS_ORDER", "last")
 	servers := buildMCPServersForTest(t, false)
 	if len(servers) == 0 {
 		t.Fatal("expected at least one server")
