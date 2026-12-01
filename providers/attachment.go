@@ -9,7 +9,8 @@ import (
 )
 
 const (
-	maxImageDimension = 2048
+	maxImageDimension = 1568 // reduces VLM token cost ~1.7x vs 2048
+	minImageDimension = 512  // preserves text readability — don't shrink below this
 	resizeThreshold   = 1 << 20 // 1MB — images larger than this are resized
 )
 
@@ -48,39 +49,45 @@ func resizeImage(data []byte, mimeType string) ([]byte, error) {
 	bounds := img.Bounds()
 	w, h := bounds.Dx(), bounds.Dy()
 	if w <= maxImageDimension && h <= maxImageDimension {
-		return data, nil // already within limits
+		return data, nil
 	}
 
-	// Scale preserving aspect ratio.
+	// Scale preserving aspect ratio to fit maxImageDimension.
+	var newW, newH int
 	if w > h {
-		h = h * maxImageDimension / w
-		w = maxImageDimension
+		newW = maxImageDimension
+		newH = h * maxImageDimension / w
 	} else {
-		w = w * maxImageDimension / h
-		h = maxImageDimension
+		newH = maxImageDimension
+		newW = w * maxImageDimension / h
 	}
-	if w < 1 {
-		w = 1
+
+	// Don't shrink below minImageDimension — would make text unreadable.
+	if newW < minImageDimension || newH < minImageDimension {
+		return data, nil
 	}
-	if h < 1 {
-		h = 1
+	if newW < 1 {
+		newW = 1
+	}
+	if newH < 1 {
+		newH = 1
 	}
 
 	// Nearest-neighbor resize (stdlib-only, no x/image dependency).
-	// Quality is lower than bilinear but sufficient for token-cost capping.
-	dst := image.NewRGBA(image.Rect(0, 0, w, h))
+	dst := image.NewRGBA(image.Rect(0, 0, newW, newH))
 	srcW, srcH := bounds.Dx(), bounds.Dy()
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			sx := bounds.Min.X + x*srcW/w
-			sy := bounds.Min.Y + y*srcH/h
+	for y := 0; y < newH; y++ {
+		for x := 0; x < newW; x++ {
+			sx := bounds.Min.X + x*srcW/newW
+			sy := bounds.Min.Y + y*srcH/newH
 			dst.Set(x, y, img.At(sx, sy))
 		}
 	}
 
 	var buf bytes.Buffer
 	if mimeType == "image/png" {
-		if err := png.Encode(&buf, dst); err != nil {
+		enc := png.Encoder{CompressionLevel: png.BestCompression}
+		if err := enc.Encode(&buf, dst); err != nil {
 			return data, nil
 		}
 	} else {
@@ -89,4 +96,27 @@ func resizeImage(data []byte, mimeType string) ([]byte, error) {
 		}
 	}
 	return buf.Bytes(), nil
+}
+
+// CompressImageFile reads an image file, resizes if it exceeds the threshold,
+// and overwrites the file in-place with the compressed version. This is the
+// entry-point preprocessor for image attachments arriving via chat or spawner.
+// Non-image files and small images are left untouched. Returns nil if no
+// compression was needed or if compression failed (graceful degradation).
+func CompressImageFile(path, mimeType string) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	if len(data) <= resizeThreshold {
+		return nil
+	}
+	if mimeType != "image/png" && mimeType != "image/jpeg" && mimeType != "image/jpg" {
+		return nil
+	}
+	resized, err := resizeImage(data, mimeType)
+	if err != nil || len(resized) >= len(data) {
+		return nil
+	}
+	return os.WriteFile(path, resized, 0644)
 }
