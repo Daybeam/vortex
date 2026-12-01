@@ -6,6 +6,15 @@ import (
 )
 
 // UsageStats tracks token consumption across different models.
+//
+// audit NOTE (2026-11-21): All maps share a single sync.RWMutex. This is
+// safe and sufficient because RecordUsage/RecordEmbedding are each called
+// from a single site, once per LLM/embedding response completion (not per
+// token or per request). The lock is held for microseconds per call, so
+// even with 50 concurrent completions the worst-case wait is negligible
+// compared to the seconds-long API round-trip. If profiling ever shows
+// mutex contention here (e.g., >1000 concurrent completions), switch to
+// per-model sharded counters or sync.Map[Model]*atomic.Int64.
 type UsageStats struct {
 	Mu               sync.RWMutex
 	TotalTokens      map[string]int64 `json:"total_tokens"`
@@ -81,9 +90,10 @@ func (s *UsageStats) RecordEmbedding(provider, model string, inputTokens int) {
 }
 
 func (s *UsageStats) GetSnapshot() map[string]any {
+	// audit FIX 2026-11-30: move observability.GetGlobalMetrics().GetSnapshot()
+	// outside the RLock — it has no dependency on UsageStats state and was
+	// unnecessarily extending the read-lock hold time.
 	s.Mu.RLock()
-	defer s.Mu.RUnlock()
-
 	snapshot := make(map[string]any)
 	for model, total := range s.TotalTokens {
 		snapshot[model] = map[string]any{
@@ -96,22 +106,19 @@ func (s *UsageStats) GetSnapshot() map[string]any {
 		}
 	}
 
-	// Add observability metrics (ADDED 2026-08-28)
-	metrics := observability.GetGlobalMetrics().GetSnapshot()
-	for k, v := range metrics {
-		snapshot["_observability_"+k] = v
-	}
-
-	// Embedding ledger (ADDED 2026-10-12): embedding models never enter the
-	// per-model loop above (no TotalTokens entries), so they are exposed as
-	// their own block: { "<model>": {input_tokens, calls}, ... }. Always
-	// present (possibly empty) so consumers don't need existence checks.
 	embedding := make(map[string]any)
 	for model, tokens := range s.EmbeddingInputTokens {
 		embedding[model] = map[string]any{
 			"input_tokens": tokens,
 			"calls":        s.EmbeddingCalls[model],
 		}
+	}
+	s.Mu.RUnlock()
+
+	// Observability metrics — no dependency on UsageStats lock state.
+	metrics := observability.GetGlobalMetrics().GetSnapshot()
+	for k, v := range metrics {
+		snapshot["_observability_"+k] = v
 	}
 	snapshot["_embedding"] = embedding
 
