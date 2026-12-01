@@ -106,6 +106,8 @@ func TestInitEditionSubsystems_StopsOnError(t *testing.T) {
 	}
 }
 
+// TestSetupSubsystems checks edition-independent wiring; F9-V02 moved the
+// standard-only promoter assertion into its own build-tagged test.
 func TestSetupSubsystems(t *testing.T) {
 	srv := server.NewMCPServer("test", "1.0.0")
 	app := &App{}
@@ -115,9 +117,6 @@ func TestSetupSubsystems(t *testing.T) {
 	}
 	if _, ok := registry.Subsystems["fastpath"]; !ok {
 		t.Error("expected 'fastpath' to be registered in global registry")
-	}
-	if app.Promoter == nil {
-		t.Error("expected Promoter to be initialized by promoterSubsystem.Init")
 	}
 }
 
@@ -152,9 +151,9 @@ func TestDiscoverActions_PublicTierFilters(t *testing.T) {
 		Name:        "config",
 		Description: "Config subsystem",
 		Actions: map[string]Action{
-			"get_config":  {Name: "get_config", Description: "Get config"},
-			"set_config":  {Name: "set_config", Description: "Set config"},
-			"list_roles":  {Name: "list_roles", Description: "List roles"},
+			"get_config": {Name: "get_config", Description: "Get config"},
+			"set_config": {Name: "set_config", Description: "Set config"},
+			"list_roles": {Name: "list_roles", Description: "List roles"},
 		},
 	})
 	out, err := r.discoverActions("config", TierPublic)
