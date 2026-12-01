@@ -484,7 +484,7 @@ func runHub(reg *config.Registry, logger *obs.Logger, root, outputBase, tmpBase,
 
 	// ── Schedule Manager ──────────────────────────────────────────────────
 	sm := core.NewScheduleManager(scheduler, es, ss, logger)
-	wireScheduleDelivery(sm, s.DB, s.TaskRegistry)
+	wireScheduleDelivery(rootCtx, sm, s.DB, s.TaskRegistry)
 	sm.SetLifecycleCtx(rootCtx)
 	sm.Start()
 	defer sm.Stop()
