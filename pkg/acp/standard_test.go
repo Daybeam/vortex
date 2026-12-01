@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -368,9 +367,7 @@ func TestACP_StandardDialect_ProtocolVersionNegotiation(t *testing.T) {
 
 func TestACP_VORTEX_ACP_DIALECT_StandardForced(t *testing.T) {
 	// VORTEX_ACP_DIALECT=standard forces standard mode even without protocolVersion.
-	old := os.Getenv("VORTEX_ACP_DIALECT")
-	os.Setenv("VORTEX_ACP_DIALECT", "standard")
-	defer os.Setenv("VORTEX_ACP_DIALECT", old)
+	t.Setenv("VORTEX_ACP_DIALECT", "standard")
 
 	out := runStandardACP(t, &eventMockEngine{},
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`+"\n")
@@ -388,9 +385,7 @@ func TestACP_VORTEX_ACP_DIALECT_StandardForced(t *testing.T) {
 
 func TestACP_VORTEX_ACP_DIALECT_LegacyForced(t *testing.T) {
 	// VORTEX_ACP_DIALECT=legacy forces legacy mode even with protocolVersion.
-	old := os.Getenv("VORTEX_ACP_DIALECT")
-	os.Setenv("VORTEX_ACP_DIALECT", "legacy")
-	defer os.Setenv("VORTEX_ACP_DIALECT", old)
+	t.Setenv("VORTEX_ACP_DIALECT", "legacy")
 
 	out := runStandardACP(t, &eventMockEngine{},
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}`+"\n")
