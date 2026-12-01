@@ -15,6 +15,7 @@ func (s *DirectedEngine) handleOutput(
 	if result == nil {
 		return
 	}
+	s.recordSpawnUsage(graph.TaskID, step, result)
 
 	// ── Phase 0.1: Token Budget Deduction (ADDED 2026-08-30) ─────────────
 	if result != nil && result.Output.Usage != nil && result.Output.Usage.TotalTokens > 0 && s.budgetGuard != nil {

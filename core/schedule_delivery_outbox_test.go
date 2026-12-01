@@ -4,10 +4,14 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/daybeam/vortex/schemas"
 	"github.com/daybeam/vortex/store"
@@ -77,6 +81,136 @@ func TestScheduleDeliveryOutbox_WebhookSuccessConfirms(t *testing.T) {
 	}
 	if status != "delivered" || delivered != 1 {
 		t.Fatalf("status=%s delivered=%d, want delivered/1", status, delivered)
+	}
+}
+
+// Regression for F9-D21: legacy/corrupt-but-valid JSON may omit result or set it
+// to null; delivery must normalize it instead of panicking the outbox loop.
+func TestScheduleDeliveryOutbox_MissingResultDoesNotPanic(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		result string
+	}{
+		{name: "omitted"},
+		{name: "null", result: `,"result":null`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sm, db := newScheduleDeliveryOutbox(t)
+			var body struct {
+				TaskResult map[string]any `json:"task_result"`
+			}
+			sm.httpClient = &http.Client{Transport: &mockTransport{fn: func(req *http.Request) (*http.Response, error) {
+				if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+					t.Fatalf("decode webhook: %v", err)
+				}
+				return &http.Response{StatusCode: 204, Body: http.NoBody}, nil
+			}}}
+			text := fmt.Sprintf(`{"delivery":{"schedule_id":"sched_legacy","target":{"mode":"webhook","webhook_url":"https://192.0.2.1/hook"}},"task_id":"task_legacy"%s}`, tc.result)
+			if _, err := db.Exec(`INSERT INTO chat_outbox (kind, dedupe_key, text, status) VALUES (?, ?, ?, 'pending')`,
+				scheduleWebhookKind, "schedule_legacy|task_legacy|schedule_webhook", text); err != nil {
+				t.Fatal(err)
+			}
+
+			sm.deliverQueuedResults()
+
+			if body.TaskResult["task_id"] != "task_legacy" {
+				t.Fatalf("webhook task_id = %v, want task_legacy", body.TaskResult["task_id"])
+			}
+			var status string
+			if err := db.QueryRow(`SELECT status FROM chat_outbox WHERE kind = ?`, scheduleWebhookKind).Scan(&status); err != nil {
+				t.Fatal(err)
+			}
+			if status != "delivered" {
+				t.Fatalf("outbox status = %s, want delivered", status)
+			}
+		})
+	}
+}
+
+type claimRecordingOutbox struct {
+	store.IChatOutbox
+	holder string
+	limit  int
+	lease  time.Duration
+}
+
+func (o *claimRecordingOutbox) ClaimPendingKinds(_ context.Context, holder string, limit int, lease time.Duration, _ []string) ([]store.OutboxItem, error) {
+	o.holder, o.limit, o.lease = holder, limit, lease
+	return nil, nil
+}
+
+// Regression for F9-D17: a batch claim must not leave later rows leased while
+// earlier deliveries run, and its holder must distinguish processes on one host.
+func TestScheduleDeliveryOutbox_ClaimContractKeepsLeaseLive(t *testing.T) {
+	outbox := &claimRecordingOutbox{}
+	sm := &ScheduleManager{logger: newTestLogger(t), deliveryOutbox: outbox}
+	sm.deliverQueuedResults()
+	if outbox.limit != 1 {
+		t.Errorf("claim limit = %d, want 1 so unstarted rows are not leased behind a slow send", outbox.limit)
+	}
+	if outbox.lease < 2*deliveryOpTimeout {
+		t.Errorf("claim lease = %s, want at least %s to cover delivery and confirmation", outbox.lease, 2*deliveryOpTimeout)
+	}
+	if !strings.Contains(outbox.holder, fmt.Sprintf("pid=%d", os.Getpid())) {
+		t.Errorf("claim holder = %q, want a process-unique holder", outbox.holder)
+	}
+}
+
+type blockingSessionDeliverer struct {
+	started chan struct{}
+	release chan struct{}
+}
+
+func (d *blockingSessionDeliverer) DeliverToSession(context.Context, string, string, string, map[string]any) error {
+	d.started <- struct{}{}
+	<-d.release
+	return nil
+}
+
+// Regression for F9-D17: while the first send is blocked, no second row may be
+// reserved under the same short lease and taken over by another hub.
+func TestScheduleDeliveryOutbox_DoesNotLeaseQueuedRowsBehindSlowSend(t *testing.T) {
+	sm, db := newScheduleDeliveryOutbox(t)
+	deliverer := &blockingSessionDeliverer{started: make(chan struct{}, 2), release: make(chan struct{})}
+	sm.sessionDeliverer = deliverer
+	delivery := schemas.ScheduleDelivery{ScheduleID: "sched_slow", Target: schemas.DeliverTarget{
+		Mode: "session_current", SessionID: "session_1", OnMissing: "inbox",
+	}}
+	for _, taskID := range []string{"task_slow_1", "task_slow_2"} {
+		if err := sm.QueueCompletedDelivery(delivery, taskID, map[string]any{"status": "completed"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	done := make(chan struct{})
+	go func() {
+		sm.deliverQueuedResults()
+		close(done)
+	}()
+	select {
+	case <-deliverer.started:
+	case <-time.After(5 * time.Second):
+		close(deliverer.release)
+		<-done
+		t.Fatal("first delivery did not start")
+	}
+	var claimed int
+	queryErr := db.QueryRow(`SELECT COUNT(*) FROM chat_outbox WHERE status = 'claimed'`).Scan(&claimed)
+	close(deliverer.release)
+	<-done
+	if queryErr != nil {
+		t.Fatal(queryErr)
+	}
+	if claimed != 1 {
+		t.Fatalf("claimed rows while first send was blocked = %d, want 1", claimed)
+	}
+	sm.deliverQueuedResults()
+	var delivered int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM chat_outbox WHERE status = 'delivered'`).Scan(&delivered); err != nil {
+		t.Fatal(err)
+	}
+	if delivered != 2 {
+		t.Fatalf("delivered rows after draining = %d, want 2", delivered)
 	}
 }
 
@@ -260,6 +394,23 @@ func TestDeliverWebhook_RejectsRedirectToPrivateNetwork(t *testing.T) {
 	}
 }
 
+// Regression for F9-D23: special-use ranges are not globally routable and must
+// be rejected before a webhook can reach services behind them.
+func TestValidateWebhookURL_RejectsSpecialUseRanges(t *testing.T) {
+	for _, raw := range []string{
+		"https://100.64.0.1/hook",
+		"https://198.18.0.1/hook",
+		"https://240.0.0.1/hook",
+	} {
+		if err := validateWebhookURL(raw); err == nil {
+			t.Errorf("validateWebhookURL(%q) unexpectedly succeeded", raw)
+		}
+	}
+	if err := validateWebhookURL("https://8.8.8.8/hook"); err != nil {
+		t.Errorf("public positive control rejected: %v", err)
+	}
+}
+
 func TestValidateWebhookURL_RejectsLinkLocalAndCredentials(t *testing.T) {
 	for _, raw := range []string{
 		"https://169.254.169.254/latest",
@@ -326,6 +477,178 @@ func TestRecoverScheduleDeliveries_RebuildsFromTerminalTasks(t *testing.T) {
 	}
 }
 
+// Regression for F9-D24: cancelled tasks are terminal and their normal event
+// producer can be missed if the process dies after the durable status write.
+func TestRecoverScheduleDeliveries_RebuildsCancelledTask(t *testing.T) {
+	db, err := store.InitDB(filepath.Join(t.TempDir(), "runtime.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	tr := store.NewSQLiteTaskBackend(db)
+	delivery := schemas.ScheduleDelivery{
+		ScheduleID: "sched_cancelled_recover", OwnerID: "user_recover",
+		Target: schemas.DeliverTarget{Mode: "session_current", SessionID: "session_recover"},
+	}
+	graphJSON, err := json.Marshal(map[string]any{
+		"task_id": "task_cancelled_recover", "status": "cancelled", "delivery": delivery,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.SaveTask(context.Background(), "task_cancelled_recover", "cancelled", graphJSON); err != nil {
+		t.Fatal(err)
+	}
+	sm := &ScheduleManager{
+		logger: newTestLogger(t), deliveryOutbox: store.NewSQLiteChatOutbox(db), taskRegistry: tr,
+	}
+	recovered, err := sm.RecoverScheduleDeliveries(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recovered != 1 {
+		t.Fatalf("recovered = %d, want 1 for cancelled terminal task", recovered)
+	}
+}
+
+// An aborted ledger row means a human discarded the task; startup must not
+// resurrect a user-visible delivery for it.
+func TestRecoverScheduleDeliveries_SkipsAbortedTask(t *testing.T) {
+	db, err := store.InitDB(filepath.Join(t.TempDir(), "runtime.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	tr := store.NewSQLiteTaskBackend(db)
+	delivery := schemas.ScheduleDelivery{
+		ScheduleID: "sched_aborted_recover", OwnerID: "user_recover",
+		Target: schemas.DeliverTarget{Mode: "session_current", SessionID: "session_recover"},
+	}
+	graphJSON, err := json.Marshal(map[string]any{
+		"task_id": "task_aborted_recover", "status": "running", "delivery": delivery,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.SaveTask(context.Background(), "task_aborted_recover", "aborted", graphJSON); err != nil {
+		t.Fatal(err)
+	}
+	sm := &ScheduleManager{
+		logger: newTestLogger(t), deliveryOutbox: store.NewSQLiteChatOutbox(db), taskRegistry: tr,
+	}
+	recovered, err := sm.RecoverScheduleDeliveries(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recovered != 0 {
+		t.Fatalf("recovered = %d, want 0 for discarded task", recovered)
+	}
+}
+
+// Regression for F9-D15: startup recovery scanned only the newest 1000 tasks.
+func TestRecoverScheduleDeliveries_ScansBeyondNewest1000(t *testing.T) {
+	db, err := store.InitDB(filepath.Join(t.TempDir(), "runtime.db"))
+	if err != nil {
+		t.Fatalf("InitDB: %v", err)
+	}
+	t.Cleanup(func() { db.Close() })
+
+	delivery := schemas.ScheduleDelivery{
+		ScheduleID: "sched_recover_old",
+		OwnerID:    "user_recover",
+		Target:     schemas.DeliverTarget{Mode: "session_current", SessionID: "session_recover", OnMissing: "inbox"},
+	}
+	graphJSON, err := json.Marshal(map[string]any{
+		"task_id": "task_recover_old", "status": "completed", "delivery": delivery,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	stmt, err := tx.Prepare(`INSERT INTO tasks (task_id, status, graph_json, updated_at) VALUES (?, ?, ?, ?)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stmt.Close()
+	for i := 0; i < 1000; i++ {
+		if _, err := stmt.Exec(fmt.Sprintf("task_fresh_%04d", i), "running", []byte(`{}`), "2026-11-30 10:00:00"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := stmt.Exec("task_recover_old", "completed", graphJSON, "2000-01-01 00:00:00"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	sm := &ScheduleManager{
+		logger:         newTestLogger(t),
+		deliveryOutbox: store.NewSQLiteChatOutbox(db),
+		taskRegistry:   store.NewSQLiteTaskBackend(db),
+	}
+	recovered, err := sm.RecoverScheduleDeliveries(context.Background())
+	if err != nil {
+		t.Fatalf("RecoverScheduleDeliveries: %v", err)
+	}
+	if recovered != 1 {
+		t.Fatalf("recovered = %d, want 1 for the terminal task older than the 1000-task scan window", recovered)
+	}
+	if got := deliveryCount(t, db, scheduleSessionKind); got != 1 {
+		t.Fatalf("after recovery, outbox rows = %d, want 1", got)
+	}
+}
+
+// Regression for F9-D16: purging delivered rows must not erase schedule dedupe.
+func TestRecoverScheduleDeliveries_DoesNotRequeueAfterOutboxPurge(t *testing.T) {
+	sm, db := newScheduleDeliveryOutbox(t)
+	sm.SetTaskRegistry(store.NewSQLiteTaskBackend(db))
+	ctx := context.Background()
+	delivery := schemas.ScheduleDelivery{
+		ScheduleID: "sched_recover_purge",
+		OwnerID:    "user_recover",
+		Target:     schemas.DeliverTarget{Mode: "session_current", SessionID: "session_recover"},
+	}
+	graphJSON, err := json.Marshal(map[string]any{
+		"task_id": "task_recover_purge", "status": "completed", "delivery": delivery,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sm.taskRegistry.SaveTask(ctx, "task_recover_purge", "completed", graphJSON); err != nil {
+		t.Fatal(err)
+	}
+	if recovered, err := sm.RecoverScheduleDeliveries(ctx); err != nil || recovered != 1 {
+		t.Fatalf("initial recovery: recovered=%d err=%v", recovered, err)
+	}
+
+	items, err := sm.deliveryOutbox.ClaimPendingKinds(ctx, "hub-A", 10, time.Minute, []string{scheduleSessionKind})
+	if err != nil || len(items) != 1 {
+		t.Fatalf("claim schedule delivery: items=%v err=%v", items, err)
+	}
+	if confirmed, err := sm.deliveryOutbox.MarkDelivered(ctx, items[0].ID, "hub-A"); err != nil || !confirmed {
+		t.Fatalf("mark schedule delivered: confirmed=%v err=%v", confirmed, err)
+	}
+	purged, err := sm.deliveryOutbox.Purge(ctx, time.Now().UTC().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if purged != 0 {
+		t.Fatalf("Purge removed %d schedule dedupe rows, want 0", purged)
+	}
+	if recovered, err := sm.RecoverScheduleDeliveries(ctx); err != nil || recovered != 0 {
+		t.Fatalf("recovery after purge: recovered=%d err=%v, want 0", recovered, err)
+	}
+	if got := deliveryCount(t, db, scheduleSessionKind); got != 1 {
+		t.Fatalf("schedule outbox rows after purge = %d, want 1", got)
+	}
+}
+
 func TestRecoverScheduleDeliveries_SkipsNonTerminalAndNoDelivery(t *testing.T) {
 	db, err := store.InitDB(filepath.Join(t.TempDir(), "runtime.db"))
 	if err != nil {
@@ -364,5 +687,86 @@ func TestRecoverScheduleDeliveries_NilSafe(t *testing.T) {
 	recovered, err := sm.RecoverScheduleDeliveries(context.Background())
 	if err != nil || recovered != 0 {
 		t.Fatalf("nil-safe: recovered=%d err=%v, want 0/nil", recovered, err)
+	}
+}
+
+type concurrentRecoveryRegistry struct {
+	store.TaskRegistry
+	db      *sql.DB
+	target  string
+	updated bool
+}
+
+func (r *concurrentRecoveryRegistry) advanceTarget(ctx context.Context, updatedAt string) error {
+	if r.updated {
+		return nil
+	}
+	r.updated = true
+	_, err := r.db.ExecContext(ctx, `UPDATE tasks SET status='completed', updated_at=? WHERE task_id=?`, updatedAt, r.target)
+	return err
+}
+
+func (r *concurrentRecoveryRegistry) ListTasksAfter(ctx context.Context, afterUpdatedAt, afterTaskID string, limit int) ([]store.TaskRow, error) {
+	rows, err := r.TaskRegistry.ListTasksAfter(ctx, afterUpdatedAt, afterTaskID, limit)
+	if err == nil && len(rows) == limit {
+		err = r.advanceTarget(ctx, rows[len(rows)-1].UpdatedAt)
+	}
+	return rows, err
+}
+
+func (r *concurrentRecoveryRegistry) ListTasksByTaskIDAfter(ctx context.Context, afterTaskID string, limit int) ([]store.TaskRow, error) {
+	rows, err := r.TaskRegistry.(store.TaskIDLister).ListTasksByTaskIDAfter(ctx, afterTaskID, limit)
+	if err == nil && len(rows) == limit {
+		err = r.advanceTarget(ctx, rows[len(rows)-1].UpdatedAt)
+	}
+	return rows, err
+}
+
+// Regression for F9-D26: second-resolution update timestamps can move a row
+// before an (updated_at, task_id) cursor while a recovery scan is paginating.
+func TestRecoverScheduleDeliveries_ConcurrentUpdateDoesNotSkipTask(t *testing.T) {
+	db, err := store.InitDB(filepath.Join(t.TempDir(), "runtime.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	ctx := context.Background()
+	delivery := schemas.ScheduleDelivery{
+		ScheduleID: "sched_cursor_probe", OwnerID: "user_recover",
+		Target: schemas.DeliverTarget{Mode: "session_current", SessionID: "session_recover"},
+	}
+	graphJSON, _ := json.Marshal(map[string]any{"task_id": "z_target", "status": "completed", "delivery": delivery})
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	stmt, err := tx.Prepare(`INSERT INTO tasks (task_id, status, graph_json, updated_at) VALUES (?, ?, ?, ?)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stmt.Close()
+	for i := 0; i < 500; i++ {
+		if _, err := stmt.Exec(fmt.Sprintf("m%04d", i+500), "running", []byte(`{}`), "2026-11-30 12:00:00"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := stmt.Exec("z_target", "completed", graphJSON, "2000-01-01 00:00:00"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	registry := &concurrentRecoveryRegistry{TaskRegistry: store.NewSQLiteTaskBackend(db), db: db, target: "z_target"}
+	sm := &ScheduleManager{logger: newTestLogger(t), deliveryOutbox: store.NewSQLiteChatOutbox(db), taskRegistry: registry}
+	recovered, err := sm.RecoverScheduleDeliveries(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !registry.updated {
+		t.Fatal("probe did not update the target during pagination")
+	}
+	if recovered != 1 {
+		t.Fatalf("single recovery scan recovered %d deliveries, want 1", recovered)
 	}
 }

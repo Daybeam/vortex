@@ -48,6 +48,10 @@ func (s *DirectedEngine) executeStep(ctx context.Context, graph *schemas.TaskGra
 		req, spawnCtx := s.buildStepSpawnRequest(ctx, graph, step, dynTemp)
 		ctx = spawnCtx
 		result, err := s.spawner.Spawn(ctx, req)
+		s.recordSpawnUsage(graph.TaskID, step, result)
+		if result == nil {
+			s.recordSpawnErrorUsage(graph.TaskID, step, err)
+		}
 		if err != nil {
 			switch s.handleStepSpawnError(ctx, graph, step, role, err) {
 			case stepErrorReturn:

@@ -23,6 +23,10 @@ const (
 	// session delivery path and all outbox DB writes that would otherwise
 	// hang indefinitely on context.Background().
 	deliveryOpTimeout = 30 * time.Second
+
+	// One delivery and its confirmation each get a full operation timeout.
+	scheduleDeliveryClaimLease = 2*deliveryOpTimeout + 5*time.Second
+	scheduleDeliveryPassLimit  = 10
 )
 
 type scheduleDeliveryPayload struct {
@@ -193,32 +197,47 @@ func (sm *ScheduleManager) deliveryLoop() {
 	}
 }
 
+func scheduleDeliveryHolder() string {
+	host, err := os.Hostname()
+	if err != nil {
+		host = "unknown"
+	}
+	return fmt.Sprintf("pid=%d host=%s", os.Getpid(), host)
+}
+
 func (sm *ScheduleManager) deliverQueuedResults() {
 	if sm.deliveryOutbox == nil {
 		return
 	}
-	holder, _ := os.Hostname()
-	claimCtx, claimCancel := context.WithTimeout(context.Background(), deliveryOpTimeout)
-	defer claimCancel()
-	items, err := sm.deliveryOutbox.ClaimPendingKinds(claimCtx, holder, 10, 30*time.Second,
-		[]string{scheduleWebhookKind, scheduleSessionKind})
-	if err != nil {
-		sm.logger.Log("schedule_delivery_claim_failed", "", "", map[string]any{"error": err.Error()})
-		return
-	}
-	for _, item := range items {
+	holder := scheduleDeliveryHolder()
+	for range scheduleDeliveryPassLimit {
+		claimCtx, claimCancel := context.WithTimeout(context.Background(), deliveryOpTimeout)
+		items, err := sm.deliveryOutbox.ClaimPendingKinds(claimCtx, holder, 1, scheduleDeliveryClaimLease,
+			[]string{scheduleWebhookKind, scheduleSessionKind})
+		claimCancel()
+		if err != nil {
+			sm.logger.Log("schedule_delivery_claim_failed", "", "", map[string]any{"error": err.Error()})
+			return
+		}
+		if len(items) == 0 {
+			return
+		}
+		item := items[0]
 		var payload scheduleDeliveryPayload
 		if err := json.Unmarshal([]byte(item.Text), &payload); err != nil {
 			sm.logOutboxDeliveryFailure(holder, item, fmt.Errorf("decode payload: %w", err))
-			continue
+			return
 		}
 		s := &schemas.Schedule{ID: payload.Delivery.ScheduleID, Name: payload.Delivery.Name, Deliver: payload.Delivery.Target, OwnerID: payload.Delivery.OwnerID}
+		if payload.Result == nil {
+			payload.Result = make(map[string]any)
+		}
 		payload.Result["task_id"] = payload.TaskID
 		deliverCtx, deliverCancel := context.WithTimeout(context.Background(), deliveryOpTimeout)
 		if err := sm.deliverResult(deliverCtx, s, payload.Result); err != nil {
 			deliverCancel()
 			sm.logOutboxDeliveryFailure(holder, item, err)
-			continue
+			return
 		}
 		deliverCancel()
 		markCtx, markCancel := context.WithTimeout(context.Background(), deliveryOpTimeout)
@@ -228,6 +247,7 @@ func (sm *ScheduleManager) deliverQueuedResults() {
 			sm.logger.Log("schedule_delivery_unconfirmed", "", "", map[string]any{
 				"schedule_id": s.ID, "task_id": payload.TaskID, "confirmed": confirmed, "error": deliveryError(err),
 			})
+			return
 		}
 	}
 }
@@ -258,48 +278,68 @@ var terminalDeliveryStatuses = map[string]bool{
 	"completed":            true,
 	"completed_with_skips": true,
 	"failed":               true,
+	"cancelled":            true,
 }
 
 func (sm *ScheduleManager) RecoverScheduleDeliveries(ctx context.Context) (int, error) {
 	if sm.deliveryOutbox == nil || sm.taskRegistry == nil {
 		return 0, nil
 	}
-	rows, err := sm.taskRegistry.ListTasks(ctx, 1000)
-	if err != nil {
-		return 0, fmt.Errorf("recover schedule deliveries: ListTasks: %w", err)
-	}
+	const pageSize = 500
 	recovered := 0
-	for _, row := range rows {
-		if !terminalDeliveryStatuses[row.Status] {
-			continue
+	var afterUpdatedAt, afterTaskID string
+	taskIDLister, stablePagination := sm.taskRegistry.(store.TaskIDLister)
+	for {
+		var rows []store.TaskRow
+		var err error
+		if stablePagination {
+			rows, err = taskIDLister.ListTasksByTaskIDAfter(ctx, afterTaskID, pageSize)
+		} else {
+			rows, err = sm.taskRegistry.ListTasksAfter(ctx, afterUpdatedAt, afterTaskID, pageSize)
 		}
-		_, graphJSON, err := sm.taskRegistry.LoadTask(ctx, row.TaskID)
-		if err != nil || len(graphJSON) == 0 {
-			continue
+		if err != nil {
+			return recovered, fmt.Errorf("recover schedule deliveries: list tasks: %w", err)
 		}
-		var statusData map[string]any
-		if err := json.Unmarshal(graphJSON, &statusData); err != nil {
-			continue
-		}
-		delivery := scheduleDeliveryFromStatusMap(statusData)
-		if delivery == nil || delivery.ScheduleID == "" || delivery.Target.Mode == "" {
-			continue
-		}
-		kind := scheduleDeliveryKind(delivery.Target)
-		dedupeKey := fmt.Sprintf("schedule_delivery|%s|%s|%s", delivery.ScheduleID, row.TaskID, kind)
-		exists, err := sm.deliveryOutbox.RowExists(ctx, dedupeKey)
-		if err != nil || exists {
-			continue
-		}
-		if err := sm.QueueCompletedDelivery(*delivery, row.TaskID, statusData); err != nil {
-			if sm.logger != nil {
-				sm.logger.Log("schedule_delivery_recover_failed", row.TaskID, "", map[string]any{
-					"schedule_id": delivery.ScheduleID, "error": err.Error(),
-				})
+		for _, row := range rows {
+			if !terminalDeliveryStatuses[row.Status] {
+				continue
 			}
-			continue
+			_, graphJSON, err := sm.taskRegistry.LoadTask(ctx, row.TaskID)
+			if err != nil || len(graphJSON) == 0 {
+				continue
+			}
+			var statusData map[string]any
+			if err := json.Unmarshal(graphJSON, &statusData); err != nil {
+				continue
+			}
+			delivery := scheduleDeliveryFromStatusMap(statusData)
+			if delivery == nil || delivery.ScheduleID == "" || delivery.Target.Mode == "" {
+				continue
+			}
+			kind := scheduleDeliveryKind(delivery.Target)
+			dedupeKey := fmt.Sprintf("schedule_delivery|%s|%s|%s", delivery.ScheduleID, row.TaskID, kind)
+			exists, err := sm.deliveryOutbox.RowExists(ctx, dedupeKey)
+			if err != nil || exists {
+				continue
+			}
+			if err := sm.QueueCompletedDelivery(*delivery, row.TaskID, statusData); err != nil {
+				if sm.logger != nil {
+					sm.logger.Log("schedule_delivery_recover_failed", row.TaskID, "", map[string]any{
+						"schedule_id": delivery.ScheduleID, "error": err.Error(),
+					})
+				}
+				continue
+			}
+			recovered++
 		}
-		recovered++
+		if len(rows) < pageSize {
+			break
+		}
+		last := rows[len(rows)-1]
+		afterTaskID = last.TaskID
+		if !stablePagination {
+			afterUpdatedAt = last.UpdatedAt
+		}
 	}
 	if recovered > 0 && sm.logger != nil {
 		sm.logger.Log("schedule_delivery_recovered", "", "", map[string]any{

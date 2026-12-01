@@ -166,7 +166,11 @@ func resolveWebhookIPs(ctx context.Context, host string) ([]net.IP, error) {
 }
 
 func validateWebhookIP(ip net.IP) error {
-	if ip.IsPrivate() || ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() ||
+	ip4 := ip.To4()
+	specialUse := ip4 != nil && ((ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127) ||
+		(ip4[0] == 198 && ip4[1] == 18 && ip4[2] <= 63) ||
+		ip4[0] == 240)
+	if specialUse || ip.IsPrivate() || ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() ||
 		ip.IsLinkLocalMulticast() || ip.IsMulticast() {
 		return fmt.Errorf("non-public IP not allowed: %s", ip)
 	}

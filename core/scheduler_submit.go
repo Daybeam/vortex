@@ -341,6 +341,10 @@ func (s *DirectedEngine) SubmitWithSessionIR(inputs []schemas.StepInput, roles [
 			// D3 §10.2: copy these so overlay merge fires for single-step tasks.
 			MergeStrategy: inp.MergeStrategy,
 			TargetKey:     inp.TargetKey,
+			// ContextPolicy (§三): must propagate so single-step tasks respect
+			// "labeled"/"isolated" modes. Without this, fast-path silently drops
+			// the policy and upstream context always flows as "standard".
+			ContextPolicy: inp.ContextPolicy,
 		}
 		if step.AdditionalSkills == nil {
 			step.AdditionalSkills = []string{}
@@ -503,18 +507,33 @@ func (s *DirectedEngine) SubmitWithSessionIR(inputs []schemas.StepInput, roles [
 				// single-step / smart_route path.
 				for {
 					result, err := s.spawner.Spawn(ctx, spawnReq)
+					s.recordSpawnUsage(taskID, step, result)
+					if result == nil {
+						s.recordSpawnErrorUsage(taskID, step, err)
+					}
 					finalResult = result
 					finalErr = err
 
-				// Audit gate. Runs when the step completed OK and either declared
-				// exit criteria or requested audit (O47 P1 FIX: require_audit=true
-				// must trigger the gate even when ExitCriteria is empty).
-				if err == nil && result != nil &&
-					(step.ExitCriteria != "" || step.RequireAudit || step.VerifierModel != "") &&
-					(result.Output.Status == schemas.StatusOK || result.Output.Status == schemas.StatusPartial) {
+					s.Mu.Lock()
+					cancelled := graph.Status == schemas.GraphCancelled
+					s.Mu.Unlock()
+					if cancelled {
+						break
+					}
+
+					// Audit gate. Runs when the step completed OK and either declared
+					// exit criteria or requested audit (O47 P1 FIX: require_audit=true
+					// must trigger the gate even when ExitCriteria is empty).
+					if err == nil && result != nil &&
+						(step.ExitCriteria != "" || step.RequireAudit || step.VerifierModel != "") &&
+						(result.Output.Status == schemas.StatusOK || result.Output.Status == schemas.StatusPartial) {
 						if ok, reason, failType := s.verifyExitCriteria(ctx, graph, step, result); !ok {
 							if step.AutoRefineCount < step.MaxAutoRefine {
 								s.Mu.Lock() // audit C-3: protect field writes — persistGraph reads under RLock.
+								if graph.Status == schemas.GraphCancelled {
+									s.Mu.Unlock()
+									break
+								}
 								step.AutoRefineCount++
 								step.LastError = store.SanitizeError(fmt.Sprintf("[%s] Exit criteria not met: %s. Refining...", failType, reason))
 								s.Mu.Unlock()
@@ -546,6 +565,10 @@ func (s *DirectedEngine) SubmitWithSessionIR(inputs []schemas.StepInput, roles [
 							// Refine budget exhausted → mark failed (audit rejected).
 							// Race fix: protect step/graph status with Mu.
 							s.Mu.Lock()
+							if graph.Status == schemas.GraphCancelled {
+								s.Mu.Unlock()
+								break
+							}
 							step.Status = schemas.StepFailed
 							step.LastError = store.SanitizeError(fmt.Sprintf("exit_criteria failed after %d refine attempts: %s", step.AutoRefineCount, reason))
 							graph.Status = schemas.GraphFailed
@@ -558,11 +581,16 @@ func (s *DirectedEngine) SubmitWithSessionIR(inputs []schemas.StepInput, roles [
 				}
 			}
 
-			completedOK := false
-
 			s.Mu.Lock()
+			if graph.Status == schemas.GraphCancelled {
+				s.Mu.Unlock()
+				s.persistGraph(graph)
+				s.broadcastDone(taskID)
+				return
+			}
 			delegationBlocked := false
 			approvalBlocked := false
+			completedOK := false
 			if finalErr != nil {
 				step.Status = schemas.StepFailed
 				step.LastError = finalErr.Error()
@@ -570,7 +598,22 @@ func (s *DirectedEngine) SubmitWithSessionIR(inputs []schemas.StepInput, roles [
 			} else if finalResult != nil {
 				conf := finalResult.Output.Confidence
 				step.Confidence = &conf
+				// Subagent standard (2026-10-23): the single-step fast path used
+				// to collapse every non-delegation status to StepOK, so a
+				// subagent reporting partial/failed was reported to the caller
+				// as a SUCCESS ("I couldn't finish" → completed). That diverged
+				// from the walker (scheduler_decision.go routes non-ok to
+				// handleStepFailure) and from how real orchestrator-worker systems
+				// treat a worker result: partial/failed is NOT done — Anthropic's
+				// Research verifies subagent findings in a separate pass before
+				// merging. Route by the subagent's actual status.
 				status := finalResult.Output.Status
+				// Exception: a ParseOutput fallback is a FORMAT failure, not the
+				// model declaring incompleteness. A plain-text answer to a simple
+				// task is legitimate, and routing it to a decision the caller
+				// cannot act on would regress the pinned single-step behavior
+				// (TestSubmit_SingleStepPublishesTerminalEvent, §3). Keep it on the
+				// completion path.
 				if status == schemas.StatusPartial && isParseFallback(finalResult.Output) {
 					status = schemas.StatusOK
 				}
@@ -583,7 +626,7 @@ func (s *DirectedEngine) SubmitWithSessionIR(inputs []schemas.StepInput, roles [
 					delegationBlocked = true
 				case schemas.StatusOK:
 					step.ResultRef = finalResult.Ref
-					step.StatesVisited = finalResult.StatesVisited
+					step.StatesVisited = finalResult.StatesVisited // PGPO (ADDED 2026-09-08)
 					if step.Status != schemas.StepFailed {
 						if step.Status != schemas.StepOK {
 							step.Status = schemas.StepOK
@@ -592,11 +635,24 @@ func (s *DirectedEngine) SubmitWithSessionIR(inputs []schemas.StepInput, roles [
 						completedOK = true
 					}
 				case schemas.StatusPartial:
+					// Partial is not success — but the fast path is loop-less: it
+					// never starts run() (startGraphExecutor is multi-step only),
+					// so raising a decision here deadlocks. The decision's
+					// Broadcast() has no consumer and the task stays "running"
+					// until the harness budget timer expires (PREREG-C5DD §7.2).
+					// Honest terminal instead: preserve StepPartial + the artifact
+					// (ResultRef) so the caller can inspect what was produced, mark
+					// the graph failed (partial ≠ success), and fall through to the
+					// terminal-publish block. The caller decides at the call
+					// boundary — the react/loop model, not a suspended decision.
 					step.ResultRef = finalResult.Ref
 					step.StatesVisited = finalResult.StatesVisited
 					step.Status = schemas.StepPartial
 					graph.Status = schemas.GraphFailed
 				default:
+					// failed / capability_required / approval_required / unknown:
+					// the subagent did not succeed. Terminal failure so the task
+					// never reports "completed" on a non-ok result.
 					step.ResultRef = finalResult.Ref
 					step.StatesVisited = finalResult.StatesVisited
 					step.Status = schemas.StepFailed
@@ -645,11 +701,11 @@ func (s *DirectedEngine) SubmitWithSessionIR(inputs []schemas.StepInput, roles [
 			// tasks (the common case). See docs/completed/2026-10-06/TASK_WEBHOOK_CALLBACK_DESIGN.md §3.
 			s.Mu.Lock()
 			conf := graph.ComputeConfidence()
-			isFailed := graph.Status == schemas.GraphFailed
+			status := graph.Status
 			s.Mu.Unlock()
-			if isFailed {
+			if status == schemas.GraphFailed {
 				s.publishEvent(taskID, "", obs.EventTaskFailed, map[string]any{"confidence": conf})
-			} else {
+			} else if status == schemas.GraphCompleted {
 				s.publishEvent(taskID, "", obs.EventTaskCompleted, map[string]any{"confidence": conf})
 			}
 			s.Broadcast()
