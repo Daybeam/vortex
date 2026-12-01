@@ -107,6 +107,12 @@ func NewTaskStore(backend ITaskBackend) *TaskStore {
 	return &TaskStore{backend: backend}
 }
 
+// TaskRegistry exposes the task-level ledger when the backing store has one.
+func (ts *TaskStore) TaskRegistry() TaskRegistry {
+	registry, _ := ts.backend.(TaskRegistry)
+	return registry
+}
+
 func (ts *TaskStore) Set(ctx context.Context, taskID, stepID string, result *StepResult) error {
 	// audit M3 (2026-11-05): removed Mu.Lock — the backend (sql.DB or
 	// file-based) is thread-safe and TaskStore has no mutable state.

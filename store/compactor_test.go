@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -86,6 +87,16 @@ func TestRunCompaction_PruneOldTasksByDays(t *testing.T) {
 	if err != nil {
 		t.Fatalf("insert old step: %v", err)
 	}
+	for _, row := range []struct{ kind, key, task string }{
+		{"schedule_session", "schedule_old", "old_task"},
+		{"schedule_webhook", "schedule_fresh", "fresh_task"},
+		{"task_callback", "chat_old", "old_task"},
+	} {
+		if _, err := db.Exec(`INSERT INTO chat_outbox (kind, dedupe_key, text, status) VALUES (?, ?, ?, 'delivered')`,
+			row.kind, row.key, `{"task_id":"`+row.task+`"}`); err != nil {
+			t.Fatalf("insert outbox %s: %v", row.key, err)
+		}
+	}
 
 	c := NewStorageCompactor(db, RetentionConfig{TaskHistoryDays: 30, MaxCompletedTasks: 1000})
 	if err := c.RunCompaction(context.Background()); err != nil {
@@ -112,6 +123,219 @@ func TestRunCompaction_PruneOldTasksByDays(t *testing.T) {
 	}
 	if count != 0 {
 		t.Error("orphaned task_steps should have been cascade-deleted")
+	}
+	for _, tc := range []struct {
+		key  string
+		want int
+	}{
+		{key: "schedule_old", want: 0},
+		{key: "schedule_fresh", want: 1},
+		{key: "chat_old", want: 1},
+	} {
+		if err := db.QueryRow("SELECT COUNT(*) FROM chat_outbox WHERE dedupe_key = ?", tc.key).Scan(&count); err != nil {
+			t.Fatalf("query outbox %s: %v", tc.key, err)
+		}
+		if count != tc.want {
+			t.Errorf("outbox %s count = %d, want %d", tc.key, count, tc.want)
+		}
+	}
+}
+
+// Regression for F9-D22: task timestamps are written by SQLite CURRENT_TIMESTAMP
+// in UTC; formatting a local-time cutoff shifts it on non-UTC hosts and prunes
+// tasks before the configured retention boundary.
+func TestRunCompaction_UsesUTCCutoffForSQLiteTimestamps(t *testing.T) {
+	originalLocal := time.Local
+	time.Local = time.FixedZone("UTC+8", 8*60*60)
+	t.Cleanup(func() { time.Local = originalLocal })
+
+	s, cleanup := newTestDB(t)
+	defer cleanup()
+	db := s.DB
+	now := time.Now().UTC().Truncate(time.Second)
+	cutoff := now.AddDate(0, 0, -30)
+	for _, task := range []struct {
+		id        string
+		updatedAt time.Time
+	}{
+		{id: "old_task", updatedAt: cutoff.Add(-time.Hour)},
+		{id: "boundary_task", updatedAt: cutoff.Add(time.Hour)},
+	} {
+		if _, err := db.Exec(`INSERT INTO tasks (task_id, status, updated_at) VALUES (?, 'completed', ?)`,
+			task.id, task.updatedAt.Format("2006-01-02 15:04:05")); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	c := NewStorageCompactor(db, RetentionConfig{TaskHistoryDays: 30, MaxCompletedTasks: 1000})
+	if err := c.RunCompaction(context.Background()); err != nil {
+		t.Fatalf("RunCompaction: %v", err)
+	}
+
+	for _, tc := range []struct {
+		id   string
+		want int
+	}{
+		{id: "old_task", want: 0},
+		{id: "boundary_task", want: 1},
+	} {
+		var count int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM tasks WHERE task_id = ?`, tc.id).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		if count != tc.want {
+			t.Errorf("%s count = %d, want %d", tc.id, count, tc.want)
+		}
+	}
+}
+
+// Regressions for F9-D18/F9-D19: completed_with_skips and cancelled are
+// persisted terminal tasks and must obey the same retention bounds as completed,
+// including removal of their schedule outbox dedupe markers after task deletion.
+func TestRunCompaction_TerminalStatusesUseTerminalRetention(t *testing.T) {
+	for _, status := range []string{"completed_with_skips", "cancelled"} {
+		t.Run(status, func(t *testing.T) {
+			for _, tc := range []struct {
+				name string
+				cfg  RetentionConfig
+			}{
+				{name: "by age", cfg: RetentionConfig{TaskHistoryDays: 30, MaxCompletedTasks: 1000}},
+				{name: "by count", cfg: RetentionConfig{TaskHistoryDays: 0, MaxCompletedTasks: 2}},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					s, cleanup := newTestDB(t)
+					defer cleanup()
+					db := s.DB
+					old := time.Now().AddDate(0, 0, -40).Format("2006-01-02 15:04:05")
+					fresh := time.Now().Format("2006-01-02 15:04:05")
+					taskID := "task_terminal_old"
+					markerKey := "schedule_terminal_old"
+
+					if _, err := db.Exec(`INSERT INTO tasks (task_id, status, updated_at) VALUES (?, ?, ?)`,
+						taskID, status, old); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := db.Exec(`INSERT INTO chat_outbox (kind, dedupe_key, text, status) VALUES (?, ?, ?, 'delivered')`,
+						"schedule_session", markerKey, fmt.Sprintf(`{"task_id":%q}`, taskID)); err != nil {
+						t.Fatal(err)
+					}
+					for i, controlStatus := range []string{"completed", "failed"} {
+						updatedAt := fresh
+						if tc.name == "by count" && i == 0 {
+							updatedAt = time.Now().Add(-time.Minute).Format("2006-01-02 15:04:05")
+						}
+						if _, err := db.Exec(`INSERT INTO tasks (task_id, status, updated_at) VALUES (?, ?, ?)`,
+							fmt.Sprintf("task_control_%d", i), controlStatus, updatedAt); err != nil {
+							t.Fatal(err)
+						}
+					}
+
+					c := NewStorageCompactor(db, tc.cfg)
+					if err := c.RunCompaction(context.Background()); err != nil {
+						t.Fatalf("RunCompaction: %v", err)
+					}
+
+					var count int
+					if err := db.QueryRow(`SELECT COUNT(*) FROM tasks WHERE task_id = ?`, taskID).Scan(&count); err != nil {
+						t.Fatal(err)
+					}
+					if count != 0 {
+						t.Errorf("old %s task bypassed terminal retention", status)
+					}
+					if err := db.QueryRow(`SELECT COUNT(*) FROM chat_outbox WHERE dedupe_key = ?`, markerKey).Scan(&count); err != nil {
+						t.Fatal(err)
+					}
+					if count != 0 {
+						t.Errorf("schedule dedupe marker outlived its compacted %s task", status)
+					}
+					if err := db.QueryRow(`SELECT COUNT(*) FROM tasks WHERE task_id LIKE 'task_control_%'`).Scan(&count); err != nil {
+						t.Fatal(err)
+					}
+					if count != 2 {
+						t.Errorf("terminal control tasks retained = %d, want 2", count)
+					}
+				})
+			}
+		})
+	}
+}
+
+// Regression for F9-D20: task compaction may remove terminal task history while
+// a schedule delivery is still pending or claimed. Only delivered/dropped rows
+// are dedupe markers; deleting retryable rows would silently lose the delivery.
+func TestRunCompaction_KeepsUndeliveredScheduleOutboxAfterTaskDeletion(t *testing.T) {
+	s, cleanup := newTestDB(t)
+	defer cleanup()
+	db := s.DB
+	old := time.Now().AddDate(0, 0, -40).Format("2006-01-02 15:04:05")
+	if _, err := db.Exec(`INSERT INTO tasks (task_id, status, updated_at) VALUES ('task_compacted', 'completed', ?)`, old); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		status string
+		want   int
+	}{
+		{status: "pending", want: 1},
+		{status: "claimed", want: 1},
+		{status: "delivered", want: 0},
+		{status: "dropped", want: 0},
+	}
+	for _, tc := range cases {
+		key := "schedule_" + tc.status
+		if _, err := db.Exec(`INSERT INTO chat_outbox (kind, dedupe_key, text, status) VALUES (?, ?, ?, ?)`,
+			"schedule_webhook", key, `{"task_id":"task_compacted"}`, tc.status); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	c := NewStorageCompactor(db, RetentionConfig{TaskHistoryDays: 30, MaxCompletedTasks: 1000})
+	if err := c.RunCompaction(context.Background()); err != nil {
+		t.Fatalf("RunCompaction: %v", err)
+	}
+
+	var taskCount int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM tasks WHERE task_id = 'task_compacted'`).Scan(&taskCount); err != nil {
+		t.Fatal(err)
+	}
+	if taskCount != 0 {
+		t.Fatal("old task was not compacted")
+	}
+
+	for _, tc := range cases {
+		var count int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM chat_outbox WHERE dedupe_key = ?`,
+			"schedule_"+tc.status).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		if count != tc.want {
+			t.Errorf("schedule outbox %s rows = %d, want %d", tc.status, count, tc.want)
+		}
+	}
+
+	outbox := NewSQLiteChatOutbox(db)
+	items, err := outbox.ClaimPendingKinds(context.Background(), "d20", 1, time.Minute, []string{"schedule_webhook"})
+	if err != nil {
+		t.Fatalf("claim retained delivery: %v", err)
+	}
+	if len(items) != 1 || items[0].DedupeKey != "schedule_pending" {
+		t.Fatalf("retained pending delivery was not claimable: %+v", items)
+	}
+	if ok, err := outbox.MarkDelivered(context.Background(), items[0].ID, "d20"); err != nil || !ok {
+		t.Fatalf("mark retained delivery delivered: ok=%v err=%v", ok, err)
+	}
+	if _, err := db.Exec(`UPDATE chat_outbox SET status = 'delivered' WHERE status = 'claimed'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.RunCompaction(context.Background()); err != nil {
+		t.Fatalf("second RunCompaction: %v", err)
+	}
+	var remaining int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM chat_outbox WHERE kind LIKE 'schedule_%'`).Scan(&remaining); err != nil {
+		t.Fatal(err)
+	}
+	if remaining != 0 {
+		t.Errorf("terminal schedule markers remained after delivery and compaction: %d", remaining)
 	}
 }
 

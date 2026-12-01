@@ -145,6 +145,72 @@ func TestChatOutbox_ClaimHandsEachRowToOneHolder(t *testing.T) {
 // mark a row delivered that another hub already re-sent. claim_holder is the
 // fence, per HUB_HA_PRIMARY_STANDBY_DESIGN.md invariant 2 (fencing beats
 // self-belief).
+func TestChatOutbox_ClaimPendingKindsIsolatesDeliveryQueues(t *testing.T) {
+	// Regression (SCHEDULE_DELIVERY_TARGETS_DESIGN §4/P0): independent pumps
+	// must not consume or exhaust each other's delivery work.
+	db := newOutboxTestDB(t)
+	o := NewSQLiteChatOutbox(db)
+	ctx := context.Background()
+	for _, item := range []OutboxItem{
+		{Kind: "task_callback", DedupeKey: "task|1", Text: "task"},
+		{Kind: "schedule_webhook", DedupeKey: "schedule|1", Text: "webhook"},
+		{Kind: "schedule_session", DedupeKey: "schedule|2", Text: "session"},
+	} {
+		if _, err := o.Enqueue(ctx, item); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tasks, err := o.ClaimPendingKinds(ctx, "telegram", 10, time.Minute, []string{"task_callback"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tasks) != 1 || tasks[0].Kind != "task_callback" {
+		t.Fatalf("Telegram claims = %+v", tasks)
+	}
+	schedules, err := o.ClaimPendingKinds(ctx, "schedule", 10, time.Minute, []string{"schedule_webhook", "schedule_session"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(schedules) != 2 || schedules[0].Kind != "schedule_webhook" || schedules[1].Kind != "schedule_session" {
+		t.Fatalf("schedule claims = %+v", schedules)
+	}
+}
+
+func TestChatOutbox_ClaimPendingKindsScopesExhaustedCleanup(t *testing.T) {
+	// Regression (SCHEDULE_DELIVERY_TARGETS_DESIGN §4/P0): Telegram retries
+	// reaching their cap must not drop schedule deliveries that are still pending.
+	db := newOutboxTestDB(t)
+	o := NewSQLiteChatOutbox(db)
+	ctx := context.Background()
+	added, err := o.Enqueue(ctx, OutboxItem{Kind: "schedule_webhook", DedupeKey: "schedule|exhausted"})
+	if err != nil || !added {
+		t.Fatalf("enqueue schedule: added=%v err=%v", added, err)
+	}
+	var scheduleID int64
+	if err := db.QueryRow(`SELECT id FROM chat_outbox WHERE dedupe_key = ?`, "schedule|exhausted").Scan(&scheduleID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE chat_outbox SET attempts = ?, status = 'pending' WHERE id = ?`, maxOutboxAttempts, scheduleID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := o.ClaimPendingKinds(ctx, "telegram", 10, time.Minute, []string{"task_callback"}); err != nil {
+		t.Fatal(err)
+	}
+	if status, attempts := outboxStatus(t, db, scheduleID); status != "pending" || attempts != maxOutboxAttempts {
+		t.Fatalf("schedule after unrelated cleanup: status=%s attempts=%d", status, attempts)
+	}
+	items, err := o.ClaimPendingKinds(ctx, "schedule", 10, time.Minute, []string{"schedule_webhook"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 0 {
+		t.Fatalf("exhausted schedule was claimed: %+v", items)
+	}
+	if status, _ := outboxStatus(t, db, scheduleID); status != "dropped" {
+		t.Fatalf("exhausted schedule status = %s, want dropped", status)
+	}
+}
+
 func TestChatOutbox_StaleHolderCannotConfirmAfterTakeover(t *testing.T) {
 	db := newOutboxTestDB(t)
 	o := NewSQLiteChatOutbox(db)
@@ -238,9 +304,9 @@ func TestChatOutbox_MarkFailedRetriesThenGivesUp(t *testing.T) {
 	}
 }
 
-// TestChatOutbox_PurgeKeepsPendingAndRecentTerminalRows bounds the table: only
-// finished rows older than the retention bound go, so a delivery nobody has
-// claimed yet can never be collected.
+// TestChatOutbox_PurgeKeepsPendingAndRecentTerminalRows bounds chat retention:
+// unfinished rows and schedule recovery dedupe markers must survive, while old
+// delivered chat rows can still be collected.
 func TestChatOutbox_PurgeKeepsPendingAndRecentTerminalRows(t *testing.T) {
 	db := newOutboxTestDB(t)
 	o := NewSQLiteChatOutbox(db)
@@ -249,6 +315,13 @@ func TestChatOutbox_PurgeKeepsPendingAndRecentTerminalRows(t *testing.T) {
 	enqueueRow(t, o, "task_callback|old", "old")
 	enqueueRow(t, o, "task_callback|fresh", "fresh")
 	enqueueRow(t, o, "task_callback|pending", "never claimed")
+	scheduleKey := "schedule_delivery|sched_1|task_1|schedule_session"
+	if added, err := o.Enqueue(ctx, OutboxItem{
+		SessionID: "sess-1", Kind: "schedule_session", DedupeKey: scheduleKey,
+		Text: `{"task_id":"task_1"}`,
+	}); err != nil || !added {
+		t.Fatalf("enqueue schedule delivery: added=%v err=%v", added, err)
+	}
 
 	items, err := o.ClaimPending(ctx, "hub-A", 2, time.Minute)
 	if err != nil {
@@ -261,6 +334,13 @@ func TestChatOutbox_PurgeKeepsPendingAndRecentTerminalRows(t *testing.T) {
 		if _, err := o.MarkDelivered(ctx, it.ID, "hub-A"); err != nil {
 			t.Fatalf("deliver %s: %v", it.DedupeKey, err)
 		}
+	}
+	scheduleItems, err := o.ClaimPendingKinds(ctx, "hub-A", 1, time.Minute, []string{"schedule_session"})
+	if err != nil || len(scheduleItems) != 1 {
+		t.Fatalf("claim schedule delivery: items=%v err=%v", scheduleItems, err)
+	}
+	if _, err := o.MarkDelivered(ctx, scheduleItems[0].ID, "hub-A"); err != nil {
+		t.Fatalf("deliver schedule: %v", err)
 	}
 
 	// Age the delivered-old and the never-claimed rows past the retention
@@ -293,12 +373,19 @@ func TestChatOutbox_PurgeKeepsPendingAndRecentTerminalRows(t *testing.T) {
 		}
 		remaining = append(remaining, k)
 	}
-	if len(remaining) != 2 {
-		t.Fatalf("remaining rows = %v, want the fresh delivered one and the pending one", remaining)
+	if len(remaining) != 3 {
+		t.Fatalf("remaining rows = %v, want fresh delivered, pending, and the schedule dedupe marker", remaining)
 	}
+	foundSchedule := false
 	for _, k := range remaining {
 		if k == "task_callback|old" {
-			t.Error("the stale delivered row survived Purge")
+			t.Error("the stale delivered chat row survived Purge")
 		}
+		if k == scheduleKey {
+			foundSchedule = true
+		}
+	}
+	if !foundSchedule {
+		t.Error("the schedule delivery dedupe marker was purged")
 	}
 }

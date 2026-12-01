@@ -222,7 +222,68 @@ func (b *SQLiteTaskBackend) ListTasks(ctx context.Context, limit int) ([]TaskRow
 	return out, rows.Err()
 }
 
-var _ StaleTaskSweeper = (*SQLiteTaskBackend)(nil)
+func (b *SQLiteTaskBackend) ListTasksAfter(ctx context.Context, afterUpdatedAt, afterTaskID string, limit int) ([]TaskRow, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	query := `SELECT task_id, status, CAST(updated_at AS TEXT) AS updated_at FROM tasks`
+	args := []any{}
+	if afterUpdatedAt != "" {
+		query += ` WHERE (updated_at < ? OR (updated_at = ? AND task_id < ?))`
+		args = append(args, afterUpdatedAt, afterUpdatedAt, afterTaskID)
+	}
+	query += ` ORDER BY updated_at DESC, task_id DESC LIMIT ?`
+	args = append(args, limit)
+	rows, err := b.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []TaskRow{}
+	for rows.Next() {
+		var r TaskRow
+		if err := rows.Scan(&r.TaskID, &r.Status, &r.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (b *SQLiteTaskBackend) ListTasksByTaskIDAfter(ctx context.Context, afterTaskID string, limit int) ([]TaskRow, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	query := `SELECT task_id, status, CAST(updated_at AS TEXT) AS updated_at FROM tasks`
+	args := []any{}
+	if afterTaskID != "" {
+		query += ` WHERE task_id > ?`
+		args = append(args, afterTaskID)
+	}
+	query += ` ORDER BY task_id ASC LIMIT ?`
+	args = append(args, limit)
+	rows, err := b.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []TaskRow{}
+	for rows.Next() {
+		var r TaskRow
+		if err := rows.Scan(&r.TaskID, &r.Status, &r.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+var (
+	_ TaskIDLister     = (*SQLiteTaskBackend)(nil)
+	_ StaleTaskSweeper = (*SQLiteTaskBackend)(nil)
+)
 
 // staleRunningPredicate is the one definition of "this row may be closed":
 // still running, and nobody has written it since the cutoff. The SELECT and the

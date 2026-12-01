@@ -26,6 +26,13 @@ type TaskRegistry interface {
 	UpdateTaskStatus(ctx context.Context, taskID, status string) error
 	LoadTask(ctx context.Context, taskID string) (*TaskRow, []byte, error)
 	ListTasks(ctx context.Context, limit int) ([]TaskRow, error)
+	// ListTasksAfter returns the next page ordered by update time and task ID.
+	ListTasksAfter(ctx context.Context, afterUpdatedAt, afterTaskID string, limit int) ([]TaskRow, error)
+}
+
+// TaskIDLister provides stable pagination for recovery scans over mutable task rows.
+type TaskIDLister interface {
+	ListTasksByTaskIDAfter(ctx context.Context, afterTaskID string, limit int) ([]TaskRow, error)
 }
 
 // StaleTaskSweeper is an optional capability of a TaskRegistry: close task rows
@@ -341,8 +348,9 @@ type IChatOutbox interface {
 	// it once it has run out of attempts. reason is recorded for the operator.
 	MarkFailed(ctx context.Context, id int64, holder, reason string) error
 
-	// Purge deletes rows that reached a terminal state before the bound and
-	// reports how many went.
+	// Purge deletes chat rows that reached a terminal state before the bound and
+	// reports how many went. Schedule delivery rows remain as recovery dedupe
+	// markers and are removed after task compaction only once delivery is terminal.
 	Purge(ctx context.Context, before time.Time) (int, error)
 
 	// RowExists reports whether a row with the given dedupe_key exists in
