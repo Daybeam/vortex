@@ -20,8 +20,7 @@ import (
 // After  the fix: EnableEphemeralRoleGen == false && EnableDynamicRoleGen == false.
 
 func TestLoad_DelegationMode_Env_SuppressesRoleGen(t *testing.T) {
-	os.Setenv("VORTEX_DELEGATION_MODE", "1")
-	defer os.Unsetenv("VORTEX_DELEGATION_MODE")
+	t.Setenv("VORTEX_DELEGATION_MODE", "1")
 
 	reg, err := NewRegistry("this_config_does_not_exist_role_gen_regression.json")
 	if err != nil {
@@ -42,7 +41,7 @@ func TestLoad_DelegationMode_Env_SuppressesRoleGen(t *testing.T) {
 }
 
 func TestLoad_DelegationMode_Config_SuppressesRoleGen(t *testing.T) {
-	os.Unsetenv("VORTEX_DELEGATION_MODE")
+	t.Setenv("VORTEX_DELEGATION_MODE", "")
 
 	// NOTE (2026-11-05): this case is necessary but not sufficient. Its
 	// "providers": {} sends loadLocked down the empty-providers fallback, which
@@ -72,7 +71,7 @@ func TestLoad_DelegationMode_Config_SuppressesRoleGen(t *testing.T) {
 }
 
 func TestLoad_NoDelegationMode_PreservesRoleGenDefaults(t *testing.T) {
-	os.Unsetenv("VORTEX_DELEGATION_MODE")
+	t.Setenv("VORTEX_DELEGATION_MODE", "")
 
 	reg, err := NewRegistry("this_config_does_not_exist_no_delegation.json")
 	if err != nil {
@@ -97,7 +96,7 @@ func TestLoad_NoDelegationMode_PreservesRoleGenDefaults(t *testing.T) {
 // turns role gen on explicitly used to end up with both flags true even in
 // delegation mode. Measured before the fix: ephemeral=true dynamic=true.
 func TestLoad_DelegationMode_ConfigWithProviders_SuppressesRoleGen(t *testing.T) {
-	os.Unsetenv("VORTEX_DELEGATION_MODE")
+	t.Setenv("VORTEX_DELEGATION_MODE", "")
 
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "config.json")
@@ -133,7 +132,7 @@ func TestLoad_DelegationMode_ConfigWithProviders_SuppressesRoleGen(t *testing.T)
 // TestLoad_NoDelegationMode_ConfigWithProviders_KeepsRoleGen is the negative
 // half: the suppression must not leak into non-delegation deployments.
 func TestLoad_NoDelegationMode_ConfigWithProviders_KeepsRoleGen(t *testing.T) {
-	os.Unsetenv("VORTEX_DELEGATION_MODE")
+	t.Setenv("VORTEX_DELEGATION_MODE", "")
 
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "config.json")

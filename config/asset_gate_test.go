@@ -19,7 +19,7 @@ func resetAssetGate() {
 
 func TestAllowExternalAssets_DefaultTrue(t *testing.T) {
 	resetAssetGate()
-	os.Unsetenv("VORTEX_ALLOW_EXTERNAL_ASSETS")
+	t.Setenv("VORTEX_ALLOW_EXTERNAL_ASSETS", "")
 	if !AllowExternalAssets() {
 		t.Fatal("default should be true (backward compat)")
 	}
@@ -27,8 +27,7 @@ func TestAllowExternalAssets_DefaultTrue(t *testing.T) {
 
 func TestAllowExternalAssets_False(t *testing.T) {
 	resetAssetGate()
-	os.Setenv("VORTEX_ALLOW_EXTERNAL_ASSETS", "false")
-	defer os.Unsetenv("VORTEX_ALLOW_EXTERNAL_ASSETS")
+	t.Setenv("VORTEX_ALLOW_EXTERNAL_ASSETS", "false")
 	if AllowExternalAssets() {
 		t.Fatal("VORTEX_ALLOW_EXTERNAL_ASSETS=false should disable external assets")
 	}
@@ -36,8 +35,7 @@ func TestAllowExternalAssets_False(t *testing.T) {
 
 func TestAllowExternalAssets_True(t *testing.T) {
 	resetAssetGate()
-	os.Setenv("VORTEX_ALLOW_EXTERNAL_ASSETS", "true")
-	defer os.Unsetenv("VORTEX_ALLOW_EXTERNAL_ASSETS")
+	t.Setenv("VORTEX_ALLOW_EXTERNAL_ASSETS", "true")
 	if !AllowExternalAssets() {
 		t.Fatal("VORTEX_ALLOW_EXTERNAL_ASSETS=true should enable external assets")
 	}

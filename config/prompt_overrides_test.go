@@ -18,7 +18,7 @@ func TestLoadPromptOverrides_MissingDirAllEmpty(t *testing.T) {
 	// to false under -shuffle. Without this, if False runs first and True
 	// does not run between them, loadPromptOverrides returns empty.
 	resetAssetGate()
-	os.Unsetenv("VORTEX_ALLOW_EXTERNAL_ASSETS")
+	t.Setenv("VORTEX_ALLOW_EXTERNAL_ASSETS", "")
 	r := newSplitTestRegistry(t)
 	r.Mu.RLock()
 	po := r.PromptOverrides
@@ -37,7 +37,7 @@ func TestLoadPromptOverrides_FilesPresentAreLoadedAndTrimmed(t *testing.T) {
 	// T-27-1: reset the process-wide AllowExternalAssets sync.Once cache (see
 	// TestLoadPromptOverrides_MissingDirAllEmpty for the full rationale).
 	resetAssetGate()
-	os.Unsetenv("VORTEX_ALLOW_EXTERNAL_ASSETS")
+	t.Setenv("VORTEX_ALLOW_EXTERNAL_ASSETS", "")
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config_test.json")
 	// A minimal-but-valid config file is required here: Load() takes an
@@ -94,7 +94,7 @@ func TestLoadPromptOverrides_PartialOverrideLeavesOthersEmpty(t *testing.T) {
 	// T-27-1: reset the process-wide AllowExternalAssets sync.Once cache (see
 	// TestLoadPromptOverrides_MissingDirAllEmpty for the full rationale).
 	resetAssetGate()
-	os.Unsetenv("VORTEX_ALLOW_EXTERNAL_ASSETS")
+	t.Setenv("VORTEX_ALLOW_EXTERNAL_ASSETS", "")
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config_test.json")
 	// See the comment in TestLoadPromptOverrides_FilesPresentAreLoadedAndTrimmed
@@ -144,7 +144,7 @@ func TestLoadPromptOverrides_IndependentOfAssetGateCache(t *testing.T) {
 	// Phase 1: poison the cache to false (simulates TestAllowExternalAssets_False
 	// running first under -shuffle).
 	resetAssetGate()
-	os.Setenv("VORTEX_ALLOW_EXTERNAL_ASSETS", "false")
+	t.Setenv("VORTEX_ALLOW_EXTERNAL_ASSETS", "false")
 	if AllowExternalAssets() {
 		t.Fatal("setup: expected AllowExternalAssets()=false after poisoning")
 	}
@@ -172,7 +172,7 @@ func TestLoadPromptOverrides_IndependentOfAssetGateCache(t *testing.T) {
 
 	// Phase 3: reset the cache + unset env (the fix) → overrides now load.
 	resetAssetGate()
-	os.Unsetenv("VORTEX_ALLOW_EXTERNAL_ASSETS")
+	t.Setenv("VORTEX_ALLOW_EXTERNAL_ASSETS", "")
 	po = loadPromptOverrides(cfgPath)
 	if po.ServerInstructions != "admin override" {
 		t.Fatalf("after resetAssetGate(), loadPromptOverrides should load the override; got ServerInstructions=%q", po.ServerInstructions)
@@ -180,5 +180,5 @@ func TestLoadPromptOverrides_IndependentOfAssetGateCache(t *testing.T) {
 
 	// Cleanup: leave the cache in a clean state for subsequent tests.
 	resetAssetGate()
-	os.Unsetenv("VORTEX_ALLOW_EXTERNAL_ASSETS")
+	t.Setenv("VORTEX_ALLOW_EXTERNAL_ASSETS", "")
 }

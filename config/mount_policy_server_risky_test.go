@@ -97,7 +97,7 @@ func TestServerRiskyMCP_SeesPlatformOverrideCommand(t *testing.T) {
 // OAUTH §4 L1: credential_scope makes the credential ownership explicit.
 // Default (empty) ⇒ operator (fail-closed). per_tenant ⇒ the tenant's own
 // credential, so CarriesOperatorCredential is false even when api_key_env is
-// set. See docs/plan/OAUTH_SHARED_MCP_MULTI_TENANT_DESIGN.md §4 L1, §6 O5.
+// set. See docs/completed/2026-11-30/OAUTH_SHARED_MCP_MULTI_TENANT_DESIGN.md §4 L1, §6 O5.
 
 func TestEffectiveCredentialScope(t *testing.T) {
 	cases := []struct {

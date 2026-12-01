@@ -79,7 +79,7 @@ func (s *Skill) EffectiveMountPolicy() string {
 //  3. It carries an operator credential (APIKeyEnv / URLAuthPlaceholder). The
 //     remote service then sees the operator, so any caller can read and write
 //     the operator's data there. See CarriesOperatorCredential and
-//     docs/plan/OAUTH_SHARED_MCP_MULTI_TENANT_DESIGN.md.
+//     docs/completed/2026-11-30/OAUTH_SHARED_MCP_MULTI_TENANT_DESIGN.md.
 //
 // Everything else (a public URL with no credential) is tenant-scoped risk: the
 // tenant can only reach what they already could reach with a curl, so gating it

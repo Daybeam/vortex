@@ -107,8 +107,7 @@ func TestFeatureFlags_EnvOverride(t *testing.T) {
 	}
 
 	// Set env var to override disable_force_tool
-	os.Setenv("VORTEX_DISABLE_FORCE_TOOL", "1")
-	defer os.Unsetenv("VORTEX_DISABLE_FORCE_TOOL")
+	t.Setenv("VORTEX_DISABLE_FORCE_TOOL", "1")
 
 	reg, err := NewRegistry(configPath)
 	if err != nil {
@@ -141,8 +140,7 @@ func TestFeatureFlags_EnvOverrideFalse(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	os.Setenv("VORTEX_DISABLE_EGRESS_REDACTION", "0")
-	defer os.Unsetenv("VORTEX_DISABLE_EGRESS_REDACTION")
+	t.Setenv("VORTEX_DISABLE_EGRESS_REDACTION", "0")
 
 	reg, err := NewRegistry(configPath)
 	if err != nil {
@@ -165,8 +163,7 @@ func TestFeatureFlags_FSOnlyStreakLimit_EnvOverride(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	os.Setenv("VORTEX_FS_ONLY_STREAK_LIMIT", "5")
-	defer os.Unsetenv("VORTEX_FS_ONLY_STREAK_LIMIT")
+	t.Setenv("VORTEX_FS_ONLY_STREAK_LIMIT", "5")
 
 	reg, err := NewRegistry(configPath)
 	if err != nil {
@@ -181,8 +178,7 @@ func TestFeatureFlags_FSOnlyStreakLimit_EnvOverride(t *testing.T) {
 // TestInvalidateAllEnvAPIKeys verifies that InvalidateAllEnvAPIKeys clears the cache.
 func TestInvalidateAllEnvAPIKeys(t *testing.T) {
 	// Populate the cache
-	os.Setenv("TEST_INVALIDATE_KEY", "cached_value")
-	defer os.Unsetenv("TEST_INVALIDATE_KEY")
+	t.Setenv("TEST_INVALIDATE_KEY", "cached_value")
 
 	pc := &ProviderConfig{APIKeyEnv: "TEST_INVALIDATE_KEY"}
 	val := pc.ResolveAPIKey(nil) // nil SecretProvider → uses envAPIKeyCache

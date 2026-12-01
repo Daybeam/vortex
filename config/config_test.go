@@ -4,7 +4,6 @@
 package config
 
 import (
-	"os"
 	"testing"
 )
 
@@ -13,8 +12,7 @@ func TestProviderConfig_ResolveAPIKey(t *testing.T) {
 		APIKeyEnv: "TEST_SECRET_KEY",
 	}
 	mock := &EnvSecretProvider{}
-	os.Setenv("TEST_SECRET_KEY", "secret_val")
-	defer os.Unsetenv("TEST_SECRET_KEY")
+	t.Setenv("TEST_SECRET_KEY", "secret_val")
 
 	val := pc.ResolveAPIKey(mock)
 	if val != "secret_val" {

@@ -16,8 +16,7 @@ import (
 // Before the fix: reg.System.DelegationMode == false (env ignored).
 // After  the fix: reg.System.DelegationMode == true  (env applied).
 func TestLoad_NoConfigFile_EnvDelegationModeApplies(t *testing.T) {
-	os.Setenv("VORTEX_DELEGATION_MODE", "1")
-	defer os.Unsetenv("VORTEX_DELEGATION_MODE")
+	t.Setenv("VORTEX_DELEGATION_MODE", "1")
 
 	reg, err := NewRegistry("this_config_does_not_exist_d6_regression.json")
 	if err != nil {
@@ -39,8 +38,7 @@ func TestLoad_NoConfigFile_EnvDelegationModeApplies(t *testing.T) {
 // Before the fix: reg.System.DelegationMode == false (bootstrap wiped env).
 // After  the fix: reg.System.DelegationMode == true  (env re-applied post-bootstrap).
 func TestLoad_EmptyProviders_EnvDelegationModeSurvivesBootstrap(t *testing.T) {
-	os.Setenv("VORTEX_DELEGATION_MODE", "1")
-	defer os.Unsetenv("VORTEX_DELEGATION_MODE")
+	t.Setenv("VORTEX_DELEGATION_MODE", "1")
 
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "config.json")
@@ -75,7 +73,7 @@ func TestLoad_EmptyProviders_EnvDelegationModeSurvivesBootstrap(t *testing.T) {
 // After  the fix: reg.System.DelegationMode == true  (config preserved).
 func TestLoad_EmptyProviders_ConfigDelegationModeSurvivesBootstrap(t *testing.T) {
 	// Ensure no env var interferes.
-	os.Unsetenv("VORTEX_DELEGATION_MODE")
+	t.Setenv("VORTEX_DELEGATION_MODE", "")
 
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "config.json")

@@ -95,6 +95,32 @@ const (
 	CapTools  = "tools"
 )
 
+// VisionCompressionConfig controls server-side image compression for VLM
+// attachments. See docs/plan/HYBRID_VLM_STRATEGY_DESIGN.md §3, §5.
+type VisionCompressionConfig struct {
+	MaxEdge     int  `json:"max_edge,omitempty"`     // default 1568
+	MinEdge     int  `json:"min_edge,omitempty"`     // default 512
+	JPEGQuality int  `json:"jpeg_quality,omitempty"` // default 85
+}
+
+// VisionFallbackConfig controls VLM captioning fallback when the primary
+// model does not support vision. See docs/plan/HYBRID_VLM_STRATEGY_DESIGN.md §4.2, §5.
+type VisionFallbackConfig struct {
+	Provider string `json:"provider,omitempty"`
+	Model    string `json:"model,omitempty"`
+	Enabled  bool   `json:"enabled,omitempty"`
+}
+
+// DefaultVisionCompression returns the default compression config with
+// sensible values when config fields are zero.
+func DefaultVisionCompression() VisionCompressionConfig {
+	return VisionCompressionConfig{
+		MaxEdge:     1568,
+		MinEdge:     512,
+		JPEGQuality: 85,
+	}
+}
+
 type SourceType string
 
 const (
@@ -1206,4 +1232,37 @@ func (s *SystemSettings) MemoryBankEnabledEffective() bool {
 		return true
 	}
 	return *s.MemoryBankEnabled
+}
+
+// GroupBehaviorConfig configures group chat behavior for a specific chat.
+// Keyed by platform name (e.g. "telegram") then chatID string in Config.GroupBehavior.
+type GroupBehaviorConfig struct {
+	Trigger     GroupTriggerConfig     `json:"trigger"`
+	Observe     *GroupObserveConfig    `json:"observe,omitempty"`
+	Personality *PersonalityConfig     `json:"personality,omitempty"`
+}
+
+type GroupTriggerConfig struct {
+	SlashCommand  bool                   `json:"slash_command"`
+	MentionBot    bool                   `json:"mention_bot"`
+	ReplyToBot    bool                   `json:"reply_to_bot"`
+	Consider      *ConsiderRespondConfig `json:"consider_respond,omitempty"`
+}
+
+type ConsiderRespondConfig struct {
+	PersonalityFilter bool    `json:"personality_filter"`
+	LLMJudge          bool    `json:"llm_judge"`
+	MaxRecentMessages int     `json:"max_recent_messages"`
+	ReplyProbability  float64 `json:"reply_probability"`
+}
+
+type GroupObserveConfig struct {
+	Enabled      bool   `json:"enabled"`
+	BaseInterval string `json:"base_interval"`
+	BiasRange    string `json:"bias_range"`
+}
+
+type PersonalityConfig struct {
+	Topics        []string `json:"topics"`
+	ExcludeTopics []string `json:"exclude_topics"`
 }
