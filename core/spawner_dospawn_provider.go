@@ -23,6 +23,35 @@ const (
 	spawnTurnRetry
 )
 
+func addSpawnUsage(st *spawnLoopState, resp *providers.ProviderResponse) {
+	if resp == nil {
+		return
+	}
+	st.usage.PromptTokens += resp.PromptTokens
+	st.usage.CompletionTokens += resp.CompletionTokens
+	st.usage.TotalTokens = st.usage.PromptTokens + st.usage.CompletionTokens
+	st.usage.CacheWriteTokens += resp.CacheWriteTokens
+	st.usage.CacheReadTokens += resp.CacheReadTokens
+}
+
+func spawnResultWithUsage(result *SpawnResult, st *spawnLoopState) *SpawnResult {
+	if result != nil {
+		result.Output.Usage = &st.usage
+	}
+	return result
+}
+
+func spawnErrorWithUsage(err error, modelID string, st *spawnLoopState) error {
+	if err == nil || st == nil {
+		return err
+	}
+	u := &st.usage
+	if u.PromptTokens == 0 && u.CompletionTokens == 0 && u.CacheWriteTokens == 0 && u.CacheReadTokens == 0 {
+		return err
+	}
+	return &SpawnError{Err: err, ModelID: modelID, Usage: u}
+}
+
 // spawnCandidateAttempt is one provider call's local working set. The caller
 // commits userBlocks and the sanitized context even when the attempt fails,
 // matching the original candidate loop's cross-candidate persistence.
@@ -215,6 +244,12 @@ func (s *Spawner) streamSpawnCandidate(ctx *context.Context, req *SpawnRequest, 
 	}
 
 	providerStart := time.Now()
+	if len(attempt.vdaAttachments) > 0 {
+		s.logger.Log(obs.EventVDAIncluded, req.TaskID, req.StepID, map[string]any{
+			"turn": turn, "candidate_idx": candIdx, "attachment_count": len(attempt.vdaAttachments),
+			"attachments": attempt.vdaAttachments,
+		})
+	}
 	attempt.resp, err = provider.StreamComplete(ctxWithTimeout, providers.CompleteRequest{
 		SystemBlocks: attempt.systemBlocks, UserBlocks: prependSticky(attempt.userBlocks, st.stickyContext),
 		System: flattenContentBlocks(attempt.systemBlocks), User: flattenContentBlocks(attempt.userBlocks),
@@ -238,15 +273,13 @@ func (s *Spawner) streamSpawnCandidate(ctx *context.Context, req *SpawnRequest, 
 		return nil
 	})
 	cancel()
+	addSpawnUsage(st, attempt.resp)
 	if s.providerRouter != nil {
 		s.providerRouter.RecordResult(pCfg.Model, time.Since(providerStart), err)
 	}
 	attempt.err = err
-	if len(attempt.vdaAttachments) > 0 {
-		s.logger.Log(obs.EventVDAIncluded, req.TaskID, req.StepID, map[string]any{
-			"turn": turn, "candidate_idx": candIdx, "attachment_count": len(attempt.vdaAttachments),
-			"attachments": attempt.vdaAttachments,
-		})
+	if err == nil {
+		st.vdaAttachments = nil
 	}
 	return attempt
 }
@@ -296,6 +329,7 @@ func (s *Spawner) resolveSpawnCandidate(req *SpawnRequest, role *config.Role, st
 				return nil
 			})
 			retryCancel()
+			addSpawnUsage(st, attempt.resp)
 			if err == nil {
 				observability.GetGlobalMetrics().Inc("orchestrator.context.compress_retry_success", 1)
 				s.logger.Log(obs.EventContextCompressRetrySuccess, req.TaskID, req.StepID, map[string]any{
@@ -319,7 +353,6 @@ func (s *Spawner) resolveSpawnCandidate(req *SpawnRequest, role *config.Role, st
 	}
 
 	if err == nil {
-		st.vdaAttachments = nil
 		resp := attempt.resp
 		if resp.CompletionTokens == 0 && len(resp.ToolCalls) == 0 && strings.TrimSpace(resp.Text) == "" {
 			s.logger.Log(obs.EventProviderFallback, req.TaskID, req.StepID, map[string]any{

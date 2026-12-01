@@ -61,7 +61,9 @@ func (s *Spawner) handleCoreToolCall(ctx context.Context, call schemas.ToolCall,
 	var result string
 	var herr error
 
-	if call.Name == "decompress" {
+	if strings.HasPrefix(call.Name, "system.") {
+		result, herr = s.handleSystemToolCall(ctx, call)
+	} else if call.Name == "decompress" {
 		// Handle decompress with the Spawner's FoldEngine.
 		segmentID, _ := call.Arguments["segment_id"].(string)
 		if segmentID == "" {

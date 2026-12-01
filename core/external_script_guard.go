@@ -124,10 +124,17 @@ func (g *ExternalScriptGuard) Check(command string, args []string, body string) 
 		// Exit 0 = allow (both modes).
 		return CommandGuardResult{}
 	case <-ctx.Done():
-		// Timeout: kill the process and return immediately. The goroutine
-		// running cmd.Wait() will eventually complete when the OS reclaims
-		// the pipe handles.
+		// Timeout: kill the process, then wait for the Wait goroutine to
+		// complete so it doesn't leak. A short grace period handles the
+		// common case where Kill causes Wait to return promptly. If the
+		// goroutine is still stuck after 2s (e.g. grandchild processes
+		// inheriting pipe handles on Windows), we give up — the OS will
+		// reap the process when this process exits.
 		_ = cmd.Process.Kill()
+		select {
+		case <-waitCh:
+		case <-time.After(2 * time.Second):
+		}
 		if g.mode == "deny" {
 			return CommandGuardResult{Block: true, Message: fmt.Sprintf("guard %s: timeout after %v", g.name, g.timeout)}
 		}
