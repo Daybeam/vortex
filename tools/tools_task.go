@@ -13,6 +13,7 @@ import (
 	"github.com/daybeam/vortex/core"
 	"github.com/daybeam/vortex/core/jit"
 	"github.com/daybeam/vortex/core/skeleton"
+	"github.com/daybeam/vortex/core/sop"
 	"github.com/daybeam/vortex/schemas"
 	"github.com/daybeam/vortex/store"
 )
@@ -498,7 +499,7 @@ orchestrator_submit_task(steps:[{"id":"s1","role_id":"software_engineer","task":
 				}
 			}
 			if len(routedCandidates) == 0 {
-				if candidates := core.MatchSOPCandidates(app.Registry, inputs[0].Task, 3); len(candidates) > 0 {
+				if candidates := sop.MatchSOPCandidates(app.Registry, inputs[0].Task, 3); len(candidates) > 0 {
 					for _, c := range candidates {
 						routedCandidates = append(routedCandidates, core.SOPRouteResult{
 							SOP:        c.SOP,
@@ -513,15 +514,15 @@ orchestrator_submit_task(steps:[{"id":"s1","role_id":"software_engineer","task":
 				for i, c := range routedCandidates {
 					ids[i] = c.SOP.ID
 				}
-				app.Logger.Log(core.EventSOPCandidatesOffered, "", "", map[string]any{"sop_ids": ids, "match_mode": routedCandidates[0].MatchMode})
-				var stdCandidates []core.SOPCandidate
+				app.Logger.Log(sop.EventSOPCandidatesOffered, "", "", map[string]any{"sop_ids": ids, "match_mode": routedCandidates[0].MatchMode})
+				var stdCandidates []sop.SOPCandidate
 				for _, rc := range routedCandidates {
-					stdCandidates = append(stdCandidates, core.SOPCandidate{
+					stdCandidates = append(stdCandidates, sop.SOPCandidate{
 						SOP:  rc.SOP,
 						Hits: int(rc.Confidence * 10),
 					})
 				}
-				inputs[0].Task += core.FormatSOPHints(stdCandidates)
+				inputs[0].Task += sop.FormatSOPHints(stdCandidates)
 			}
 		}
 		if app.ExpStore != nil {

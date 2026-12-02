@@ -358,3 +358,56 @@ type IChatOutbox interface {
 	// determine whether a chat reply was enqueued before a crash.
 	RowExists(ctx context.Context, dedupeKey string) (bool, error)
 }
+
+// WakeQueueItem is a pending wake entry persisted in wake_queue. The payload
+// carries the full wake context (digest, fallback, declared, figures,
+// contracts) serialized as JSON so the wake turn can be reconstructed after
+// a process restart.
+type WakeQueueItem struct {
+	ID        int64
+	SessionID string
+	TaskID    string
+	Reason    string
+	Text      string
+	Payload   Wake927Payload
+	DedupeKey string
+	Status    string
+	Attempts  int
+	CreatedAt time.Time
+}
+
+// Wake927Payload holds the wake seed fields needed to reconstruct a
+// follow-up turn after restart. Serialized as JSON in wake_queue.payload_json.
+type Wake927Payload struct {
+	Digest    string   `json:"digest"`
+	Fallback  string   `json:"fallback"`
+	Declared  []string `json:"declared"`
+	Figures   []string `json:"figures"`
+	Contracts []string `json:"contracts"`
+	Budgeted  bool     `json:"budgeted"`
+}
+
+// WakeStateRecord tracks per-task wake budget usage.
+type WakeStateRecord struct {
+	TaskID   string
+	Total    int
+	LastWake time.Time
+}
+
+// IWakeStore persists model wake state across process restarts. Independent
+// from IChatOutbox: chat_outbox delivers user-facing notifications;
+// wake_queue delivers model-facing follow-up turns. See
+// docs/plan/F3_DURABLE_WAKE_DESIGN-2026-12-01.md.
+type IWakeStore interface {
+	EnqueueWake(ctx context.Context, item WakeQueueItem) (bool, error)
+	ClaimPendingWake(ctx context.Context, holder string, limit int, lease time.Duration) ([]WakeQueueItem, error)
+	MarkWakeDelivered(ctx context.Context, id int64, holder string) (bool, error)
+	MarkWakeDeliveredByDedupeKey(ctx context.Context, dedupeKey string) error
+	MarkWakeFailed(ctx context.Context, id int64, holder, reason string) error
+	ListPendingWake(ctx context.Context, limit int) ([]WakeQueueItem, error)
+	PurgeWakeQueue(ctx context.Context, before time.Time) (int, error)
+
+	GetWakeState(ctx context.Context, taskID string) (*WakeStateRecord, error)
+	SaveWakeState(ctx context.Context, taskID string, total int, lastWake time.Time) error
+	DeleteWakeState(ctx context.Context, taskID string) error
+}
