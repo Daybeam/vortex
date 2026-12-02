@@ -43,16 +43,20 @@ func InvalidateMCPEnvCache() {
 func (m *MCPConnectionManager) InvalidateSessionCache() {
 	m.mu.Lock()
 	m.remoteSessionCache = make(map[string]string)
+	m.sessionCacheOrder = nil
 	m.mu.Unlock()
 }
 
-// invalidateSessionCacheEntry removes one (mcpID, ownerID) entry from the
-// session cache. Called on 401 (R3) so the next request triggers a fresh
-// handshake instead of reusing the dead session.
 func (m *MCPConnectionManager) invalidateSessionCacheEntry(mcpID, ownerID string) {
 	cacheKey := mcpSessionCacheKey(mcpID, ownerID)
 	m.mu.Lock()
 	delete(m.remoteSessionCache, cacheKey)
+	for i, k := range m.sessionCacheOrder {
+		if k == cacheKey {
+			m.sessionCacheOrder = append(m.sessionCacheOrder[:i], m.sessionCacheOrder[i+1:]...)
+			break
+		}
+	}
 	m.mu.Unlock()
 }
 
@@ -80,6 +84,7 @@ type MCPConnectionManager struct {
 	mu                 sync.Mutex
 	processCache       map[string]*client.MCPClient
 	remoteSessionCache map[string]string
+	sessionCacheOrder  []string
 	mcpSpawnFailures   map[string]time.Time
 	handshakeLocks     sync.Map // mcpID -> *sync.Mutex; per-ID handshake serialization (audit H4)
 	discoveryLocks     sync.Map // mcpID -> *sync.Mutex; per-ID FullToolDefinitions serialization (audit H8)
@@ -279,14 +284,14 @@ func (m *MCPConnectionManager) ensureRemoteMCPSession(ctx context.Context, mcp *
 	if m.remoteSessionCache == nil {
 		m.remoteSessionCache = make(map[string]string)
 	}
-	// P-H9: evict stale entry if cache is full
-	if len(m.remoteSessionCache) >= maxMCPCacheSize {
-		for k := range m.remoteSessionCache {
-			delete(m.remoteSessionCache, k)
-			break
-		}
+	// P-H9: evict oldest entry if cache is full (FIFO, not random)
+	if len(m.remoteSessionCache) >= maxMCPCacheSize && len(m.sessionCacheOrder) > 0 {
+		oldest := m.sessionCacheOrder[0]
+		delete(m.remoteSessionCache, oldest)
+		m.sessionCacheOrder = m.sessionCacheOrder[1:]
 	}
 	m.remoteSessionCache[cacheKey] = sid
+	m.sessionCacheOrder = append(m.sessionCacheOrder, cacheKey)
 	m.mu.Unlock()
 	return sid
 }
