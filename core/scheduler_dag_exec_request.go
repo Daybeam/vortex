@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/daybeam/vortex/pkg/observability"
 	"github.com/daybeam/vortex/schemas"
 	"github.com/daybeam/vortex/store"
 )
@@ -41,10 +42,10 @@ func (s *DirectedEngine) buildStepSpawnRequest(ctx context.Context, graph *schem
 
 	traceID := graph.TraceID
 	if traceID == "" {
-		traceID = NewTraceID()
+		traceID = observability.NewTraceID()
 	}
-	spanID := NewSpanID()
-	ctx = ContextWithTrace(ctx, traceID, spanID)
+	spanID := observability.NewSpanID()
+	ctx = observability.ContextWithTrace(ctx, traceID, spanID)
 
 	hub := NewContextHub(s.registry, graph, s.expStore)
 	var predecessorSkillID string

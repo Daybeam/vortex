@@ -298,7 +298,7 @@ func validateArtifactContract(graph *schemas.TaskGraph, step *schemas.Step) (boo
 				RequiredFields: step.OutputContract.RequiredFields,
 				TypeSchema:     step.OutputContract.TypeSchema,
 			}
-			if err := ValidateArtifact(ephAc); err != nil {
+			if err := verify.ValidateArtifact(ephAc); err != nil {
 				return false, fmt.Sprintf("artifact contract violated: %s", err.Error()),
 					schemas.FailureSchemaViolation
 			}

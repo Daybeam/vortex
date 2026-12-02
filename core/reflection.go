@@ -16,6 +16,7 @@ import (
 	"github.com/daybeam/vortex/config"
 	"github.com/daybeam/vortex/core/jit"
 	"github.com/daybeam/vortex/core/obs"
+	"github.com/daybeam/vortex/core/redact"
 	"github.com/daybeam/vortex/pkg/env"
 	"github.com/daybeam/vortex/providers"
 	"github.com/daybeam/vortex/schemas"
@@ -474,7 +475,7 @@ Also produce a JSON signature describing the script's purpose and its parameters
 	// This is a background skill-crystallization path that runs after task
 	// completion, so the SanitizerProxy vault is already cleared. Use the
 	// stateless pattern-based ScrubSecrets instead.
-	user = ScrubSecrets(user)
+	user = redact.ScrubSecrets(user)
 
 	resp, err := provider.Complete(ctx, providers.CompleteRequest{
 		System:    system,
@@ -672,7 +673,7 @@ Output exactly two fenced code blocks and nothing else:
 
 	// C6.4: scrub secrets from the prompt before sending to the LLM.
 	// Lua code variants may contain hardcoded secrets captured from traces.
-	user = ScrubSecrets(user)
+	user = redact.ScrubSecrets(user)
 
 	resp, err := provider.Complete(ctx, providers.CompleteRequest{
 		System: system,

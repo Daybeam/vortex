@@ -295,13 +295,13 @@ func (s *DirectedEngine) SubmitWithSessionIR(inputs []schemas.StepInput, roles [
 
 	if len(inputs) == 1 && !requireReview && len(inp.DependsOn) == 0 {
 		taskID := schemas.NewTaskID()
-		traceID := NewTraceID()
+	traceID := observability.NewTraceID()
 		stepID := inp.ID
 		if stepID == "" {
 			stepID = fmt.Sprintf("step_%s", uuid.New().String()[:6])
 		}
 
-		ctx := ContextWithTrace(s.lifecycleCtx, traceID, NewSpanID()) // audit P-MED-4: derive from lifecycleCtx so Stop() cancels
+		ctx := observability.ContextWithTrace(s.lifecycleCtx, traceID, observability.NewSpanID()) // audit P-MED-4: derive from lifecycleCtx so Stop() cancels
 
 		s.logger.LogCtx(ctx, "smart_route", taskID, stepID, map[string]any{
 			"task":        inp.Task,
@@ -715,7 +715,7 @@ func (s *DirectedEngine) SubmitWithSessionIR(inputs []schemas.StepInput, roles [
 	}
 
 	taskID = schemas.NewTaskID()
-	traceID := NewTraceID()
+	traceID := observability.NewTraceID()
 	steps := make(map[string]*schemas.Step, len(inputs))
 
 	for _, inp := range inputs {

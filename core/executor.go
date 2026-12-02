@@ -219,12 +219,14 @@ func (e *ControlledExecutor) Run(ctx context.Context, command string, args []str
 							desc := p.Description + ": " + output
 							select {
 							case confirmSem <- struct{}{}:
+								wg.Add(1)
 								go func(matchedAt int64, desc string) {
 									defer func() {
 										if r := recover(); r != nil {
 											fmt.Fprintf(os.Stderr, "[executor] pattern confirm panic: %v\n", r)
 										}
 									}()
+									defer wg.Done()
 									defer func() { <-confirmSem }()
 									timer := time.NewTimer(stdinConfirmDelay)
 									defer timer.Stop()

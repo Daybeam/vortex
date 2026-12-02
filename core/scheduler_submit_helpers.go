@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/daybeam/vortex/config"
+	"github.com/daybeam/vortex/pkg/observability"
 	"github.com/daybeam/vortex/schemas"
 )
 
@@ -156,7 +157,7 @@ func (s *DirectedEngine) pinBaseline(taskID string, inputs []schemas.StepInput) 
 		return
 	}
 
-	ctx := ContextWithTrace(s.lifecycleCtx, "", "")
+	ctx := observability.ContextWithTrace(s.lifecycleCtx, "", "")
 	if err := s.BaselineStore.PinBaseline(ctx, taskID, sopID, sopVer, roleID, roleVer); err != nil {
 		s.logger.Log("EventBaselinePinError", taskID, "", map[string]any{"error": err.Error()})
 	}

@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/daybeam/vortex/core/verify"
 	"github.com/daybeam/vortex/schemas"
 )
 
@@ -462,7 +463,7 @@ func WorkspaceArtifactDefects(root string, fields map[string][]string) []string 
 			continue // absence has its own message
 		}
 		contract := schemas.ArtifactContract{Path: path, RequiredFields: fields[name]}
-		for _, problem := range InspectArtifact(contract) {
+		for _, problem := range verify.InspectArtifact(contract) {
 			defects = append(defects, describeArtifactProblem(name, problem))
 		}
 	}
@@ -484,7 +485,7 @@ func WorkspaceArtifactContractDefects(root string, contracts []schemas.ArtifactC
 			continue
 		}
 		contract.Path = path
-		for _, problem := range InspectArtifact(contract) {
+		for _, problem := range verify.InspectArtifact(contract) {
 			defects = append(defects, describeArtifactProblem(name, problem))
 		}
 	}
@@ -492,15 +493,15 @@ func WorkspaceArtifactContractDefects(root string, contracts []schemas.ArtifactC
 }
 
 // describeArtifactProblem renders one problem as a line a model can act on.
-func describeArtifactProblem(name string, problem ArtifactProblem) string {
+func describeArtifactProblem(name string, problem verify.ArtifactProblem) string {
 	switch problem.Reason {
-	case ProblemNotJSON:
+	case verify.ProblemNotJSON:
 		return fmt.Sprintf("%s is not a JSON object", name)
-	case ProblemMissing:
+	case verify.ProblemMissing:
 		return fmt.Sprintf("%s is missing %q", name, problem.Field)
-	case ProblemTypeSchemaAbsent:
+	case verify.ProblemTypeSchemaAbsent:
 		return fmt.Sprintf("%s is missing %q", name, problem.Field)
-	case ProblemWrongType:
+	case verify.ProblemWrongType:
 		return fmt.Sprintf("%s field %q has the wrong type (%s)", name, problem.Field, problem.Detail)
 	default:
 		return fmt.Sprintf("%s cannot be read", name)
