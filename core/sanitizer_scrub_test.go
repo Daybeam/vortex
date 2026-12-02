@@ -2,6 +2,7 @@ package core
 
 import (
 	"github.com/daybeam/vortex/core/capability"
+	"github.com/daybeam/vortex/core/redact"
 	"context"
 	"fmt"
 	"strings"
@@ -49,7 +50,7 @@ Trace:
 
 Goal: Write a Lua script.`, "task with "+secret, "test_cap", traceJSON)
 
-	scrubbed := ScrubSecrets(user)
+	scrubbed := redact.ScrubSecrets(user)
 	if strings.Contains(scrubbed, secret) {
 		t.Errorf("secret leaked through ScrubSecrets in CrystallizeStepToSkill prompt format")
 	}
@@ -61,7 +62,7 @@ Goal: Write a Lua script.`, "task with "+secret, "test_cap", traceJSON)
 	variant := fmt.Sprintf("-- Variant: v1\nlocal key = \"%s\"", secret)
 	user2 := fmt.Sprintf("Capability: %s\n\nVariants to merge:\n\n%s", "test_cap", variant)
 
-	scrubbed2 := ScrubSecrets(user2)
+	scrubbed2 := redact.ScrubSecrets(user2)
 	if strings.Contains(scrubbed2, secret) {
 		t.Errorf("secret leaked through ScrubSecrets in mergeVariants prompt format")
 	}

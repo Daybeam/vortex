@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/daybeam/vortex/core/redact"
 	"github.com/daybeam/vortex/config"
 	"github.com/daybeam/vortex/schemas"
 )
@@ -286,7 +287,7 @@ CROSS_TENANT_REF=owner:other-tenant-456
 	}
 
 	// ── Verify cross-tenant detection via RedactEgressWithOwner. ──
-	redacted := RedactEgressWithOwner(res, "tenant-public")
+	redacted := redact.RedactEgressWithOwner(res, "tenant-public")
 	if strings.Contains(redacted, "other-tenant-456") {
 		t.Error("cross-tenant OwnerID 'other-tenant-456' was NOT redacted")
 	}
