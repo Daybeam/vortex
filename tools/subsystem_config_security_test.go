@@ -9,7 +9,7 @@ import (
 	"testing"
 
 	"github.com/daybeam/vortex/config"
-	"github.com/daybeam/vortex/core"
+	"github.com/daybeam/vortex/core/sop"
 )
 
 // Security regression tests for subsystem_config tier guards.
@@ -129,7 +129,7 @@ func setupO24MCPAssetApp(t *testing.T) (*App, string, context.Context) {
 	}
 	app := &App{
 		Registry:   reg,
-		SOPManager: core.NewSOPManager(reg, filepath.Join(tmpDir, "workspace", "sops")),
+		SOPManager: sop.NewSOPManager(reg, filepath.Join(tmpDir, "workspace", "sops")),
 		ConfigPath: configPath,
 		Tier:       TierAdmin,
 	}

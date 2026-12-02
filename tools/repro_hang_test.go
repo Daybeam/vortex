@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/daybeam/vortex/config"
-	"github.com/daybeam/vortex/core"
+	"github.com/daybeam/vortex/core/sop"
 	"github.com/daybeam/vortex/schemas"
 	"github.com/daybeam/vortex/store"
 )
@@ -49,8 +49,8 @@ func TestReproHang(t *testing.T) {
 
 	start := time.Now()
 	// Simulate the code path in tools.go
-	if candidates := core.MatchSOPCandidates(reg, taskText, 3); len(candidates) > 0 {
-		taskText += core.FormatSOPHints(candidates)
+	if candidates := sop.MatchSOPCandidates(reg, taskText, 3); len(candidates) > 0 {
+		taskText += sop.FormatSOPHints(candidates)
 	}
 
 	jitCandidates := es.QueryJITCandidates(context.Background(), taskText, 5, 0.7, 3)
