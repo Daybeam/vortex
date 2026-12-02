@@ -21,8 +21,10 @@ import (
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/daybeam/vortex/config"
 	"github.com/daybeam/vortex/core"
+	"github.com/daybeam/vortex/core/cost"
 	"github.com/daybeam/vortex/core/jit"
 	"github.com/daybeam/vortex/core/obs"
+	"github.com/daybeam/vortex/core/sop"
 	"github.com/daybeam/vortex/pkg/acp"
 	"github.com/daybeam/vortex/pkg/api"
 	"github.com/daybeam/vortex/pkg/featureflags"
@@ -274,7 +276,7 @@ func runExec(reg *config.Registry, logger *obs.Logger, root, outputBase, tmpBase
 	ciHandler := ci_tools.NewHandler(ciAnalyzer, ciOverlay)
 	navigator := capability.NewCapabilityNavigator(reg)
 	sopsDir := filepath.Join(config.ConfigDir(configPath), "workspace/sops/")
-	sopMgr := core.NewSOPManager(reg, sopsDir)
+	sopMgr := sop.NewSOPManager(reg, sopsDir)
 
 	app := &tools.App{
 		Registry:        reg,
@@ -402,7 +404,7 @@ func runHub(reg *config.Registry, logger *obs.Logger, root, outputBase, tmpBase,
 	scheduler := core.NewDirectedEngine(reg, ts, es, jitMgr, logger, sf, outputBase, tmpBase, loader)
 	scheduler.SetMemoryBankStore(mbStore)
 	scheduler.SetAuditLogger(core.NewAuditLogger(runenv.AuditChainPath(logDir)))
-	ct, ctErr := core.NewCostTracker(runenv.CostDBPath(logDir))
+	ct, ctErr := cost.NewCostTracker(runenv.CostDBPath(logDir))
 	if ctErr != nil {
 		log.Printf("[warning] cost tracker init failed: %v", ctErr)
 	} else {
@@ -502,7 +504,7 @@ func runHub(reg *config.Registry, logger *obs.Logger, root, outputBase, tmpBase,
 	ciHandler := ci_tools.NewHandler(ciAnalyzer, ciOverlay)
 	navigator := capability.NewCapabilityNavigator(reg)
 	sopsDir := filepath.Join(config.ConfigDir(configPath), "workspace/sops/")
-	sopMgr := core.NewSOPManager(reg, sopsDir)
+	sopMgr := sop.NewSOPManager(reg, sopsDir)
 
 	// ── MCP Server ────────────────────────────────────────────────────────
 	mcpServer := server.NewMCPServer("orchestrator_mcp", "1.0.0", server.WithInstructions(tools.ResolveServerInstructions(reg, false)))
