@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/daybeam/vortex/config"
+	"github.com/daybeam/vortex/core/cost"
 	"github.com/daybeam/vortex/core/obs"
 	"github.com/daybeam/vortex/pkg/gateway"
 	"github.com/daybeam/vortex/pkg/registry"
@@ -76,7 +77,7 @@ type Spawner struct {
 	refBasedHandoffThreshold int
 	SignalField              *SignalField
 	irtEstimator             *IRTBudgetEstimator
-	cacheSentinel            *CacheSentinel
+	cacheSentinel            *cost.CacheSentinel
 	allowedWorkspaces        []string
 	capProfileStore          *store.CapabilityProfileStore
 	capLookup                providers.CapabilityProfileLookup
@@ -192,7 +193,7 @@ func NewSpawner(reg *config.Registry, ts store.ITaskStore, es store.IExperienceS
 		healer:            NewHealer(),
 		pa:                NewPromptAssembler(es, loader, reg, logger),
 		irtEstimator:      NewIRTBudgetEstimator(50),
-		cacheSentinel:     NewCacheSentinel(),
+		cacheSentinel:     cost.NewCacheSentinel(),
 		allowedWorkspaces: reg.System.Sandbox.AllowedWorkspaces,
 	}
 	if reg.System.SanitizerEnabled {

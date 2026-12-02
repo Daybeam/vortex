@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/daybeam/vortex/config"
+	"github.com/daybeam/vortex/core/cost"
 	"github.com/daybeam/vortex/core/jit"
 	"github.com/daybeam/vortex/core/obs"
 	"github.com/daybeam/vortex/pkg/bootmetrics"
@@ -208,7 +209,7 @@ type DirectedEngine struct {
 	// costTracker (#18, ADDED 2026-10-15): per-LLM-call token spend to SQLite.
 	// Nil-safe: set by main*.go after construction.
 	// See docs/plan/STEP_PLAN_MODE_DESIGN.md §13.7.
-	costTracker *CostTracker
+	costTracker *cost.CostTracker
 }
 
 const defaultMaxHashCacheEntries = 10000
