@@ -294,11 +294,19 @@ func (s *Spawner) prepareSpawn(ctx context.Context, req *SpawnRequest) (prep *sp
 			userText, MarkerPreviousOutput, req.PreviousOutputSummary,
 		)
 	}
+	// ContextPolicy (§三): control how upstream results flow into this step.
+	// Step-level takes precedence over role-level; empty = "standard".
+	// See docs/completed/2026-12-02/CHARTER_INJECTION_AND_CONTESTED_ADJUDICATION.md §三.
 	contextPolicy := resolveContextPolicy(req, role)
 	if contextPolicy == "isolated" {
+		// No upstream text; only declarative refs (context_refs) are received.
+		// Skip applyRefBasedHandoff entirely — resolvedCtx is not injected.
 	} else {
 		userText = s.applyRefBasedHandoff(ctx, req, role, userText, resolvedCtx)
 		if contextPolicy == "labeled" {
+			// Inject a source-label header before the upstream context section,
+			// so the step knows this content is from predecessor steps and may
+			// contain biased/unverified claims (anti-sycophancy / anti-corruption).
 			roleLabel := "predecessor_steps"
 			if role != nil && role.Name != "" {
 				roleLabel = role.Name
@@ -366,7 +374,11 @@ func (s *Spawner) toolSchemaBudget() int {
 	return s.registry.System.MaxToolSchemaBudgetTokens
 }
 
+// resolveContextPolicy determines the effective ContextPolicy for a spawn.
+// Step-level takes precedence over role-level; empty = "standard" (default).
+// See docs/completed/2026-12-02/CHARTER_INJECTION_AND_CONTESTED_ADJUDICATION.md §三.
 func resolveContextPolicy(req *SpawnRequest, role *config.Role) string {
+	// Step-level: look up the step in the graph by StepID.
 	if req.Hub != nil && req.Hub.Graph != nil && req.StepID != "" {
 		for _, step := range req.Hub.Graph.Steps {
 			if step.ID == req.StepID && step.ContextPolicy != "" {
@@ -374,6 +386,7 @@ func resolveContextPolicy(req *SpawnRequest, role *config.Role) string {
 			}
 		}
 	}
+	// Role-level fallback.
 	if role != nil && role.ContextPolicy != "" {
 		return role.ContextPolicy
 	}

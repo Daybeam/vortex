@@ -24,9 +24,10 @@ import (
 //
 // Desktop benefit: enables sandbox execution without local Docker install.
 type RemoteProvider struct {
-	baseURL string
-	token   string
-	client  *http.Client
+	baseURL    string
+	token      string
+	client     *http.Client
+	retryDelay time.Duration // base delay for exponential backoff (default 1s); E4
 }
 
 // remoteExecuteRequest is the wire format for POST /execute.
@@ -51,13 +52,17 @@ type remoteExecuteResponse struct {
 
 func NewRemoteProvider(baseURL, token string) *RemoteProvider {
 	return &RemoteProvider{
-		baseURL: baseURL,
-		token:   token,
-		client: &http.Client{
-			Timeout: 120 * time.Second, // align with webhookDeliveryTimeout pattern
-		},
+		baseURL:    baseURL,
+		token:      token,
+		client:     &http.Client{Timeout: 120 * time.Second},
+		retryDelay: time.Second, // E4: exponential backoff base (1s, 2s, 4s)
 	}
 }
+
+// remoteMaxRetries is the number of retry attempts for transient network
+// errors (E4: weak-network resume plan). Only p.client.Do failures are
+// retried; HTTP non-200 and decode errors are not transient.
+const remoteMaxRetries = 3
 
 func (p *RemoteProvider) Execute(ctx context.Context, req ExecRequest) (*ExecResult, error) {
 	startTime := time.Now()
@@ -79,18 +84,38 @@ func (p *RemoteProvider) Execute(ctx context.Context, req ExecRequest) (*ExecRes
 		return nil, fmt.Errorf("remote-sandbox: marshal request: %w", err)
 	}
 
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+"/execute", bytes.NewReader(body))
-	if err != nil {
-		return nil, fmt.Errorf("remote-sandbox: create request: %w", err)
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	if p.token != "" {
-		httpReq.Header.Set("Authorization", "Bearer "+p.token)
-	}
+	// E4: retry transient network errors with exponential backoff (1s, 2s, 4s).
+	// Only p.client.Do failures are retried — HTTP non-200 and decode errors
+	// indicate server-side or request issues, not transient network blips.
+	var resp *http.Response
+	var lastErr error
+	for attempt := 0; attempt < remoteMaxRetries; attempt++ {
+		if attempt > 0 {
+			backoff := p.retryDelay * time.Duration(1<<(attempt-1))
+			select {
+			case <-ctx.Done():
+				return nil, fmt.Errorf("remote-sandbox: cancelled during retry backoff: %w", ctx.Err())
+			case <-time.After(backoff):
+			}
+		}
 
-	resp, err := p.client.Do(httpReq)
-	if err != nil {
-		return nil, fmt.Errorf("remote-sandbox: execute request failed: %w", err)
+		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.baseURL+"/execute", bytes.NewReader(body))
+		if err != nil {
+			return nil, fmt.Errorf("remote-sandbox: create request: %w", err)
+		}
+		httpReq.Header.Set("Content-Type", "application/json")
+		if p.token != "" {
+			httpReq.Header.Set("Authorization", "Bearer "+p.token)
+		}
+
+		resp, err = p.client.Do(httpReq)
+		if err == nil {
+			break
+		}
+		lastErr = err
+	}
+	if resp == nil {
+		return nil, fmt.Errorf("remote-sandbox: execute request failed after %d attempts: %w", remoteMaxRetries, lastErr)
 	}
 	defer resp.Body.Close()
 

@@ -433,7 +433,7 @@ func TestACP_StandardDialect_PingInStandardMode(t *testing.T) {
 	}
 }
 
-// Regression for docs/plan/O47_O35_Q3_ADJUSTMENT_PLAN.md §3.5: the engine's
+// Regression for docs/completed/2026-12-02/O47_O35_Q3_ADJUSTMENT_PLAN.md §3.5: the engine's
 // terminal answer is payload.result, not payload.status.
 func TestACP_StandardDialect_FinalResultPayload(t *testing.T) {
 	var out safeBuffer
@@ -465,7 +465,7 @@ type resolvingEventEngine struct {
 
 func (m *resolvingEventEngine) ResolveTaskResult(string) string { return m.result }
 
-// Regression for docs/plan/O47_O35_Q3_ADJUSTMENT_PLAN.md §3.5: successful
+// Regression for docs/completed/2026-12-02/O47_O35_Q3_ADJUSTMENT_PLAN.md §3.5: successful
 // tasks can reach the terminal event without an inline result. QwenPaw's real
 // ACP client then receives an empty agent_message_chunk unless the server
 // resolves the persisted step result.
@@ -493,7 +493,7 @@ func TestACP_StandardDialect_FinalResultFromEngine(t *testing.T) {
 	}
 }
 
-// Regression for docs/plan/O47_O35_Q3_ADJUSTMENT_PLAN.md §3.5: cancellation
+// Regression for docs/completed/2026-12-02/O47_O35_Q3_ADJUSTMENT_PLAN.md §3.5: cancellation
 // belongs to one prompt turn and must not poison later prompts in the session.
 func TestACP_StandardDialect_SessionReusableAfterCancel(t *testing.T) {
 	engine := &reusableSessionEngine{submitted: make(chan string, 2)}

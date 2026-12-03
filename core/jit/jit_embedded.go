@@ -2,6 +2,7 @@ package jit
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/dop251/goja"
 	lua "github.com/yuin/gopher-lua"
+	"github.com/daybeam/vortex/core/skeleton"
 )
 
 // jit_embedded.go — Embedded JIT execution tier.
@@ -54,6 +56,76 @@ func EmbeddedRunner(ctx context.Context, lang, code string) (*EmbeddedRunResult,
 	}
 }
 
+// embeddedOutputCap is the per-stream byte limit for console output captured
+// during embedded JS/Lua execution. Prevents an output bomb (e.g. while(true)
+// console.log) from consuming unbounded memory before the CPU timeout fires.
+// 1 MB per stream; total worst case 2 MB across stdout+stderr.
+const embeddedOutputCap = 1 << 20
+
+// cappedBuilder is a strings.Builder that stops appending after reaching cap
+// bytes, tracking how many bytes were dropped. The truncation marker is
+// appended to String() so the caller sees that output was lost — never silent.
+type cappedBuilder struct {
+	b       strings.Builder
+	cap     int
+	written int
+	dropped int
+	capped  bool
+}
+
+func (cb *cappedBuilder) WriteString(s string) {
+	if cb.cap == 0 {
+		cb.cap = embeddedOutputCap
+	}
+	if cb.capped {
+		cb.dropped += len(s)
+		return
+	}
+	remaining := cb.cap - cb.written
+	if len(s) <= remaining {
+		cb.b.WriteString(s)
+		cb.written += len(s)
+		return
+	}
+	if remaining > 0 {
+		cb.b.WriteString(s[:remaining])
+		cb.written += remaining
+	}
+	cb.dropped += len(s) - max(remaining, 0)
+	cb.capped = true
+}
+
+func (cb *cappedBuilder) WriteByte(b byte) error {
+	cb.WriteString(string(b))
+	return nil
+}
+
+func (cb *cappedBuilder) String() string {
+	s := cb.b.String()
+	if cb.dropped > 0 {
+		s += fmt.Sprintf("\n[output capped: %d bytes dropped]", cb.dropped)
+	}
+	return s
+}
+
+// gateResult passes a result value through SummarizeOutput if its JSON
+// representation exceeds the skeleton threshold. Small results keep their
+// original Go type (number, bool, object); large results are replaced with
+// a summary string so the LLM context window stays bounded.
+func gateResult(result any, hint string) any {
+	if result == nil {
+		return nil
+	}
+	data, err := json.Marshal(result)
+	if err != nil {
+		return result
+	}
+	if len(data) < 8*1024 {
+		return result
+	}
+	return skeleton.SummarizeOutput(data, hint)
+}
+
 // ---- goja (JavaScript) -----------------------------------------------------
 
 // runGoja executes JS in a fresh goja runtime. A fresh runtime per call is
@@ -73,8 +145,8 @@ func runGoja(ctx context.Context, code string) (*EmbeddedRunResult, error) {
 	start := time.Now()
 	vm := goja.New()
 
-	// Capture console.log/error output into our result buffers.
-	var stdout, stderr strings.Builder
+	// Capture console.log/error output into capped buffers (1 MB per stream).
+	var stdout, stderr cappedBuilder
 	console := map[string]func(goja.FunctionCall) goja.Value{
 		"log":   func(fc goja.FunctionCall) goja.Value { return jsConsoleWrite(&stdout, fc) },
 		"info":  func(fc goja.FunctionCall) goja.Value { return jsConsoleWrite(&stdout, fc) },
@@ -105,8 +177,8 @@ func runGoja(ctx context.Context, code string) (*EmbeddedRunResult, error) {
 	select {
 	case out := <-outCh:
 		res := &EmbeddedRunResult{
-			Stdout:  stdout.String(),
-			Stderr:  stderr.String(),
+			Stdout:  skeleton.SummarizeOutput([]byte(stdout.String()), "js"),
+			Stderr:  skeleton.SummarizeOutput([]byte(stderr.String()), "js"),
 			Elapsed: time.Since(start),
 		}
 		if out.err != nil {
@@ -118,7 +190,7 @@ func runGoja(ctx context.Context, code string) (*EmbeddedRunResult, error) {
 			}
 			return res, fmt.Errorf("js execution failed: %w", out.err)
 		}
-		res.Result = gojaToGo(out.val)
+		res.Result = gateResult(gojaToGo(out.val), "js")
 		return res, nil
 	case <-ctx.Done():
 		// Interrupt the VM so the goroutine exits instead of leaking.
@@ -127,16 +199,16 @@ func runGoja(ctx context.Context, code string) (*EmbeddedRunResult, error) {
 		// Drain the channel to ensure the goroutine has fully exited.
 		<-outCh
 		return &EmbeddedRunResult{
-			Stdout:  stdout.String(),
-			Stderr:  stderr.String(),
+			Stdout:  skeleton.SummarizeOutput([]byte(stdout.String()), "js"),
+			Stderr:  skeleton.SummarizeOutput([]byte(stderr.String()), "js"),
 			Elapsed: time.Since(start),
 		}, fmt.Errorf("js execution cancelled: %w", ctx.Err())
 	}
 }
 
 // jsConsoleWrite appends all arguments (space-separated, like Node's console)
-// to the given builder and returns undefined.
-func jsConsoleWrite(b *strings.Builder, fc goja.FunctionCall) goja.Value {
+// to the given capped builder and returns undefined.
+func jsConsoleWrite(b *cappedBuilder, fc goja.FunctionCall) goja.Value {
 	parts := make([]string, 0, len(fc.Arguments))
 	for _, arg := range fc.Arguments {
 		parts = append(parts, arg.String())
@@ -181,7 +253,7 @@ func runGopherLua(ctx context.Context, code string) (*EmbeddedRunResult, error) 
 	lua.OpenString(L)
 	lua.OpenMath(L)
 
-	var stdout, stderr strings.Builder
+	var stdout, stderr cappedBuilder
 	// Override `print` (base lib provides one that writes to os.Stdout) with
 	// a capturing version. Provide `print_err` for stderr symmetry.
 	L.SetGlobal("print", L.NewFunction(func(l *lua.LState) int {
@@ -225,8 +297,8 @@ func runGopherLua(ctx context.Context, code string) (*EmbeddedRunResult, error) 
 	select {
 	case out := <-outCh:
 		res := &EmbeddedRunResult{
-			Stdout:  stdout.String(),
-			Stderr:  stderr.String(),
+			Stdout:  skeleton.SummarizeOutput([]byte(stdout.String()), "lua"),
+			Stderr:  skeleton.SummarizeOutput([]byte(stderr.String()), "lua"),
 			Elapsed: time.Since(start),
 		}
 		if out.err != nil {
@@ -240,14 +312,14 @@ func runGopherLua(ctx context.Context, code string) (*EmbeddedRunResult, error) 
 		// last returned value on the stack after DoString. We also check the
 		// `result` global as a convention for scripts that set it explicitly.
 		if rv := L.GetGlobal("result"); rv != nil && rv.Type() != lua.LTNil {
-			res.Result = luaToGo(rv)
+			res.Result = gateResult(luaToGo(rv), "lua")
 		}
 		return res, nil
 	case <-ctx.Done():
 		<-outCh // audit R-4: wait for goroutine before L.Close() runs (use-after-close race)
 		return &EmbeddedRunResult{
-			Stdout:  stdout.String(),
-			Stderr:  stderr.String(),
+			Stdout:  skeleton.SummarizeOutput([]byte(stdout.String()), "lua"),
+			Stderr:  skeleton.SummarizeOutput([]byte(stderr.String()), "lua"),
 			Elapsed: time.Since(start),
 		}, fmt.Errorf("lua execution cancelled: %w", ctx.Err())
 	}

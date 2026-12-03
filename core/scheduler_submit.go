@@ -345,6 +345,7 @@ func (s *DirectedEngine) SubmitWithSessionIR(inputs []schemas.StepInput, roles [
 			// "labeled"/"isolated" modes. Without this, fast-path silently drops
 			// the policy and upstream context always flows as "standard".
 			ContextPolicy: inp.ContextPolicy,
+			SideEffect:    inp.SideEffect,
 		}
 		if step.AdditionalSkills == nil {
 			step.AdditionalSkills = []string{}

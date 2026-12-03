@@ -324,6 +324,7 @@ func (gd *GroupDispatcher) expandSOP(
 			// Without this line a SOP's declared checks die at the SOP→StepInput hop.
 			DeterministicChecks: s.DeterministicChecks,
 			RequireAudit:        s.RequireAudit,
+			SideEffect:           s.SideEffect,
 			GroupID:             group.ID,
 		}
 		inputs = append(inputs, inp)

@@ -11,7 +11,7 @@ import (
 	"github.com/daybeam/vortex/providers"
 )
 
-// Regression for docs/plan/ENGINE_EVAL_VALIDATION_PLAN-2026-11-27.md §F8:
+// Regression for docs/reference/ENGINE_EVAL_VALIDATION_PLAN-2026-11-27.md §F8:
 // provider cache usage must survive output parsing and SQLite ledger storage.
 func TestF8_ProviderCacheUsageReachesLedger(t *testing.T) {
 	spawner := &Spawner{registry: &config.Registry{System: config.SystemSettings{}}}
@@ -50,7 +50,7 @@ func TestF8_ProviderCacheUsageReachesLedger(t *testing.T) {
 	}
 }
 
-// Regression for docs/plan/ENGINE_EVAL_VALIDATION_PLAN-2026-11-27.md §F8:
+// Regression for docs/reference/ENGINE_EVAL_VALIDATION_PLAN-2026-11-27.md §F8:
 // existing installations retain their old ledger and gain cache columns on open.
 func TestF8_LegacyCostLedgerMigratesWithoutChangingSpend(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "legacy.db")

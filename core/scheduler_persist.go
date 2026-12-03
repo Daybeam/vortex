@@ -54,11 +54,33 @@ func (s *DirectedEngine) loadGraphs() {
 
 				s.graphs[graph.TaskID] = graph
 				// Resume running tasks
+				var sideEffectSteps []*schemas.Step
 				if graph.Status == schemas.GraphRunning {
-					// Reset zombie steps to pending so s.run() picks them up
+					// Reset zombie steps to pending so s.run() picks them up.
+					// E3: steps with SideEffect=true are blocked with a decision
+					// gate instead of silently re-running, to prevent duplicate
+					// external effects (API calls, DB writes, etc.).
+					// Decisions are created and appended to PendingDecisions
+					// IN-LINE (under the lock) so that run() — which starts via
+					// startGraphExecutor below — sees pendingDecs > 0 and does
+					// not fire detectUpstreamInsufficient. addDecision cannot be
+					// called here because it acquires s.Mu internally.
 					for _, step := range graph.Steps {
 						if step.Status == schemas.StepRunning {
-							step.Status = schemas.StepPending
+							if step.SideEffect {
+								step.Status = schemas.StepBlocked
+								sideEffectSteps = append(sideEffectSteps, step)
+								graph.PendingDecisions = append(graph.PendingDecisions, &schemas.Decision{
+									ID:      schemas.NewDecisionID(),
+									StepID:  step.ID,
+									Type:    schemas.DecisionSideEffectReplay,
+									Context: map[string]any{"reason": "zombie_reset_side_effect"},
+									Options: []string{"retry", "skip", "mark_complete"},
+									Created: time.Now(),
+								})
+							} else {
+								step.Status = schemas.StepPending
+							}
 						}
 					}
 
@@ -74,6 +96,12 @@ func (s *DirectedEngine) loadGraphs() {
 					s.startGraphExecutor(ctx, graph.TaskID)
 				}
 				s.Mu.Unlock()
+				// E3: broadcast + persist for side-effect decisions that were
+				// created in-line under the lock.
+				if len(sideEffectSteps) > 0 {
+					s.broadcastDone(graph.TaskID)
+					s.goBackground(func() { s.persistGraph(graph) })
+				}
 			}
 		}
 	}

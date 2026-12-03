@@ -16,7 +16,7 @@ import (
 // step system prompts and critic audit prompts, fixing the "断线" (broken
 // wire) where CharterPrompt had zero production callers.
 //
-// See docs/plan/CHARTER_INJECTION_AND_CONTESTED_ADJUDICATION.md §一.
+// See docs/completed/2026-12-02/CHARTER_INJECTION_AND_CONTESTED_ADJUDICATION.md §一.
 
 // TestCharterInjection_StepPromptContainsCharter verifies that when a task
 // has a Charter, the assembled system prompt contains the Charter's intent
@@ -187,7 +187,7 @@ func TestCharterInjection_CriticPromptNoCharter(t *testing.T) {
 // into a step's prompt: "standard" (full), "labeled" (with source header),
 // "isolated" (no upstream text).
 //
-// See docs/plan/CHARTER_INJECTION_AND_CONTESTED_ADJUDICATION.md §三.
+// See docs/completed/2026-12-02/CHARTER_INJECTION_AND_CONTESTED_ADJUDICATION.md §三.
 
 // TestContextPolicy_ResolveStepLevelPrecedence verifies that step-level
 // ContextPolicy takes precedence over role-level.

@@ -10,7 +10,7 @@ import (
 
 // SystemOmniscience is the read-only window into system state. Implemented by
 // the tools layer via Dispatch; injected into builtin meta-roles and the
-// frontend harness. See docs/plan/SYSTEM_OMNISCIENCE_BOUNDARY_PLAN.md §2.1.
+// frontend harness. See docs/completed/2026-12-02/SYSTEM_OMNISCIENCE_BOUNDARY_PLAN.md §2.1.
 type SystemOmniscience interface {
 	ListTasks(ctx context.Context, filter string, limit int) ([]map[string]any, error)
 	ListSchedules(ctx context.Context) ([]map[string]any, error)
