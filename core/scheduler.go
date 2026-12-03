@@ -433,6 +433,9 @@ func (s *DirectedEngine) Stop() {
 	if s.reflection != nil {
 		s.reflection.Wait()
 	}
+	if s.expStore != nil {
+		s.expStore.WaitAsyncSaves()
+	}
 }
 
 // SetMemoryBankStore wires the MemoryBankStore into the ReflectionEngine
@@ -497,6 +500,19 @@ func (s *DirectedEngine) SetFoldEngine(fe *FoldEngine) {
 	if s.spawner != nil {
 		s.spawner.SetFoldEngine(fe)
 	}
+}
+
+func (s *DirectedEngine) SetEmitEventFunc(f EmitEventFunc) {
+	if s.spawner != nil {
+		s.spawner.SetEmitEventFunc(f)
+	}
+}
+
+func (s *DirectedEngine) EmitEvent(sessionID, eventType, data string, meta map[string]any) error {
+	if s.spawner == nil || s.spawner.OnEmitEvent == nil {
+		return fmt.Errorf("emit_event not configured")
+	}
+	return s.spawner.OnEmitEvent(sessionID, eventType, data, meta)
 }
 
 // goBackground launches a tracked background goroutine tied to the engine's

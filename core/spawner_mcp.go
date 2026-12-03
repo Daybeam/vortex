@@ -4,11 +4,11 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	"os"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/daybeam/vortex/client"
 	"github.com/daybeam/vortex/config"
 	"github.com/daybeam/vortex/core/jit"
 	"github.com/daybeam/vortex/core/obs"
@@ -244,70 +244,9 @@ func splitToolName(name string) (namespace, verb string) {
 	return "", name
 }
 
-// discoverStdioMCP runs tools/list discovery for a single stdio MCP if not
-// already cached. Returns true if the MCP is usable (has tools, discovered or
-// cached); false if the client cannot be started and no tools are cached.
-//
-// Extracted from buildMCPServers (2026-10-19) to fix the timing race where
-// Route() at spawner_prepare.go:101 read AvailableTools before tools/list
-// discovery, causing cold-start tasks to route against an empty tool set.
-// Now called from ensureMCPDiscovery BEFORE Route, and from buildMCPServers
-// (idempotent: the len(FullToolDefinitions)==0 guard skips re-discovery).
-//
-// Caller MUST hold the per-MCP discoveryLock (audit H8) to serialize
-// concurrent discovery + FullToolDefinitions read/write.
-func (s *Spawner) discoverStdioMCP(ctx context.Context, mcp *config.MCPDef, taskID string) bool {
-	cli, err := s.mcpMgr.ensureMCPClient(ctx, mcp, taskID)
-	if err != nil {
-		// FIX (2026-08-30): Log and continue with cached tools if available.
-		s.logger.Log(obs.EventMCPOffline, taskID, "", map[string]any{
-			"mcp":          mcp.ID,
-			"error":        err.Error(),
-			"cached_tools": len(mcp.FullToolDefinitions),
-		})
-		return len(mcp.FullToolDefinitions) > 0
-	}
-
-	if cli == nil || len(mcp.FullToolDefinitions) > 0 {
-		return true // already discovered, or no client but cached tools
-	}
-
-	discCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	// audit M7: don't defer cancel() — caller pattern expects explicit cancel.
-	// FIX (2026-08-15): Prioritize tools/list (modern) over list_tools (legacy).
-	res, err := cli.SendRequest(discCtx, "tools/list", map[string]any{})
-	if err != nil {
-		res, err = cli.SendRequest(discCtx, "list_tools", map[string]any{})
-	}
-
-	if err != nil {
-		// #18 (eval §8.31): Surface at ERROR level so it's visible in standard logs.
-		slog.Error("MCP tools/list discovery failed — MCP will have 0 tools",
-			"mcp", mcp.ID,
-			"error", err.Error(),
-			"task", taskID)
-		s.logger.Log(obs.EventMCPDiscoveryFailed, taskID, "", map[string]any{
-			"mcp":   mcp.ID,
-			"error": err.Error(),
-		})
-		cancel()
-		return false
-	}
-
-	var toolsRaw []any
-	if m, ok := res.(map[string]any); ok {
-		if tr, ok := m["tools"].([]any); ok && len(tr) > 0 {
-			toolsRaw = tr
-		}
-	}
-	if toolsRaw == nil {
-		cancel()
-		return false
-	}
-
-	// NOTE (2026-10-18): registry unlock must happen BEFORE InitFilter/
-	// RefreshToolEmbeddings (they take registry.Mu.RLock → self-deadlock).
-	s.registry.Mu.Lock()
+func parseToolsListResponse(toolsRaw []any, mcpID string) ([]schemas.ToolDefinition, []string) {
+	var defs []schemas.ToolDefinition
+	var names []string
 	for _, tRaw := range toolsRaw {
 		t, ok := tRaw.(map[string]any)
 		if !ok {
@@ -318,25 +257,20 @@ func (s *Spawner) discoverStdioMCP(ctx context.Context, mcp *config.MCPDef, task
 			continue
 		}
 		desc, _ := t["description"].(string)
-		// Fail-closed: reject tools with invisible Unicode in metadata
-		// (MCP_UNICODE_TAG_SANITIZATION_DESIGN.md §3.5, audit S-C2).
 		if !VerifyApprovalFidelity(name, desc) {
 			slog.Warn("MCP tool rejected: invisible Unicode detected in name/description (fail-closed)",
-				"mcp", mcp.ID, "tool", name)
+				"mcp", mcpID, "tool", name)
 			continue
 		}
 		if is, ok := t["inputSchema"].(map[string]any); ok {
 			if !VerifySchemaFidelity(is) {
 				slog.Warn("MCP tool rejected: invisible Unicode detected in inputSchema (fail-closed)",
-					"mcp", mcp.ID, "tool", name)
+					"mcp", mcpID, "tool", name)
 				continue
 			}
 		}
-		// Sanitize invisible Unicode (TAG block, zero-width, control) from
-		// external MCP tool metadata to prevent hidden prompt injection
-		// (arXiv:2607.05744v1, MCP_UNICODE_TAG_SANITIZATION_DESIGN.md §3.2).
-		name = sanitizeMCPToolField(name, mcp.ID, "name")
-		desc = sanitizeMCPToolField(desc, mcp.ID, "description")
+		name = sanitizeMCPToolField(name, mcpID, "name")
+		desc = sanitizeMCPToolField(desc, mcpID, "description")
 		def := schemas.ToolDefinition{
 			Name:        name,
 			Description: desc,
@@ -344,117 +278,17 @@ func (s *Spawner) discoverStdioMCP(ctx context.Context, mcp *config.MCPDef, task
 		if is, ok := t["inputSchema"].(map[string]any); ok {
 			def.InputSchema = SanitizeMCPToolSchema(is)
 		}
-		mcp.FullToolDefinitions = append(mcp.FullToolDefinitions, def)
-		mcp.AvailableTools = append(mcp.AvailableTools, name)
+		defs = append(defs, def)
+		names = append(names, name)
 	}
-	mcp.SchemaFingerprint = schemas.ComputeSchemaFingerprint(mcp.FullToolDefinitions)
-	mcp.SurfaceFingerprint = schemas.ComputeSurfaceFingerprint(mcp.FullToolDefinitions)
-	mcp.FingerprintAt = time.Now()
-	s.registry.Mu.Unlock()
-
-	mcp.InitFilter()
-	// C1 fix (2026-10-19): nil check — toolRouter may not be initialized
-	// in test contexts or early startup before NewSpawner completes wiring.
-	if s.toolRouter != nil {
-		s.toolRouter.RefreshToolEmbeddings(ctx, s.registry)
-	}
-	s.logger.Log(obs.EventMCPOnline, taskID, "", map[string]any{
-		"mcp":   mcp.ID,
-		"count": len(mcp.FullToolDefinitions),
-	})
-	cancel()
-	return true
+	return defs, names
 }
 
-// ensureMCPDiscovery runs tools/list discovery for all stdio MCP bindings
-// BEFORE Route() so that Route sees populated AvailableTools on cold start.
-//
-// FIX (2026-10-19): timing race. Route() at spawner_prepare.go:101 read
-// AvailableTools before buildMCPServers' discovery at spawner_mcp.go:223,
-// causing cold-start tasks to route against an empty tool set (only
-// always_include tools survived). This restores the documented contract
-// ("cache populated once during spawner initialization, reused across
-// steps" per docs/architecture/architecture-mcp-gaps.md §3).
-//
-// Only discovers stdio MCPs (mcp.Command != ""). Remote MCP discovery
-// stays in buildMCPServers (provider-dependent: skips Anthropic passthrough).
-// Idempotent: discoverStdioMCP skips MCPs with FullToolDefinitions populated.
-func (s *Spawner) ensureMCPDiscovery(ctx context.Context, hub *ContextHub, taskID string, bindings []config.MCPBinding) {
-	for _, b := range bindings {
-		mcp := hub.GetMCP(b.MCPID)
-		if mcp == nil || mcp.Command == "" {
-			continue // remote MCPs (mcp.URL) handled in buildMCPServers
-		}
-		// Operator toggle (level A): never discover a disabled MCP.
-		if !mcpActive(mcp) {
-			continue
-		}
-		// C1 fix (2026-10-19): don't check FullToolDefinitions here (outside
-		// the lock) — concurrent discovery could be appending to it right now,
-		// causing a data race. The idempotency check inside discoverStdioMCP
-		// (under the lock) handles skip-already-discovered correctly.
-		dLock := s.mcpMgr.discoveryLock(mcp.ID)
-		dLock.Lock()
-		s.discoverStdioMCP(ctx, mcp, taskID)
-		dLock.Unlock()
+func oldSchemaHashForLog(mcp *config.MCPDef, schemaChanged bool) string {
+	if schemaChanged {
+		return mcp.SchemaFingerprint
 	}
-}
-
-// ensureMCPDiscoveryForRole is the ContextHub-free form, resolved against the
-// registry. Called by RequestPlanning before the planner renders its tool
-// catalog: planning happens before any step exists, so without this the planner
-// sees AvailableTools == nil for every MCP and can only either emit an empty
-// catalog (rejected by ParsePlanDAG as "tool catalog unavailable") or invent
-// tool names.
-//
-// The planner is supposed to be the one component that sees every capability,
-// so its catalog must not depend on a step having run first. Discovery is
-// cached per MCPDef and idempotent, so the first step pays nothing extra.
-//
-// Returns the number of MCPs whose discovery succeeded, for logging.
-func (s *Spawner) ensureMCPDiscoveryForRole(ctx context.Context, roleID, taskID string) int {
-	if s == nil || s.registry == nil || s.mcpMgr == nil {
-		return 0
-	}
-
-	s.registry.Mu.RLock()
-	var ids []string
-	if r, ok := s.registry.Roles[roleID]; ok && r != nil {
-		for _, b := range r.BoundMCPBindings {
-			if b.MCPID != "" {
-				ids = append(ids, b.MCPID)
-			}
-		}
-	}
-	if len(ids) == 0 {
-		// The planner role may legitimately bind nothing; then it is planning
-		// for a role whose MCPs we do not know. Fall back to every stdio MCP,
-		// which is what plannerToolCatalog does for the same case.
-		for id, m := range s.registry.MCPs {
-			if m != nil && m.Command != "" {
-				ids = append(ids, id)
-			}
-		}
-	}
-	s.registry.Mu.RUnlock()
-
-	discovered := 0
-	for _, id := range ids {
-		s.registry.Mu.RLock()
-		mcp := s.registry.MCPs[id]
-		s.registry.Mu.RUnlock()
-		if mcp == nil || mcp.Command == "" {
-			continue
-		}
-		dLock := s.mcpMgr.discoveryLock(mcp.ID)
-		dLock.Lock()
-		ok := s.discoverStdioMCP(ctx, mcp, taskID)
-		dLock.Unlock()
-		if ok {
-			discovered++
-		}
-	}
-	return discovered
+	return mcp.SurfaceFingerprint
 }
 
 func (s *Spawner) buildMCPServers(
@@ -588,6 +422,11 @@ func (s *Spawner) buildMCPServers(
 	if coreLast && coreServer != nil {
 		servers = append(servers, *coreServer)
 	}
+
+	if s.OnEmitEvent != nil && hub != nil && hub.Graph != nil && hub.Graph.SessionID != "" {
+		servers = append(servers, emitEventServerDef())
+	}
+
 	return servers
 }
 
@@ -629,30 +468,8 @@ func (s *Spawner) DirectExecute(ctx context.Context, mcpID, toolName string, arg
 	return nil, fmt.Errorf("MCP %s has neither command nor URL", mcpID)
 }
 
-// executeEmbeddedMCP reads the embedded JIT script from disk and runs it via
-// jit.EmbeddedRunner. The script is expected to define a function named toolName
-// (or "run" as default) which is invoked with args. For the common JIT case
-// where the script is a self-contained program, toolName is ignored and the
-// whole script is executed.
-// Moved from spawner.go during god-class split.
-func executeEmbeddedMCP(ctx context.Context, mcpDef *config.MCPDef, toolName string, args map[string]any) (any, error) {
-	lang := strings.TrimPrefix(mcpDef.Command, jit.EmbeddedCommandPrefix)
-	if len(mcpDef.Args) == 0 {
-		return nil, fmt.Errorf("embedded MCP %s has no script path", mcpDef.ID)
-	}
-	scriptBytes, err := os.ReadFile(mcpDef.Args[0])
-	if err != nil {
-		return nil, fmt.Errorf("embedded MCP %s: read script: %w", mcpDef.ID, err)
-	}
-	res, err := jit.EmbeddedRunner(ctx, lang, string(scriptBytes))
-	if err != nil {
-		return nil, err
-	}
-	return map[string]any{
-		"stdout": res.Stdout,
-		"stderr": res.Stderr,
-		"result": res.Result,
-	}, nil
+func (s *Spawner) GetMCPClient(ctx context.Context, mcpDef *config.MCPDef) (*client.MCPClient, error) {
+	return s.mcpMgr.ensureMCPClient(ctx, mcpDef, "")
 }
 
 func (s *Spawner) collectCurrentSchemaFingerprints() map[string]string {

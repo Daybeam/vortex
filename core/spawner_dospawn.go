@@ -25,9 +25,8 @@ func (s *Spawner) doSpawn(ctx context.Context, req *SpawnRequest) (*SpawnResult,
 turnLoop:
 	for turn := 0; turn < maxTurns; turn++ {
 		if ctx.Err() != nil {
-			result := s.failedOutput(prep.role.BaseCapability, fmt.Sprintf("context cancelled: %v", ctx.Err()))
-			result.Output.Usage = &st.usage
-			return result, nil
+			s.persistTraceOnError(ctx, req, st.trace, st.effectiveProviderID, st.effectiveModelID, prep.role.BaseCapability)
+			return spawnResultWithUsage(s.failedOutput(prep.role.BaseCapability, fmt.Sprintf("context cancelled: %v", ctx.Err())), st), nil
 		}
 
 		turnCtx := NewTurnIdempotencyContext()
@@ -41,10 +40,10 @@ turnLoop:
 
 		resp, currentPCfg, result, action, err := s.completeSpawnTurn(&ctx, req, prep.role, prep, st, attachments, st.vdaAttachments, turn, maxTurns)
 		if result != nil {
-			return result, nil
+			return spawnResultWithUsage(result, st), nil
 		}
 		if err != nil {
-			return nil, err
+			return nil, spawnErrorWithUsage(err, st.effectiveModelID, st)
 		}
 		if action == spawnTurnRetry {
 			continue turnLoop
@@ -72,8 +71,8 @@ turnLoop:
 					"error":      "text_echo: identical response repeated after hint",
 					"root_cause": "model_stuck", "signal": "text",
 				})
-				return s.partialEchoOutput(prep.role.BaseCapability,
-					"text_echo: identical response repeated after intervention hint", st.trace), nil
+			return spawnResultWithUsage(s.partialEchoOutput(prep.role.BaseCapability,
+				"text_echo: identical response repeated after intervention hint", st.trace), st), nil
 			}
 
 			turnState := &spawnTurnState{
@@ -101,11 +100,11 @@ turnLoop:
 		if result != nil {
 			result.Output.Usage = &st.usage
 		}
-		return result, err
+		return result, spawnErrorWithUsage(err, st.effectiveModelID, st)
 	}
 	}
 
 	s.persistTraceOnError(ctx, req, st.trace, st.effectiveProviderID, st.effectiveModelID, prep.role.BaseCapability)
-	return nil, fmt.Errorf("%s: tool execution loop reached max turns (%d) without a final answer; %d tool interaction(s) executed",
-		ErrMaxTurnsExhausted, maxTurns, len(st.trace))
+	return nil, spawnErrorWithUsage(fmt.Errorf("%s: tool execution loop reached max turns (%d) without a final answer; %d tool interaction(s) executed",
+		ErrMaxTurnsExhausted, maxTurns, len(st.trace)), st.effectiveModelID, st)
 }
