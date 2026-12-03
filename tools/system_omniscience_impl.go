@@ -8,7 +8,7 @@ import (
 // SystemOmniscienceImpl implements core.SystemOmniscience via the existing
 // subsystem Dispatch layer. All queries are read-only and reuse existing
 // Tier1-whitelisted actions — no new subsystem actions are added.
-// See docs/plan/SYSTEM_OMNISCIENCE_BOUNDARY_PLAN.md §2.1.
+// See docs/completed/2026-12-02/SYSTEM_OMNISCIENCE_BOUNDARY_PLAN.md §2.1.
 type SystemOmniscienceImpl struct {
 	App *App
 }

@@ -91,11 +91,9 @@ func TestExperienceStore_GetGeneratedSkillsSnapshot(t *testing.T) {
 	}
 }
 
-func TestExperienceStore_LockUnlock(t *testing.T) {
-	es := &ExperienceStore{}
-	es.Lock()
-	es.Unlock()
-}
+// TestExperienceStore_LockUnlock removed 2026-12-02: public Lock/Unlock
+// methods were deleted from ExperienceStore (audit MEDIUM-3). They broke
+// encapsulation and had zero external callers.
 
 func TestExperienceStore_UpdateGeneratedSkillVerified(t *testing.T) {
 	es := &ExperienceStore{

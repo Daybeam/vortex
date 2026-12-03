@@ -45,6 +45,9 @@ type SOPStep struct {
 	ConditionExpr       string               `json:"condition_expr,omitempty"` // Optional branching expression
 	OnSuccess           string               `json:"on_success,omitempty"`     // Explicit success jump
 	OnFailure           string               `json:"on_failure,omitempty"`     // Explicit failure jump (fallback)
+	// SideEffect (E3): when true, zombie reset blocks with a decision gate
+	// instead of silently re-running. Mirrors StepInput.SideEffect.
+	SideEffect          bool                 `json:"side_effect,omitempty"`
 }
 
 // SOPStepFromStep promotes workflow intent without persisting resolved verifier
@@ -61,6 +64,7 @@ func SOPStepFromStep(step *Step) SOPStep {
 		ExitCriteria:        step.ExitCriteria,
 		DeterministicChecks: step.DeterministicChecks,
 		RequireAudit:        step.RequireAudit,
+		SideEffect:          step.SideEffect,
 	}
 }
 

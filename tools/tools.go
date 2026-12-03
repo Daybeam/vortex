@@ -462,6 +462,11 @@ func RegisterAll(s *server.MCPServer, app *App) {
 func RegisterTier1(s *server.MCPServer, app *App) {
 	RegisterSubsystems(app)
 	registerTaskList(s, app)
+	RegisterResources(s, app)
+	registerSkillsListTool(s, app)
+	registerSkillsGetTool(s, app)
+	registerTasksListTool(s, app)
+	registerPutFileTool(s, app)
 }
 
 // RegisterTier2 registers admin-only tools.

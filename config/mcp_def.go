@@ -91,4 +91,20 @@ type MCPDef struct {
 	SchemaFingerprint  string    `json:"schema_fingerprint,omitempty"`
 	SurfaceFingerprint string    `json:"surface_fingerprint,omitempty"`
 	FingerprintAt      time.Time `json:"fingerprint_at,omitempty"`
+
+	// P6: Client-side resource discovery — downstream MCP resources/templates
+	// discovered via resources/list and resources/templates/list during the
+	// discovery cycle. Used by the proxy resource layer to re-expose downstream
+	// resources under orchestrator://mcp/{server-id}/{original-uri} URIs.
+	ResourceDefinitions []ResourceDef  `json:"resource_definitions,omitempty"`
+	ResourceTemplates   []ResourceDef  `json:"resource_templates,omitempty"`
+}
+
+// ResourceDef is a minimal representation of a downstream MCP resource or
+// resource template, captured during discovery for proxy re-exposure.
+type ResourceDef struct {
+	URI         string `json:"uri"`
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	MIMEType    string `json:"mimeType,omitempty"`
 }

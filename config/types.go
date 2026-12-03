@@ -96,7 +96,7 @@ const (
 )
 
 // VisionCompressionConfig controls server-side image compression for VLM
-// attachments. See docs/plan/HYBRID_VLM_STRATEGY_DESIGN.md §3, §5.
+// attachments. See docs/completed/2026-12-02/HYBRID_VLM_STRATEGY_DESIGN.md §3, §5.
 type VisionCompressionConfig struct {
 	MaxEdge     int  `json:"max_edge,omitempty"`     // default 1568
 	MinEdge     int  `json:"min_edge,omitempty"`     // default 512
@@ -104,7 +104,7 @@ type VisionCompressionConfig struct {
 }
 
 // VisionFallbackConfig controls VLM captioning fallback when the primary
-// model does not support vision. See docs/plan/HYBRID_VLM_STRATEGY_DESIGN.md §4.2, §5.
+// model does not support vision. See docs/completed/2026-12-02/HYBRID_VLM_STRATEGY_DESIGN.md §4.2, §5.
 type VisionFallbackConfig struct {
 	Provider string `json:"provider,omitempty"`
 	Model    string `json:"model,omitempty"`
@@ -527,7 +527,7 @@ type Role struct {
 	// "standard" (default): upstream results flow in full.
 	// "labeled": engine injects a source-label header before upstream content.
 	// "isolated": no upstream text; only declarative refs received.
-	// See docs/plan/CHARTER_INJECTION_AND_CONTESTED_ADJUDICATION.md §三.
+	// See docs/completed/2026-12-02/CHARTER_INJECTION_AND_CONTESTED_ADJUDICATION.md §三.
 	ContextPolicy string `json:"context_policy,omitempty"`
 }
 

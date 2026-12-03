@@ -730,13 +730,9 @@ func (es *ExperienceStore) GetGeneratedSkillsSnapshot() map[string]*GeneratedSki
 	return snapshot
 }
 
-func (es *ExperienceStore) Lock() {
-	es.Mu.Lock()
-}
-
-func (es *ExperienceStore) Unlock() {
-	es.Mu.Unlock()
-}
+// Audit 2026-12-02: removed public Lock/Unlock methods. They broke encapsulation
+// (callers could forget Unlock or double-Lock) and had zero external callers.
+// All internal access uses es.Mu directly with defer.
 
 func (es *ExperienceStore) UpdateGeneratedSkillVerified(id string, verified bool) {
 	es.Mu.Lock()

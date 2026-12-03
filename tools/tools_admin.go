@@ -89,7 +89,7 @@ func registerAdminTools(s *server.MCPServer, app *App) {
 		if err != nil {
 			return errResult(err.Error())
 		}
-		return jsonOK(res)
+		return jsonOKGated(res, sub+"."+act)
 	})
 
 	// Deployment Pipeline

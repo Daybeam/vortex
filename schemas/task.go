@@ -61,6 +61,12 @@ type StepInput struct {
 	// If empty, the engine may generate them dynamically during audit.
 	DynamicRubrics []string `json:"dynamic_rubrics,omitempty"`
 
+	// SideEffect (E3, WEAK_NETWORK_RESUME_PLAN): declares this step has
+	// external side effects (API calls, DB writes, etc.). When true, zombie
+	// reset does NOT silently re-run — a decision gate blocks it for manual
+	// or policy adjudication. Default false = idempotent, safe to re-run.
+	SideEffect bool `json:"side_effect,omitempty"`
+
 	// OutputContract is the deterministic schema that the step's artifact MUST
 	// satisfy before downstream handoff. Declared by the Main Agent when it
 	// builds the DAG — not by the sub-agent. If empty, no contract check runs.
@@ -112,7 +118,7 @@ type StepInput struct {
 	Isolation     bool              `json:"isolation,omitempty"`      // If true, skip historical summaries
 
 	// ContextPolicy controls how upstream step results flow into this step's
-	// prompt. See docs/plan/CHARTER_INJECTION_AND_CONTESTED_ADJUDICATION.md §三.
+	// prompt. See docs/completed/2026-12-02/CHARTER_INJECTION_AND_CONTESTED_ADJUDICATION.md §三.
 	// "standard" (default): upstream results flow in full (current behavior).
 	// "labeled": engine injects a source-label header before upstream content,
 	//            e.g. "[context: proposal authored by role X]".
@@ -237,6 +243,10 @@ type Step struct {
 	// runs before any VerifierModel semantic audit. See core/deterministic_verifier.go.
 	DeterministicChecks []DeterministicCheck `json:"deterministic_checks,omitempty"`
 
+	// SideEffect (E3): mirrors StepInput.SideEffect. When true, zombie reset
+	// blocks the step with a decision gate instead of silently re-running.
+	SideEffect bool `json:"side_effect,omitempty"`
+
 	// Runtime state — mutated by scheduler
 	Status     StepStatus `json:"status"`
 	RetryCount int        `json:"retry_count"`
@@ -308,7 +318,7 @@ type Step struct {
 
 	// ContextPolicy mirrors StepInput.ContextPolicy — controls how upstream
 	// results flow into this step's prompt. Propagated from StepInput at
-	// graph-build time. See docs/plan/CHARTER_INJECTION_AND_CONTESTED_ADJUDICATION.md §三.
+	// graph-build time. See docs/completed/2026-12-02/CHARTER_INJECTION_AND_CONTESTED_ADJUDICATION.md §三.
 	ContextPolicy string `json:"context_policy,omitempty"`
 
 	// ExecutionProtocol (ADDED 2026-10-26): selects the execution backend for

@@ -397,7 +397,7 @@ type WakeStateRecord struct {
 // IWakeStore persists model wake state across process restarts. Independent
 // from IChatOutbox: chat_outbox delivers user-facing notifications;
 // wake_queue delivers model-facing follow-up turns. See
-// docs/plan/F3_DURABLE_WAKE_DESIGN-2026-12-01.md.
+// docs/completed/2026-12-02/F3_DURABLE_WAKE_DESIGN-2026-12-01.md.
 type IWakeStore interface {
 	EnqueueWake(ctx context.Context, item WakeQueueItem) (bool, error)
 	ClaimPendingWake(ctx context.Context, holder string, limit int, lease time.Duration) ([]WakeQueueItem, error)

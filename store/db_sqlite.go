@@ -556,7 +556,7 @@ func runMigrations(db *sql.DB) error {
 	-- from chat_outbox: chat_outbox delivers user-facing notifications
 	-- (Telegram/HTTP); wake_queue delivers model-facing follow-up turns.
 	-- Same claim/dedupe/lease idiom as chat_outbox but separate table and
-	-- separate pump. See docs/plan/F3_DURABLE_WAKE_DESIGN-2026-12-01.md.
+	-- separate pump. See docs/completed/2026-12-02/F3_DURABLE_WAKE_DESIGN-2026-12-01.md.
 	CREATE TABLE IF NOT EXISTS wake_queue (
 		id               INTEGER PRIMARY KEY AUTOINCREMENT,
 		session_id       TEXT NOT NULL,
