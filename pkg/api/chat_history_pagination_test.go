@@ -12,9 +12,9 @@ import (
 func TestHistoryHandler_NoPagination_BackwardCompatible(t *testing.T) {
 	store := chat.NewChatSessionStore(t.TempDir(), nil)
 	session := store.GetOrCreate("s1")
-	session.AppendUserMessage("u1", "msg1", "", "")
+	session.AppendUserMessage("u1", "msg1", "", "", "")
 	session.AppendMessage(chat.ChatMessage{Role: "assistant", Content: "reply1"}, "")
-	session.AppendUserMessage("u2", "msg2", "", "")
+	session.AppendUserMessage("u2", "msg2", "", "", "")
 	session.AppendMessage(chat.ChatMessage{Role: "assistant", Content: "reply2"}, "")
 
 	h := &ChatHandler{Store: store}
@@ -45,7 +45,7 @@ func TestHistoryHandler_WithLimit(t *testing.T) {
 	store := chat.NewChatSessionStore(t.TempDir(), nil)
 	session := store.GetOrCreate("s1")
 	for i := 0; i < 10; i++ {
-		session.AppendUserMessage("", "msg", "", "")
+		session.AppendUserMessage("", "msg", "", "", "")
 		session.AppendMessage(chat.ChatMessage{Role: "assistant", Content: "reply"}, "")
 	}
 
@@ -73,7 +73,7 @@ func TestHistoryHandler_WithBeforeCursor(t *testing.T) {
 	store := chat.NewChatSessionStore(t.TempDir(), nil)
 	session := store.GetOrCreate("s1")
 	for i := 0; i < 10; i++ {
-		session.AppendUserMessage("", "msg", "", "")
+		session.AppendUserMessage("", "msg", "", "", "")
 		session.AppendMessage(chat.ChatMessage{Role: "assistant", Content: "reply"}, "")
 	}
 
@@ -103,7 +103,7 @@ func TestHistoryHandler_WithBeforeCursor(t *testing.T) {
 func TestHistoryHandler_BeforeIsRoot(t *testing.T) {
 	store := chat.NewChatSessionStore(t.TempDir(), nil)
 	session := store.GetOrCreate("s1")
-	session.AppendUserMessage("u1", "msg1", "", "")
+	session.AppendUserMessage("u1", "msg1", "", "", "")
 	session.AppendMessage(chat.ChatMessage{Role: "assistant", Content: "reply1"}, "")
 
 	path := session.SnapshotMessages()
@@ -128,14 +128,14 @@ func TestHistoryHandler_BeforeIsRoot(t *testing.T) {
 func TestHistoryHandler_BranchPointsWindowed(t *testing.T) {
 	store := chat.NewChatSessionStore(t.TempDir(), nil)
 	session := store.GetOrCreate("s1")
-	session.AppendUserMessage("u1", "msg1", "", "")
+	session.AppendUserMessage("u1", "msg1", "", "", "")
 	session.AppendMessage(chat.ChatMessage{Role: "assistant", Content: "reply1"}, "")
-	session.AppendUserMessage("u2", "msg2", "", "")
+	session.AppendUserMessage("u2", "msg2", "", "", "")
 	session.AppendMessage(chat.ChatMessage{Role: "assistant", Content: "reply2"}, "")
 
 	path := session.SnapshotMessages()
 	branchPoint := path[1].ID
-	session.AppendUserMessage("u3", "forked", branchPoint, "")
+	session.AppendUserMessage("u3", "forked", branchPoint, "", "")
 	session.AppendMessage(chat.ChatMessage{Role: "assistant", Content: "forked-reply"}, "")
 
 	h := &ChatHandler{Store: store}
@@ -166,7 +166,7 @@ func TestHistoryHandler_LimitCap(t *testing.T) {
 	store := chat.NewChatSessionStore(t.TempDir(), nil)
 	session := store.GetOrCreate("s1")
 	for i := 0; i < 5; i++ {
-		session.AppendUserMessage("", "msg", "", "")
+		session.AppendUserMessage("", "msg", "", "", "")
 		session.AppendMessage(chat.ChatMessage{Role: "assistant", Content: "reply"}, "")
 	}
 
@@ -187,7 +187,7 @@ func TestHistoryHandler_BeforeWithoutLimit(t *testing.T) {
 	store := chat.NewChatSessionStore(t.TempDir(), nil)
 	session := store.GetOrCreate("s1")
 	for i := 0; i < 10; i++ {
-		session.AppendUserMessage("", "msg", "", "")
+		session.AppendUserMessage("", "msg", "", "", "")
 		session.AppendMessage(chat.ChatMessage{Role: "assistant", Content: "reply"}, "")
 	}
 

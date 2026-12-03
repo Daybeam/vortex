@@ -26,7 +26,7 @@ func TestListSessions_FileFallback(t *testing.T) {
 
 	// Create two sessions with messages
 	s1 := st.GetOrCreate("session-aaa")
-	if !s1.AppendUserMessage("msg1", "hello", "", "") {
+	if !s1.AppendUserMessage("msg1", "hello", "", "", "") {
 		t.Fatal("failed to append user message")
 	}
 	if err := st.Persist(s1); err != nil {
@@ -37,7 +37,7 @@ func TestListSessions_FileFallback(t *testing.T) {
 	time.Sleep(20 * time.Millisecond)
 
 	s2 := st.GetOrCreate("session-bbb")
-	if !s2.AppendUserMessage("msg2", "world", "", "") {
+	if !s2.AppendUserMessage("msg2", "world", "", "", "") {
 		t.Fatal("failed to append user message")
 	}
 	if err := st.Persist(s2); err != nil {
@@ -78,7 +78,7 @@ func TestListSessions_FileFallback_Limit(t *testing.T) {
 	// Create 3 sessions
 	for i := 0; i < 3; i++ {
 		s := st.GetOrCreate("session-" + string(rune('a'+i)))
-		s.AppendUserMessage("msg", "content", "", "")
+		s.AppendUserMessage("msg", "content", "", "", "")
 		st.Persist(s)
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -178,7 +178,7 @@ func TestChatSessionOwnership_JSONRoundTripAndScopedFallback(t *testing.T) {
 			t.Fatal(err)
 		}
 		s.SetShared(item.shared)
-		s.AppendUserMessage("m-"+item.id, item.id, "", "")
+		s.AppendUserMessage("m-"+item.id, item.id, "", "", "")
 		if err := st.Persist(s); err != nil {
 			t.Fatal(err)
 		}

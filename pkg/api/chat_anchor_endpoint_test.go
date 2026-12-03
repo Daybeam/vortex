@@ -13,7 +13,7 @@ func TestAnchorHandler_BasicLookup(t *testing.T) {
 	store := chat.NewChatSessionStore(t.TempDir(), nil)
 	session := store.GetOrCreate("s1")
 	for i := 0; i < 10; i++ {
-		session.AppendUserMessage("", "msg", "", "")
+		session.AppendUserMessage("", "msg", "", "", "")
 		session.AppendMessage(chat.ChatMessage{Role: "assistant", Content: "reply"}, "")
 	}
 
@@ -50,7 +50,7 @@ func TestAnchorHandler_TargetAtStart(t *testing.T) {
 	store := chat.NewChatSessionStore(t.TempDir(), nil)
 	session := store.GetOrCreate("s1")
 	for i := 0; i < 10; i++ {
-		session.AppendUserMessage("", "msg", "", "")
+		session.AppendUserMessage("", "msg", "", "", "")
 		session.AppendMessage(chat.ChatMessage{Role: "assistant", Content: "reply"}, "")
 	}
 
@@ -73,7 +73,7 @@ func TestAnchorHandler_TargetAtEnd(t *testing.T) {
 	store := chat.NewChatSessionStore(t.TempDir(), nil)
 	session := store.GetOrCreate("s1")
 	for i := 0; i < 10; i++ {
-		session.AppendUserMessage("", "msg", "", "")
+		session.AppendUserMessage("", "msg", "", "", "")
 		session.AppendMessage(chat.ChatMessage{Role: "assistant", Content: "reply"}, "")
 	}
 
@@ -95,20 +95,20 @@ func TestAnchorHandler_TargetAtEnd(t *testing.T) {
 func TestAnchorHandler_TargetNotOnActivePath(t *testing.T) {
 	store := chat.NewChatSessionStore(t.TempDir(), nil)
 	session := store.GetOrCreate("s1")
-	session.AppendUserMessage("u1", "msg1", "", "")
+	session.AppendUserMessage("u1", "msg1", "", "", "")
 	session.AppendMessage(chat.ChatMessage{Role: "assistant", Content: "reply1"}, "")
-	session.AppendUserMessage("u2", "msg2", "", "")
+	session.AppendUserMessage("u2", "msg2", "", "", "")
 	session.AppendMessage(chat.ChatMessage{Role: "assistant", Content: "reply2"}, "")
 
 	path := session.SnapshotMessages()
 	branchPoint := path[1].ID
-	session.AppendUserMessage("u3", "forked", branchPoint, "")
+	session.AppendUserMessage("u3", "forked", branchPoint, "", "")
 	session.AppendMessage(chat.ChatMessage{Role: "assistant", Content: "forked-reply"}, "")
 
 	oldPath := session.SnapshotMessages()
 	oldLeafID := oldPath[3].ID
 
-	session.AppendUserMessage("u4", "back to old branch", oldLeafID, "")
+	session.AppendUserMessage("u4", "back to old branch", oldLeafID, "", "")
 
 	h := &ChatHandler{Store: store}
 	req := httptest.NewRequest(http.MethodGet, "/api/chat/history/anchor?session_id=s1&target_id=nonexistent_id", nil)
@@ -144,14 +144,14 @@ func TestAnchorHandler_MissingParams(t *testing.T) {
 func TestAnchorHandler_BranchPointsInWindow(t *testing.T) {
 	store := chat.NewChatSessionStore(t.TempDir(), nil)
 	session := store.GetOrCreate("s1")
-	session.AppendUserMessage("u1", "msg1", "", "")
+	session.AppendUserMessage("u1", "msg1", "", "", "")
 	session.AppendMessage(chat.ChatMessage{Role: "assistant", Content: "reply1"}, "")
-	session.AppendUserMessage("u2", "msg2", "", "")
+	session.AppendUserMessage("u2", "msg2", "", "", "")
 	session.AppendMessage(chat.ChatMessage{Role: "assistant", Content: "reply2"}, "")
 
 	path := session.SnapshotMessages()
 	branchPoint := path[1].ID
-	session.AppendUserMessage("u3", "forked", branchPoint, "")
+	session.AppendUserMessage("u3", "forked", branchPoint, "", "")
 	session.AppendMessage(chat.ChatMessage{Role: "assistant", Content: "forked-reply"}, "")
 
 	h := &ChatHandler{Store: store}

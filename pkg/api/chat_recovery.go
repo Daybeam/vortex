@@ -18,6 +18,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/daybeam/vortex/schemas"
 	"github.com/daybeam/vortex/store"
 )
 
@@ -87,6 +88,60 @@ func (h *ChatHandler) ScanPendingReplies(ctx context.Context) error {
 		if err := h.Store.ClearPendingReply(ctx, p.SessionID); err != nil {
 			fmt.Fprintf(os.Stderr, "[chat] WARN: ClearPendingReply failed for %s: %v\n", p.SessionID, err)
 		}
+	}
+
+	return nil
+}
+
+// ScanPendingWakes rebuilds the in-memory pendingWake and wakeStates maps
+// from the SQLite wake_queue and wake_state tables. Called on startup so
+// wakes that were enqueued before a crash survive the restart.
+//
+// No-op when WakeStore is nil (file-only deployments). See
+// docs/completed/2026-12-02/F3_DURABLE_WAKE_DESIGN-2026-12-01.md §6.1.
+func (h *ChatHandler) ScanPendingWakes(ctx context.Context) error {
+	if h.WakeStore == nil {
+		return nil
+	}
+
+	items, err := h.WakeStore.ListPendingWake(ctx, 500)
+	if err != nil {
+		return fmt.Errorf("list pending wakes: %w", err)
+	}
+
+	for _, item := range items {
+		session := h.Store.Get(item.SessionID)
+		if session == nil {
+			fmt.Fprintf(os.Stderr, "[chat-wake] session=%s task=%s event=recovery_skip reason=session_not_found\n",
+				item.SessionID, item.TaskID)
+			continue
+		}
+
+		entry := pendingWakeEntry{
+			taskID:   item.TaskID,
+			reason:   item.Reason,
+			text:     item.Text,
+			digest:   item.Payload.Digest,
+			fallback: item.Payload.Fallback,
+			declared: item.Payload.Declared,
+			figures:  item.Payload.Figures,
+			budgeted: item.Payload.Budgeted,
+		}
+		if len(item.Payload.Contracts) > 0 {
+			entry.contracts = make([]schemas.ArtifactContract, 0, len(item.Payload.Contracts))
+			for _, path := range item.Payload.Contracts {
+				entry.contracts = append(entry.contracts, schemas.ArtifactContract{Path: path})
+			}
+		}
+
+		v, _ := h.pendingWake.LoadOrStore(item.SessionID, &wakeQueue{})
+		q, ok := v.(*wakeQueue)
+		if !ok {
+			continue
+		}
+		q.push(entry)
+		fmt.Fprintf(os.Stderr, "[chat-wake] session=%s task=%s event=recovered reason=%s\n",
+			item.SessionID, item.TaskID, item.Reason)
 	}
 
 	return nil

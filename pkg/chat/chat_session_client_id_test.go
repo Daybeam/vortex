@@ -29,7 +29,7 @@ func TestAppendUserMessage_ResolvesClientIDsAcrossReload(t *testing.T) {
 
 	// ── Live flow, mirroring the web client ───────────────────────────
 	// 1. First message: no parent (root). Client id optA.
-	if !s.AppendUserMessage("optA", "A", "", "") {
+	if !s.AppendUserMessage("optA", "A", "", "", "") {
 		t.Fatal("append A rejected")
 	}
 	storedA := s.ActiveLeafID
@@ -38,15 +38,15 @@ func TestAppendUserMessage_ResolvesClientIDsAcrossReload(t *testing.T) {
 	}
 
 	// 2. Second message chained onto optA (client id of the root).
-	if !s.AppendUserMessage("optB", "B", "optA", "") {
+	if !s.AppendUserMessage("optB", "B", "optA", "", "") {
 		t.Fatal("append B rejected")
 	}
 	// 3. Branch back to the root: parent optA is NOT the active leaf (B) → fork.
-	if !s.AppendUserMessage("optC", "C", "optA", "") {
+	if !s.AppendUserMessage("optC", "C", "optA", "", "") {
 		t.Fatal("append C rejected")
 	}
 	// 4. Reply to the root while chaining onto the branch message (optC).
-	if !s.AppendUserMessage("optD", "D", "optC", "optA") {
+	if !s.AppendUserMessage("optD", "D", "optC", "optA", "") {
 		t.Fatal("append D rejected")
 	}
 
@@ -120,7 +120,7 @@ func TestAppendUserMessage_ResolvesClientIDsAcrossReload(t *testing.T) {
 	// A further turn chaining onto optD (a client id from before the
 	// reload) must still resolve to D's stored id.
 	storedD := s2.ActiveLeafID
-	if !s2.AppendUserMessage("optE", "E", "optD", "") {
+	if !s2.AppendUserMessage("optE", "E", "optD", "", "") {
 		t.Fatal("append E rejected")
 	}
 	msgs := s2.SnapshotMessages()
@@ -157,7 +157,7 @@ func TestAppendMessage_AssistantClientIDResolvesReplyToAcrossReload(t *testing.T
 	s := st.GetOrCreate("sess-quote")
 
 	// 1. User message with client id msg_1.
-	if !s.AppendUserMessage("msg_1", "question", "", "") {
+	if !s.AppendUserMessage("msg_1", "question", "", "", "") {
 		t.Fatal("append user rejected")
 	}
 	// 2. Assistant reply created with the deterministic client id the web
@@ -169,7 +169,7 @@ func TestAppendMessage_AssistantClientIDResolvesReplyToAcrossReload(t *testing.T
 	}
 
 	// 3. Next user quotes that assistant message by its client id.
-	if !s.AppendUserMessage("msg_2", "follow-up", "", "asst_msg_1") {
+	if !s.AppendUserMessage("msg_2", "follow-up", "", "asst_msg_1", "") {
 		t.Fatal("append follow-up rejected")
 	}
 	followUpStoredID := s.ActiveLeafID

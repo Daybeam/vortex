@@ -8,6 +8,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/daybeam/vortex/config"
 	"github.com/daybeam/vortex/core/obs"
 	"github.com/daybeam/vortex/pkg/bootmetrics"
 	"github.com/daybeam/vortex/pkg/chat"
@@ -34,6 +35,7 @@ type ChatRequest struct {
 	RoleID         string
 	DirectTask     bool
 	CallerID       string           // task identity (from tools.CallerIdentity), separate from durable ownership
+	SenderID       string           // individual message sender (e.g. "telegram:12345"), distinct from OwnerID in group chats
 	OwnerID        string           // stable resource owner (from tools.CallerOwnerID), never accepted from HTTP payloads
 	ReplyTo        string           // message ID being replied to (exact reference to old message)
 	ReplyToContent string           // content of the referenced message (if already available, e.g. Telegram payload)
@@ -183,8 +185,10 @@ func notifyChannelsAdmin(ctx context.Context, channels []ChatInputChannel, up bo
 
 // RegisterInputChannels wires all enabled chat input channels and returns
 // them for lifecycle management. Channels are enabled by environment
-// variables (Telegram: TELEGRAM_BOT_TOKEN).
-func RegisterInputChannels(h *ChatHandler, mux *http.ServeMux, ctx context.Context) []ChatInputChannel {
+// variables (Telegram: TELEGRAM_BOT_TOKEN). The groupBehavior config is
+// applied to Telegram group chats after Start succeeds (it needs botUserID
+// and botUsername from getMe).
+func RegisterInputChannels(h *ChatHandler, mux *http.ServeMux, ctx context.Context, groupBehavior map[string]map[string]config.GroupBehaviorConfig) []ChatInputChannel {
 	var channels []ChatInputChannel
 
 	// HTTP channel — always enabled, registers REST routes.
@@ -220,8 +224,8 @@ func RegisterInputChannels(h *ChatHandler, mux *http.ServeMux, ctx context.Conte
 			slog.Info("telegram channel started — polling active", "bot", "telegram")
 			if h.App != nil && h.App.Logger != nil {
 				h.App.Logger.Log("EventChannelStarted", "telegram", "", map[string]any{"status": "ok"})
-			}
-		}()
+		}
+	}()
 	}
 
 	// Orchestrator up/down notice (2026-10-23): the orchestrator has connected,

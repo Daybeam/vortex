@@ -43,7 +43,7 @@ func createOwnedSession(t *testing.T, h *ChatHandler, id, owner string, shared b
 		t.Fatal(err)
 	}
 	s.SetShared(shared)
-	s.AppendUserMessage("user-"+id, "private message for "+owner, "", "")
+	s.AppendUserMessage("user-"+id, "private message for "+owner, "", "", "")
 	if err := h.Store.Persist(s); err != nil {
 		t.Fatal(err)
 	}

@@ -162,7 +162,7 @@ func TestProcessMessage_ExactReferenceLookupFromSession(t *testing.T) {
 	sessionID := "test_lookup_session"
 	session := h.Store.GetOrCreate(sessionID)
 
-	session.AppendUserMessage("ext_msg_1", "Remember: the answer is 42", "", "")
+	session.AppendUserMessage("ext_msg_1", "Remember: the answer is 42", "", "", "")
 	_ = h.Store.Persist(session)
 
 	internalID := ""

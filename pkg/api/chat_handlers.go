@@ -51,6 +51,8 @@ type ChatHandler struct {
 	// leaves transports on their inline delivery path.
 	Outbox store.IChatOutbox
 
+	WakeStore store.IWakeStore
+
 	// hookRunner executes chat-track hooks (chat_habit, chat_pre_turn,
 	// chat_post_turn). Nil-safe: set in NewChatHandler when hooks are configured.
 	hookRunner *core.HookRunner
@@ -443,7 +445,7 @@ func (h *ChatHandler) ProcessMessage(ctx context.Context, req ChatRequest) ChatR
 		return resp
 	}
 	h.autoDetectBranchMode(&req, session)
-	if !session.AppendUserMessage(req.MessageID, req.Content, req.ParentID, req.ReplyTo) {
+	if !session.AppendUserMessage(req.MessageID, req.Content, req.ParentID, req.ReplyTo, req.SenderID) {
 		return ChatResponse{SessionID: sessionID, MessageID: req.MessageID, AlreadyProcessed: true}
 	}
 	// Feed the user message to the async profile indexer for preference
