@@ -91,7 +91,7 @@ func TestReadAttachmentData_ResizesLargePNG(t *testing.T) {
 		t.Fatalf("readAttachmentData failed: %v", err)
 	}
 
-	// Verify the resized image decodes and fits within 2048×2048.
+	// Verify the resized image decodes and fits within 1568×1568.
 	img, _, err := image.Decode(bytes.NewReader(data))
 	if err != nil {
 		t.Fatalf("decode resized image failed: %v", err)

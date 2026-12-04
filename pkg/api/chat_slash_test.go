@@ -90,7 +90,7 @@ func TestHandleSlashCommand_Clear_Step1_Challenge(t *testing.T) {
 	store := chat.NewChatSessionStore(t.TempDir(), nil)
 	h := &ChatHandler{Harness: &chat.ChatHarness{}, Store: store}
 	session := store.GetOrCreate("s1")
-	session.AppendUserMessage("m1", "hello", "", "")
+	session.AppendUserMessage("m1", "hello", "", "", "")
 
 	handled, resp := h.handleSlashCommand("/clear", session, "s1", TierAdmin)
 	if !handled {
@@ -115,7 +115,7 @@ func TestHandleSlashCommand_Clear_Step2_Confirm(t *testing.T) {
 	store := chat.NewChatSessionStore(t.TempDir(), nil)
 	h := &ChatHandler{Harness: &chat.ChatHarness{}, Store: store}
 	session := store.GetOrCreate("s1")
-	session.AppendUserMessage("m1", "hello", "", "")
+	session.AppendUserMessage("m1", "hello", "", "", "")
 
 	// Step 1: issue challenge.
 	h.handleSlashCommand("/clear", session, "s1", TierAdmin)
@@ -138,7 +138,7 @@ func TestHandleSlashCommand_Clear_WrongSession(t *testing.T) {
 	store := chat.NewChatSessionStore(t.TempDir(), nil)
 	h := &ChatHandler{Harness: &chat.ChatHarness{}, Store: store}
 	session := store.GetOrCreate("s1")
-	session.AppendUserMessage("m1", "hello", "", "")
+	session.AppendUserMessage("m1", "hello", "", "", "")
 
 	h.handleSlashCommand("/clear", session, "s1", TierAdmin)
 	handled, resp := h.handleSlashCommand("/clear wrong-session confirm", session, "s1", TierAdmin)
@@ -159,7 +159,7 @@ func TestHandleSlashCommand_Clear_NoPending(t *testing.T) {
 	store := chat.NewChatSessionStore(t.TempDir(), nil)
 	h := &ChatHandler{Harness: &chat.ChatHarness{}, Store: store}
 	session := store.GetOrCreate("s1")
-	session.AppendUserMessage("m1", "hello", "", "")
+	session.AppendUserMessage("m1", "hello", "", "", "")
 
 	handled, resp := h.handleSlashCommand("/clear s1 confirm", session, "s1", TierAdmin)
 	if !handled {
@@ -179,7 +179,7 @@ func TestHandleSlashCommand_Clear_Expired(t *testing.T) {
 	store := chat.NewChatSessionStore(t.TempDir(), nil)
 	h := &ChatHandler{Harness: &chat.ChatHarness{}, Store: store}
 	session := store.GetOrCreate("s1")
-	session.AppendUserMessage("m1", "hello", "", "")
+	session.AppendUserMessage("m1", "hello", "", "", "")
 
 	// Store an already-expired deadline (current time - 1 second).
 	h.clearConfirmations.Store("s1", time.Now().Unix()-1)
@@ -204,7 +204,7 @@ func TestHandleSlashCommand_Clear_LastThinkingRegression(t *testing.T) {
 	store := chat.NewChatSessionStore(t.TempDir(), nil)
 	h := &ChatHandler{Harness: &chat.ChatHarness{}, Store: store}
 	session := store.GetOrCreate("s1")
-	session.AppendUserMessage("m1", "hello", "", "")
+	session.AppendUserMessage("m1", "hello", "", "", "")
 
 	// Store a lastThinking entry for the session.
 	h.StoreLastThinking("s1", "some reasoning content")

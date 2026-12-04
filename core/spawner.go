@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/daybeam/vortex/config"
+	"github.com/daybeam/vortex/core/cost"
 	"github.com/daybeam/vortex/core/obs"
 	"github.com/daybeam/vortex/pkg/gateway"
 	"github.com/daybeam/vortex/pkg/registry"
@@ -76,7 +77,7 @@ type Spawner struct {
 	refBasedHandoffThreshold int
 	SignalField              *SignalField
 	irtEstimator             *IRTBudgetEstimator
-	cacheSentinel            *CacheSentinel
+	cacheSentinel            *cost.CacheSentinel
 	allowedWorkspaces        []string
 	capProfileStore          *store.CapabilityProfileStore
 	capLookup                providers.CapabilityProfileLookup
@@ -138,13 +139,9 @@ type Spawner struct {
 	upstreamSummarizer       UpstreamSummarizer
 	upstreamSummarizerConfig config.UpstreamSummarizerConfig
 
-	// confirmationGate (ADDED 2026-11-17): checks MCP tool calls against
-	// annotations + confirmation descriptors before execution. When a tool
-	// requires human approval, the step short-circuits with
-	// StatusApprovalRequired + ConfirmationContext, and the scheduler raises
-	// lifecycleCtx (audit FIX): cancelled on shutdown so background embedding
-	// refresh goroutines exit promptly instead of waiting for their timeout.
-	// Set via SetLifecycleCtx; defaults to context.Background() when unset.
+	OnEmitEvent      EmitEventFunc
+	systemOmniscience SystemOmniscience
+
 	ctxMu        sync.RWMutex
 	lifecycleCtx context.Context
 }
@@ -196,7 +193,7 @@ func NewSpawner(reg *config.Registry, ts store.ITaskStore, es store.IExperienceS
 		healer:            NewHealer(),
 		pa:                NewPromptAssembler(es, loader, reg, logger),
 		irtEstimator:      NewIRTBudgetEstimator(50),
-		cacheSentinel:     NewCacheSentinel(),
+		cacheSentinel:     cost.NewCacheSentinel(),
 		allowedWorkspaces: reg.System.Sandbox.AllowedWorkspaces,
 	}
 	if reg.System.SanitizerEnabled {
@@ -408,6 +405,14 @@ func (s *Spawner) ProjectOf(taskID string) string {
 	return s.projectResolver(taskID)
 }
 
+func (s *Spawner) SetEmitEventFunc(f EmitEventFunc) {
+	s.OnEmitEvent = f
+}
+
+func (s *Spawner) SetSystemOmniscience(o SystemOmniscience) {
+	s.systemOmniscience = o
+}
+
 // SetFoldEngine injects the FoldEngine for segment-based incremental fold.
 // Nil-safe: when nil, fold is skipped (zero behavior change).
 // Also propagates to the PromptAssembler if it has been initialized.
@@ -515,7 +520,17 @@ type SpawnResult struct {
 	Ref           string   // "task_id:step_id"
 	StatesVisited []string // PGPO: Visited environment states (ADDED 2026-09-08)
 	TurnsUsed     int      // Actual tool-call turns consumed (ADDED 2026-09-13 IRT)
+	usageRecorded bool
 }
+
+type SpawnError struct {
+	Err     error
+	ModelID string
+	Usage   *schemas.Usage
+}
+
+func (e *SpawnError) Error() string { return e.Err.Error() }
+func (e *SpawnError) Unwrap() error { return e.Err }
 
 // Spawn executes one step as a subagent call.
 // Does NOT handle retries — that lives in the scheduler.

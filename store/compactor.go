@@ -66,8 +66,8 @@ func (c *StorageCompactor) RunCompaction(ctx context.Context) error {
 	log.Printf("[Compactor] Starting storage compaction pass...")
 
 	if c.config.TaskHistoryDays > 0 {
-		cutoff := time.Now().AddDate(0, 0, -c.config.TaskHistoryDays).Format("2006-01-02 15:04:05")
-		_, err := c.db.ExecContext(ctx, `DELETE FROM tasks WHERE updated_at < ? AND status IN ('completed', 'failed', 'aborted')`, cutoff)
+		cutoff := time.Now().UTC().AddDate(0, 0, -c.config.TaskHistoryDays).Format("2006-01-02 15:04:05")
+		_, err := c.db.ExecContext(ctx, `DELETE FROM tasks WHERE updated_at < ? AND status IN ('completed', 'completed_with_skips', 'failed', 'cancelled', 'aborted')`, cutoff)
 		if err != nil {
 			log.Printf("[Compactor] WARN: failed to prune old tasks: %v", err)
 		}
@@ -78,10 +78,10 @@ func (c *StorageCompactor) RunCompaction(ctx context.Context) error {
 	if c.config.MaxCompletedTasks > 0 {
 		_, err := c.db.ExecContext(ctx, `
 			DELETE FROM tasks
-			WHERE status IN ('completed', 'failed', 'aborted')
+			WHERE status IN ('completed', 'completed_with_skips', 'failed', 'cancelled', 'aborted')
 			  AND task_id NOT IN (
 			      SELECT task_id FROM tasks
-				  WHERE status IN ('completed', 'failed', 'aborted')
+				  WHERE status IN ('completed', 'completed_with_skips', 'failed', 'cancelled', 'aborted')
 				  ORDER BY updated_at DESC
 				  LIMIT ?
 			  )
@@ -91,6 +91,22 @@ func (c *StorageCompactor) RunCompaction(ctx context.Context) error {
 		}
 		_, _ = c.db.ExecContext(ctx, `DELETE FROM task_steps WHERE task_id NOT IN (SELECT task_id FROM tasks)`)
 		// audit L-LOW-2: best-effort cleanup — orphaned rows remain on failure, system continues.
+	}
+
+	if _, err := c.db.ExecContext(ctx, `DELETE FROM task_steps WHERE task_id NOT IN (SELECT task_id FROM tasks)`); err != nil {
+		log.Printf("[Compactor] WARN: failed to prune orphaned steps: %v", err)
+	}
+
+	// Only terminal schedule rows are dedupe markers. Pending/claimed rows still
+	// carry an unfinished delivery and must survive task history compaction.
+	if _, err := c.db.ExecContext(ctx, `
+		DELETE FROM chat_outbox
+		WHERE kind LIKE 'schedule_%'
+		  AND status IN ('delivered', 'dropped')
+		  AND json_valid(text)
+		  AND json_extract(text, '$.task_id') NOT IN (SELECT task_id FROM tasks)
+	`); err != nil {
+		log.Printf("[Compactor] WARN: failed to prune orphaned schedule deliveries: %v", err)
 	}
 
 	if _, err := c.db.ExecContext(ctx, `PRAGMA incremental_vacuum;`); err != nil {

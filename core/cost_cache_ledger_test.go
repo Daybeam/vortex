@@ -7,10 +7,11 @@ import (
 	"testing"
 
 	"github.com/daybeam/vortex/config"
+	"github.com/daybeam/vortex/core/cost"
 	"github.com/daybeam/vortex/providers"
 )
 
-// Regression for docs/plan/ENGINE_EVAL_VALIDATION_PLAN-2026-11-27.md §F8:
+// Regression for docs/reference/ENGINE_EVAL_VALIDATION_PLAN-2026-11-27.md §F8:
 // provider cache usage must survive output parsing and SQLite ledger storage.
 func TestF8_ProviderCacheUsageReachesLedger(t *testing.T) {
 	spawner := &Spawner{registry: &config.Registry{System: config.SystemSettings{}}}
@@ -32,7 +33,7 @@ func TestF8_ProviderCacheUsageReachesLedger(t *testing.T) {
 		t.Fatalf("cache usage = write %d/read %d, want 200/600", usage.CacheWriteTokens, usage.CacheReadTokens)
 	}
 
-	ct, err := NewCostTracker(filepath.Join(t.TempDir(), "cost.db"))
+	ct, err := cost.NewCostTracker(filepath.Join(t.TempDir(), "cost.db"))
 	if err != nil {
 		t.Fatalf("NewCostTracker: %v", err)
 	}
@@ -41,7 +42,7 @@ func TestF8_ProviderCacheUsageReachesLedger(t *testing.T) {
 		t.Fatalf("Record: %v", err)
 	}
 	var write, read int
-	if err := ct.db.QueryRow(`SELECT cache_write_tokens, cache_read_tokens FROM cost_records WHERE task_id = ? AND step_id = ?`, req.TaskID, req.StepID).Scan(&write, &read); err != nil {
+	if err := ct.DB().QueryRow(`SELECT cache_write_tokens, cache_read_tokens FROM cost_records WHERE task_id = ? AND step_id = ?`, req.TaskID, req.StepID).Scan(&write, &read); err != nil {
 		t.Fatalf("query cache ledger: %v", err)
 	}
 	if write != 200 || read != 600 {
@@ -49,7 +50,7 @@ func TestF8_ProviderCacheUsageReachesLedger(t *testing.T) {
 	}
 }
 
-// Regression for docs/plan/ENGINE_EVAL_VALIDATION_PLAN-2026-11-27.md §F8:
+// Regression for docs/reference/ENGINE_EVAL_VALIDATION_PLAN-2026-11-27.md §F8:
 // existing installations retain their old ledger and gain cache columns on open.
 func TestF8_LegacyCostLedgerMigratesWithoutChangingSpend(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "legacy.db")
@@ -76,7 +77,7 @@ func TestF8_LegacyCostLedgerMigratesWithoutChangingSpend(t *testing.T) {
 		t.Fatalf("close legacy ledger: %v", err)
 	}
 
-	ct, err := NewCostTracker(path)
+	ct, err := cost.NewCostTracker(path)
 	if err != nil {
 		t.Fatalf("NewCostTracker migration: %v", err)
 	}
@@ -85,13 +86,13 @@ func TestF8_LegacyCostLedgerMigratesWithoutChangingSpend(t *testing.T) {
 		t.Fatalf("Record after migration: %v", err)
 	}
 	var oldWrite, oldRead, newWrite, newRead int
-	if err := ct.db.QueryRow(`SELECT cache_write_tokens, cache_read_tokens FROM cost_records WHERE task_id = 'old-task'`).Scan(&oldWrite, &oldRead); err != nil {
+	if err := ct.DB().QueryRow(`SELECT cache_write_tokens, cache_read_tokens FROM cost_records WHERE task_id = 'old-task'`).Scan(&oldWrite, &oldRead); err != nil {
 		t.Fatalf("query migrated old row: %v", err)
 	}
 	if oldWrite != 0 || oldRead != 0 {
 		t.Fatalf("old row cache usage = write %d/read %d, want 0/0", oldWrite, oldRead)
 	}
-	if err := ct.db.QueryRow(`SELECT cache_write_tokens, cache_read_tokens FROM cost_records WHERE task_id = 'new-task'`).Scan(&newWrite, &newRead); err != nil {
+	if err := ct.DB().QueryRow(`SELECT cache_write_tokens, cache_read_tokens FROM cost_records WHERE task_id = 'new-task'`).Scan(&newWrite, &newRead); err != nil {
 		t.Fatalf("query new row: %v", err)
 	}
 	if newWrite != 100 || newRead != 300 {

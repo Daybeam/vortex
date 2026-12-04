@@ -13,6 +13,7 @@ import (
 
 	"github.com/daybeam/vortex/config"
 	"github.com/daybeam/vortex/core/obs"
+	"github.com/daybeam/vortex/core/verify"
 	"github.com/daybeam/vortex/pkg/env"
 	lua "github.com/yuin/gopher-lua"
 )
@@ -24,7 +25,7 @@ func NewExternalInterceptor(pc config.PluginConfig, runtimes config.ExternalRunt
 	scriptPath := pc.Script
 
 	// Verify script integrity at creation time (Change 2).
-	if err := VerifyScriptIntegrity(scriptPath, pc.SHA256); err != nil {
+	if err := verify.VerifyScriptIntegrity(scriptPath, pc.SHA256); err != nil {
 		logger.Log("EventPluginIntegrityFailed", "", "", map[string]any{
 			"error": err.Error(),
 			"path":  scriptPath,
@@ -180,7 +181,7 @@ func subprocessInterceptorWithCommand(scriptPath, exe string, extraArgs []string
 
 		// Permission enforcement: filter env vars to only those declared
 		// in perms.EnvVars. Empty EnvVars = empty environment (no secrets leaked).
-		cmd.Env = FilterEnvVars(os.Environ(), perms.EnvVars)
+		cmd.Env = verify.FilterEnvVars(os.Environ(), perms.EnvVars)
 
 		if err := cmd.Run(); err != nil {
 			logger.Log("EventInterceptorError", req.TaskID, req.StepID, map[string]any{

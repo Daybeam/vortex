@@ -14,7 +14,7 @@ import (
 	"github.com/daybeam/vortex/schemas"
 )
 
-// Regression (V10 in docs/plan/VERIFIED_ISSUES_2026-11-11.md; spec §8.2 of
+// Regression (V10 in docs/reference/VERIFIED_ISSUES_2026-11-11.md; spec §8.2 of
 // docs/completed/2026-11-24/DELEGATION_INTENT_TRIGGER_ANALYSIS.md): the summary line carried
 // only aggregate counts, so neither "which tools did the model call" nor "how
 // many were on the table" could be answered from a retained log. offered/called
@@ -159,7 +159,7 @@ func TestChatTurnSummary_CarriesToolHistogramAndOfferedTools(t *testing.T) {
 	}
 }
 
-// Regression for docs/plan/ENGINE_EVAL_VALIDATION_PLAN-2026-11-27.md Phase A:
+// Regression for docs/reference/ENGINE_EVAL_VALIDATION_PLAN-2026-11-27.md Phase A:
 // the summary must distinguish requested/effective caps, retain ETA evidence,
 // and classify provider-budget exhaustion without inventing request counts.
 func TestChatTurnSummary_CarriesBudgetETAWatchdogAndStopReason(t *testing.T) {

@@ -65,7 +65,7 @@ func (s *PromptAssembler) buildRoleAndMemoryBlocks(
 	// steps can see the task's intent/constraints. Previously CharterPrompt had
 	// zero production callers — Charter was locked in the graph data structure,
 	// invisible to the steps that must obey it. See
-	// docs/plan/CHARTER_INJECTION_AND_CONTESTED_ADJUDICATION.md §一.
+	// docs/completed/2026-12-02/CHARTER_INJECTION_AND_CONTESTED_ADJUDICATION.md §一.
 	if hub != nil && hub.Graph != nil && hub.Graph.Charter != nil {
 		if charterText := hub.Graph.Charter.CharterPrompt(MaxCharterChars); charterText != "" {
 			blocks = append(blocks, TagBlockWithCategory(schemas.ContentBlock{

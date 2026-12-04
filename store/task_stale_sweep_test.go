@@ -19,6 +19,42 @@ func newSweepTestDB(t *testing.T) *SQLiteTaskBackend {
 	return NewSQLiteTaskBackend(db)
 }
 
+// Regression for F9-D15: equal-second task updates need a stable ID tie-breaker.
+func TestListTasksAfter_UsesTaskIDTieBreaker(t *testing.T) {
+	b := newSweepTestDB(t)
+	ctx := context.Background()
+	const updatedAt = "2026-11-30 10:00:00"
+	for _, id := range []string{"task_c", "task_a", "task_b"} {
+		if _, err := b.db.ExecContext(ctx,
+			`INSERT INTO tasks (task_id, status, updated_at) VALUES (?, 'running', ?)`,
+			id, updatedAt); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	first, err := b.ListTasksAfter(ctx, "", "", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first) != 2 || first[0].TaskID != "task_c" || first[1].TaskID != "task_b" {
+		t.Fatalf("first page = %+v, want task_c then task_b", first)
+	}
+	second, err := b.ListTasksAfter(ctx, first[1].UpdatedAt, first[1].TaskID, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(second) != 1 || second[0].TaskID != "task_a" {
+		t.Fatalf("second page = %+v, want task_a", second)
+	}
+	third, err := b.ListTasksAfter(ctx, second[0].UpdatedAt, second[0].TaskID, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(third) != 0 {
+		t.Fatalf("third page = %+v, want empty", third)
+	}
+}
+
 // agedTimestamp renders the fixed-width UTC text CURRENT_TIMESTAMP produces, so
 // a row can be aged without waiting for the clock.
 func agedTimestamp(d time.Duration) string {

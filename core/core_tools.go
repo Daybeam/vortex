@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/daybeam/vortex/client"
+	"github.com/daybeam/vortex/core/jit"
 	"github.com/daybeam/vortex/core/sandbox"
 	"github.com/daybeam/vortex/core/skeleton"
 	"github.com/daybeam/vortex/pkg/observability"
@@ -69,12 +70,12 @@ var coreToolDefs = []schemas.ToolDefinition{
 	},
 	{
 		Name:        "execute_code",
-		Description: "Execute code in a sandboxed environment. Supports: python, node, bun, lua. Returns stdout, stderr, and exit code.\n\nPREFER execute_code over multiple read_file calls when:\n- Counting functions/lines/patterns across many files\n- Extracting structured data from logs/JSON/CSV\n- Comparing or aggregating file contents\nOne script replaces N read_file calls and saves Nx context.",
+		Description: "Execute code in a sandboxed environment. Supports: python, node, bun, lua, js. js/lua run in-process (embedded, offline-capable); python/node/bun require a sandbox runtime. Returns stdout, stderr, and exit code.\n\nPREFER execute_code over multiple read_file calls when:\n- Counting functions/lines/patterns across many files\n- Extracting structured data from logs/JSON/CSV\n- Comparing or aggregating file contents\nOne script replaces N read_file calls and saves Nx context.",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"code":     map[string]any{"type": "string", "description": "Code to execute"},
-				"language": map[string]any{"type": "string", "description": "Language: python, node, bun, or lua", "default": "python"},
+				"language": map[string]any{"type": "string", "description": "Language: python, node, bun, lua, or js (js/lua are embedded, no host runtime needed)", "default": "python"},
 			},
 			"required": []string{"code"},
 		},
@@ -430,9 +431,16 @@ var langCommands = map[string][]string{
 }
 
 func executeCode(ctx context.Context, code, lang, cwd string) (map[string]any, error) {
+	// Embedded tier: js/lua run in-process (goja / gopher-lua), zero host
+	// runtime needed. When no sandbox provider is configured, embedded
+	// languages bypass the langCommands table and execute directly.
+	if sandboxProvider == nil && jit.IsEmbeddedLang(lang) {
+		return executeEmbedded(ctx, code, lang)
+	}
+
 	candidates, ok := langCommands[lang]
 	if !ok {
-		return nil, fmt.Errorf("unsupported language: %s (supported: python, node, bun, lua)", lang)
+		return nil, fmt.Errorf("unsupported language: %s (supported: python, node, bun, lua, js)", lang)
 	}
 
 	// Defect 8 fix (harness-bench report §3.8, 2026-10-28):
@@ -559,6 +567,28 @@ func errToString(err error) string {
 		return ""
 	}
 	return err.Error()
+}
+
+// executeEmbedded runs js/lua code via the in-process embedded engines
+// (goja for JS, gopher-lua for Lua). No host runtime required.
+func executeEmbedded(ctx context.Context, code, lang string) (map[string]any, error) {
+	if err := jit.PreflightCheck(lang, code); err != nil {
+		return nil, fmt.Errorf("embedded preflight: %v", err)
+	}
+	execCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	result, err := jit.EmbeddedRunner(execCtx, lang, code)
+	resp := map[string]any{
+		"stdout": result.Stdout,
+		"stderr": result.Stderr,
+	}
+	if err != nil {
+		resp["exit_code"] = -1
+		resp["error"] = err.Error()
+	} else {
+		resp["exit_code"] = 0
+	}
+	return resp, nil
 }
 
 // allowedDirsStr returns a human-readable string listing the directories

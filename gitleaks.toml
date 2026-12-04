@@ -24,4 +24,5 @@ paths = [
   '''core/spawner_utils_test\.go''',
   '''tools/tools_redaction_test\.go''',
   '''core/redact/redact_test\.go''',
+  '''core/redact/egress_redaction_test\.go''',
 ]

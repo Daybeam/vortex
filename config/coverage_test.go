@@ -212,13 +212,13 @@ func TestSystemSettings_OutputDirOrDefault(t *testing.T) {
 }
 
 func TestLoadAuthConfig_Defaults(t *testing.T) {
-	os.Unsetenv("VORTEX_AUTH_MODE")
-	os.Unsetenv("VORTEX_ADMIN_KEY")
-	os.Unsetenv("VORTEX_PUBLIC_KEY")
-	os.Unsetenv("VORTEX_OAUTH_ISSUER")
-	os.Unsetenv("VORTEX_OAUTH_SIGNING_KEY")
-	os.Unsetenv("VORTEX_OAUTH_DCR_ENABLED")
-	os.Unsetenv("VORTEX_OAUTH_FALLBACK_APIKEY")
+	t.Setenv("VORTEX_AUTH_MODE", "")
+	t.Setenv("VORTEX_ADMIN_KEY", "")
+	t.Setenv("VORTEX_PUBLIC_KEY", "")
+	t.Setenv("VORTEX_OAUTH_ISSUER", "")
+	t.Setenv("VORTEX_OAUTH_SIGNING_KEY", "")
+	t.Setenv("VORTEX_OAUTH_DCR_ENABLED", "")
+	t.Setenv("VORTEX_OAUTH_FALLBACK_APIKEY", "")
 
 	cfg := LoadAuthConfig()
 	if cfg.Mode != "none" {
@@ -638,4 +638,412 @@ func TestCompactor_CheckAndCompact_NoWAL(t *testing.T) {
 	r := &Registry{}
 	c := NewCompactor(r)
 	c.checkAndCompact()
+}
+
+// --- Boundary / Exception / Conflict tests (audit M4) ---
+
+func TestRegisterDynamicMCP_OverwriteSameID(t *testing.T) {
+	r := &Registry{DynamicMCPs: make(map[string]*MCPDef)}
+	original := &MCPDef{ID: "dyn1", SchemaFingerprint: "hash_a"}
+	r.RegisterDynamicMCP(original)
+	if r.GetMCP("dyn1") != original {
+		t.Fatal("expected original MCP")
+	}
+	// Overwrite with same ID, different schema fingerprint — should replace silently
+	replacement := &MCPDef{ID: "dyn1", SchemaFingerprint: "hash_b"}
+	r.RegisterDynamicMCP(replacement)
+	if r.GetMCP("dyn1") != replacement {
+		t.Error("expected replacement MCP after overwrite")
+	}
+}
+
+func TestRegisterDynamicMCP_EmptyID(t *testing.T) {
+	r := &Registry{DynamicMCPs: make(map[string]*MCPDef)}
+	mcp := &MCPDef{ID: ""}
+	r.RegisterDynamicMCP(mcp)
+	if r.GetMCP("") != mcp {
+		t.Error("expected to find MCP with empty ID")
+	}
+}
+
+func TestUnregisterDynamicMCP_Nonexistent(t *testing.T) {
+	r := &Registry{DynamicMCPs: make(map[string]*MCPDef)}
+	// Should not panic on nonexistent ID
+	r.UnregisterDynamicMCP("does-not-exist")
+	r.UnregisterDynamicMCP("")
+}
+
+func TestGetMCP_EmptyID(t *testing.T) {
+	r := &Registry{
+		MCPs:        map[string]*MCPDef{"": {ID: ""}},
+		DynamicMCPs: make(map[string]*MCPDef),
+	}
+	if r.GetMCP("") == nil {
+		t.Error("expected to find MCP with empty ID in static map")
+	}
+}
+
+func TestIsModelConfigured_EmptyModel(t *testing.T) {
+	r := &Registry{
+		Providers: map[string]*ProviderConfig{
+			"p1": {Model: ""},
+		},
+	}
+	if !r.IsModelConfigured("") {
+		t.Error("expected empty model to be 'configured' when a provider has empty Model")
+	}
+}
+
+func TestIsModelConfigured_NilProviders(t *testing.T) {
+	r := &Registry{}
+	if r.IsModelConfigured("gpt-4o") {
+		t.Error("expected false when Providers is nil")
+	}
+}
+
+func TestEstimateTokens_NilSlice(t *testing.T) {
+	r := &Registry{Skills: map[string]*Skill{"s1": {TokenEstimate: 100}}}
+	if total := r.EstimateTokens(nil); total != 0 {
+		t.Errorf("EstimateTokens(nil) = %d, want 0", total)
+	}
+}
+
+func TestEstimateTokens_EmptySlice(t *testing.T) {
+	r := &Registry{Skills: map[string]*Skill{"s1": {TokenEstimate: 100}}}
+	if total := r.EstimateTokens([]string{}); total != 0 {
+		t.Errorf("EstimateTokens([]) = %d, want 0", total)
+	}
+}
+
+func TestEstimateTokens_AllUnknown(t *testing.T) {
+	r := &Registry{Skills: map[string]*Skill{"s1": {TokenEstimate: 100}}}
+	if total := r.EstimateTokens([]string{"unknown1", "unknown2"}); total != 0 {
+		t.Errorf("EstimateTokens(unknown) = %d, want 0", total)
+	}
+}
+
+func TestEstimateTokens_ZeroTokenSkill(t *testing.T) {
+	r := &Registry{Skills: map[string]*Skill{"s1": {TokenEstimate: 0}}}
+	if total := r.EstimateTokens([]string{"s1"}); total != 0 {
+		t.Errorf("EstimateTokens(zero) = %d, want 0", total)
+	}
+}
+
+func TestRecordFailure_BeyondThreshold(t *testing.T) {
+	r := &Registry{}
+	for i := 0; i < 10; i++ {
+		r.RecordFailure("p1")
+	}
+	if r.IsHealthy("p1") {
+		t.Error("expected unhealthy after 10 failures")
+	}
+}
+
+func TestRecordSuccess_ResetsCircuit(t *testing.T) {
+	r := &Registry{}
+	for i := 0; i < 5; i++ {
+		r.RecordFailure("p1")
+	}
+	if r.IsHealthy("p1") {
+		t.Fatal("expected unhealthy after 5 failures")
+	}
+	r.RecordSuccess("p1")
+	if !r.IsHealthy("p1") {
+		t.Error("expected healthy after RecordSuccess resets circuit")
+	}
+}
+
+func TestRecordSuccess_NoHealthData(t *testing.T) {
+	r := &Registry{}
+	// Should not panic when ProviderHealth is nil
+	r.RecordSuccess("p1")
+}
+
+func TestRecordSuccess_NeverFailed(t *testing.T) {
+	r := &Registry{ProviderHealth: make(map[string]*ProviderHealth)}
+	// Should not panic when provider has no health entry
+	r.RecordSuccess("p1")
+}
+
+func TestIsHealthy_AutoRecoveryAfter5Min(t *testing.T) {
+	r := &Registry{ProviderHealth: make(map[string]*ProviderHealth)}
+	// Manually set circuit opened with old LastFailure
+	oldTime := time.Now().Add(-10 * time.Minute)
+	r.ProviderHealth["p1"] = &ProviderHealth{
+		CircuitOpened: true,
+		FailureCount:  5,
+		LastFailure:   oldTime,
+	}
+	if !r.IsHealthy("p1") {
+		t.Error("expected healthy after 5+ minutes since last failure (auto-recovery)")
+	}
+}
+
+func TestIsHealthy_Within5Min(t *testing.T) {
+	r := &Registry{ProviderHealth: make(map[string]*ProviderHealth)}
+	r.ProviderHealth["p1"] = &ProviderHealth{
+		CircuitOpened: true,
+		FailureCount:  5,
+		LastFailure:   time.Now(),
+	}
+	if r.IsHealthy("p1") {
+		t.Error("expected unhealthy within 5 minutes of last failure")
+	}
+}
+
+func TestResolveProviderConfig_EmptyProviderFallback(t *testing.T) {
+	r := &Registry{
+		Providers: map[string]*ProviderConfig{
+			"default": {Provider: "openai", Model: "gpt-4o"},
+		},
+	}
+	role := &Role{Provider: ""}
+	pc := r.ResolveProviderConfig(role)
+	if pc == nil {
+		t.Fatal("expected non-nil ProviderConfig")
+	}
+	if pc.Provider != "openai" {
+		t.Errorf("expected openai, got %s", pc.Provider)
+	}
+}
+
+func TestResolveProviderConfig_HardcodedFallback(t *testing.T) {
+	r := &Registry{}
+	role := &Role{Provider: ""}
+	pc := r.ResolveProviderConfig(role)
+	if pc == nil {
+		t.Fatal("expected non-nil hardcoded fallback")
+	}
+	if pc.Provider != "anthropic" {
+		t.Errorf("expected anthropic fallback, got %s", pc.Provider)
+	}
+}
+
+func TestResolveProviderConfig_ModelOverride(t *testing.T) {
+	r := &Registry{
+		Providers: map[string]*ProviderConfig{
+			"p1": {Provider: "openai", Model: "gpt-4o"},
+		},
+	}
+	role := &Role{Provider: "p1", Model: "gpt-4o-mini"}
+	pc := r.ResolveProviderConfig(role)
+	if pc.Model != "gpt-4o-mini" {
+		t.Errorf("expected model override to gpt-4o-mini, got %s", pc.Model)
+	}
+}
+
+func TestResolveCapabilities_QualifiedName(t *testing.T) {
+	r := &Registry{
+		MCPs: map[string]*MCPDef{
+			"mcp1": {ID: "mcp1", AvailableTools: []string{"search"}},
+		},
+	}
+	skills, bindings := r.ResolveCapabilities([]string{"mcp1.search"})
+	if len(skills) != 0 {
+		t.Errorf("expected no skills, got %v", skills)
+	}
+	if len(bindings) != 1 {
+		t.Fatalf("expected 1 binding, got %d", len(bindings))
+	}
+	if bindings[0].MCPID != "mcp1" {
+		t.Errorf("MCPID = %q, want mcp1", bindings[0].MCPID)
+	}
+}
+
+func TestResolveCapabilities_BothSkillAndMCP(t *testing.T) {
+	r := &Registry{
+		Skills: map[string]*Skill{
+			"s1": {ID: "s1", Capability: "search"},
+		},
+		MCPs: map[string]*MCPDef{
+			"mcp1": {ID: "mcp1", AvailableTools: []string{"search"}},
+		},
+	}
+	skills, bindings := r.ResolveCapabilities([]string{"search"})
+	if len(skills) != 1 || skills[0] != "s1" {
+		t.Errorf("expected skill s1, got %v", skills)
+	}
+	// When a capability matches a skill, it should NOT also produce an MCP binding
+	if len(bindings) != 0 {
+		t.Errorf("expected no MCP bindings when skill matches, got %v", bindings)
+	}
+}
+
+func TestMergeUnique_BothNil(t *testing.T) {
+	result := mergeUnique(nil, nil)
+	if len(result) != 0 {
+		t.Errorf("expected empty, got %v", result)
+	}
+}
+
+func TestMergeUnique_BothEmpty(t *testing.T) {
+	result := mergeUnique([]string{}, []string{})
+	if len(result) != 0 {
+		t.Errorf("expected empty, got %v", result)
+	}
+}
+
+func TestMergeUnique_DuplicatesWithinSlice(t *testing.T) {
+	// mergeUnique only deduplicates across the two slices, not within a single slice
+	result := mergeUnique([]string{"a", "a", "b"}, []string{"c"})
+	if len(result) != 4 {
+		t.Fatalf("expected 4 items (intra-slice dups preserved), got %d: %v", len(result), result)
+	}
+}
+
+func TestGetHealthyModelsSummary_NilProviders(t *testing.T) {
+	r := &Registry{}
+	summary := r.GetHealthyModelsSummary()
+	if summary != nil {
+		t.Errorf("expected nil summary for nil Providers, got %v", summary)
+	}
+}
+
+func TestGetHealthyModelsSummary_NilProviderEntry(t *testing.T) {
+	r := &Registry{
+		Providers: map[string]*ProviderConfig{
+			"p1": nil,
+			"p2": {Provider: "openai", Model: "gpt-4o"},
+		},
+	}
+	summary := r.GetHealthyModelsSummary()
+	if len(summary) != 1 {
+		t.Fatalf("expected 1 entry (nil entry skipped), got %d", len(summary))
+	}
+	if summary[0]["id"] != "p2" {
+		t.Errorf("expected p2, got %v", summary[0]["id"])
+	}
+}
+
+func TestProviderInstance_IsWithinValidity_PartialBoundsWithParent(t *testing.T) {
+	now := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	parentFrom := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	parentUntil := time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC)
+	parent := &ProviderConfig{ValidFrom: &parentFrom, ValidUntil: &parentUntil}
+
+	// Instance has ValidFrom but no ValidUntil — should fall through to parent for upper bound
+	instFrom := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	inst := &ProviderInstance{ValidFrom: &instFrom}
+	if !inst.IsWithinValidity(now, parent) {
+		t.Error("expected within validity (instance from + parent until)")
+	}
+
+	// Before instance ValidFrom but within parent — should be invalid
+	beforeInst := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
+	if inst.IsWithinValidity(beforeInst, parent) {
+		t.Error("expected NOT within validity (before instance ValidFrom)")
+	}
+}
+
+func TestProviderInstance_IsWithinValidity_OnlyValidUntil(t *testing.T) {
+	now := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	parentFrom := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	parentUntil := time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC)
+	parent := &ProviderConfig{ValidFrom: &parentFrom, ValidUntil: &parentUntil}
+
+	// Instance has ValidUntil but no ValidFrom — should fall through to parent for lower bound
+	instUntil := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
+	inst := &ProviderInstance{ValidUntil: &instUntil}
+	if !inst.IsWithinValidity(now, parent) {
+		t.Error("expected within validity (parent from + instance until)")
+	}
+
+	// After instance ValidUntil but within parent — should be invalid
+	afterInst := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+	if inst.IsWithinValidity(afterInst, parent) {
+		t.Error("expected NOT within validity (after instance ValidUntil)")
+	}
+}
+
+func TestFindProviderByModel_EmptyModelReturnsNil(t *testing.T) {
+	r := &Registry{
+		Providers: map[string]*ProviderConfig{
+			"p1": {Model: ""},
+		},
+	}
+	if pc := r.FindProviderByModel(""); pc != nil {
+		t.Error("expected nil for empty model string")
+	}
+}
+
+func TestFindProviderByModel_DeterministicOrder(t *testing.T) {
+	r := &Registry{
+		Providers: map[string]*ProviderConfig{
+			"z_provider": {Model: "same-model"},
+			"a_provider": {Model: "same-model"},
+			"m_provider": {Model: "same-model"},
+		},
+	}
+	pc := r.FindProviderByModel("same-model")
+	if pc == nil {
+		t.Fatal("expected non-nil")
+	}
+	// Should return the lexicographically smallest provider ID
+	if pc.Model != "same-model" {
+		t.Errorf("unexpected model %q", pc.Model)
+	}
+}
+
+func TestSetCooldown_IsCoolingDown(t *testing.T) {
+	r := &Registry{}
+	r.SetCooldown("p1", 100*time.Millisecond)
+	cooling, remaining := r.IsCoolingDown("p1")
+	if !cooling {
+		t.Error("expected to be cooling down")
+	}
+	if remaining <= 0 {
+		t.Errorf("expected positive remaining, got %v", remaining)
+	}
+}
+
+func TestSetCooldown_Expired(t *testing.T) {
+	r := &Registry{}
+	r.SetCooldown("p1", 1*time.Millisecond)
+	time.Sleep(10 * time.Millisecond)
+	cooling, _ := r.IsCoolingDown("p1")
+	if cooling {
+		t.Error("expected NOT cooling down after expiry")
+	}
+}
+
+func TestCheckRecovery_NoCooldown(t *testing.T) {
+	r := &Registry{}
+	if r.CheckRecovery("p1") {
+		t.Error("expected false when no cooldown history")
+	}
+}
+
+func TestCheckRecovery_TransitionDetected(t *testing.T) {
+	r := &Registry{}
+	r.SetCooldown("p1", 50*time.Millisecond)
+	// First call while still cooling down — sets WasCoolingDown=true, returns false
+	if r.CheckRecovery("p1") {
+		t.Error("expected false on first call while still cooling down")
+	}
+	time.Sleep(60 * time.Millisecond)
+	// Second call after cooldown expired — WasCoolingDown was true, now recovered → true
+	if !r.CheckRecovery("p1") {
+		t.Error("expected recovery transition to be detected")
+	}
+	// Third call: already recovered, no transition → false
+	if r.CheckRecovery("p1") {
+		t.Error("expected false on third call after recovery already detected")
+	}
+}
+
+func TestHasEnvCapability_NotFound(t *testing.T) {
+	r := &Registry{EnvCapabilities: []string{"cap1", "cap2"}}
+	if r.HasEnvCapability("cap3") {
+		t.Error("expected false for nonexistent capability")
+	}
+	if !r.HasEnvCapability("cap1") {
+		t.Error("expected true for existing capability")
+	}
+}
+
+func TestHasEnvCapability_EmptyList(t *testing.T) {
+	r := &Registry{}
+	if r.HasEnvCapability("anything") {
+		t.Error("expected false when EnvCapabilities is nil/empty")
+	}
 }

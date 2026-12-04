@@ -9,7 +9,7 @@ import (
 	"github.com/daybeam/vortex/store"
 )
 
-// Regression for docs/plan/O47_O35_Q3_ADJUSTMENT_PLAN.md §3.5: the ACP
+// Regression for docs/completed/2026-12-02/O47_O35_Q3_ADJUSTMENT_PLAN.md §3.5: the ACP
 // terminal event can omit the answer even though the successful step result
 // is persisted. ResolveTaskResult must recover that answer for ACP clients.
 func TestResolveTaskResult_FromPersistedStep(t *testing.T) {

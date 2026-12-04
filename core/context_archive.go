@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/daybeam/vortex/core/redact"
 	"github.com/daybeam/vortex/pkg/search"
 )
 
@@ -442,9 +443,9 @@ func (it *MemoryItem) Sanitize(currentTaskID string) {
 		it.StepIDs = nil
 		it.Checksum = "[HIDDEN]"
 		// Summary can remain as it's typically semantic, but we ensure it's scrubbed
-		it.Summary = ScrubSecrets(it.Summary)
-		it.Intent = ScrubSecrets(it.Intent)
-		it.Goal = ScrubSecrets(it.Goal)
+		it.Summary = redact.ScrubSecrets(it.Summary)
+		it.Intent = redact.ScrubSecrets(it.Intent)
+		it.Goal = redact.ScrubSecrets(it.Goal)
 	}
 }
 

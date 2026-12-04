@@ -2,6 +2,7 @@ package core
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -14,6 +15,26 @@ import (
 
 // scheduler_decision_success.go — Phase 5: Step success handling.
 // Extracted from handleOutput per GOD_CLASS_REFLECTION_EXECUTION_PLAN.md Step 3.
+
+func (s *DirectedEngine) recordSpawnUsage(taskID string, step *schemas.Step, result *SpawnResult) {
+	if result == nil || result.usageRecorded || result.Output.Usage == nil || s.costTracker == nil {
+		return
+	}
+	usage := result.Output.Usage
+	s.costTracker.Record(result.ModelID, taskID, step.ID,
+		usage.PromptTokens, usage.CompletionTokens, usage.CacheWriteTokens, usage.CacheReadTokens)
+	result.usageRecorded = true
+}
+
+func (s *DirectedEngine) recordSpawnErrorUsage(taskID string, step *schemas.Step, err error) {
+	var spawnErr *SpawnError
+	if errors.As(err, &spawnErr) && spawnErr.Usage != nil {
+		s.recordSpawnUsage(taskID, step, &SpawnResult{
+			Output:  schemas.SubagentOutput{Usage: spawnErr.Usage},
+			ModelID: spawnErr.ModelID,
+		})
+	}
+}
 
 func (s *DirectedEngine) handleStepSuccess(graph *schemas.TaskGraph, step *schemas.Step, result *SpawnResult) {
 	taskID := graph.TaskID
@@ -39,9 +60,7 @@ func (s *DirectedEngine) handleStepSuccess(graph *schemas.TaskGraph, step *schem
 	payload["role_id"] = step.RoleID
 	s.publishEvent(taskID, step.ID, obs.EventStepCompleted, payload)
 
-	if output.Usage != nil {
-		s.costTracker.Record(result.ModelID, taskID, step.ID, output.Usage.PromptTokens, output.Usage.CompletionTokens, output.Usage.CacheWriteTokens, output.Usage.CacheReadTokens)
-	}
+	s.recordSpawnUsage(taskID, step, result)
 
 	if step.TriggerError != "" && step.AdditionalPromptContext != "" {
 		s.DepositExperienceEvolution(s.lifecycleCtx, graph, step)

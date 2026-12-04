@@ -52,17 +52,27 @@ type ChatSession struct {
 	OwnerID string `json:"owner_id,omitempty"`
 	Shared  bool   `json:"shared,omitempty"`
 
+	// GroupWatermark tracks the last-read message ID per group chat for the
+	// observe loop. Keyed by chatID (as string for JSON). See
+	// docs/completed/2026-12-02/GROUP_CHAT_BEHAVIOR_DESIGN.md §2.3.2.
+	GroupWatermark map[string]int64 `json:"group_watermark,omitempty"`
+
 	// AwaitingReply is non-nil while a user message is awaiting an assistant
 	// reply. Persisted to chat_pending_replies for crash recovery.
 	// See docs/completed/2026-11-21/CHAT_REPLY_FAULT_RECOVERY_PLAN.md.
 	AwaitingReply *AwaitingReplyInfo `json:"awaiting_reply,omitempty"`
 
-	mu         sync.Mutex
+	mu         sync.RWMutex
 	events     []ChatEvent
 	nextSeq    int64
 	seenMsg    map[string]bool
 	dirtyMsgs  []string // message IDs added since last Persist (audit PERF-6: avoid re-saving all messages)
 	lastAccess time.Time
+	// Event subscription (Phase 2): subscribers receive a notification when
+	// AddEvent or Clear is called, replacing the 300ms polling loop.
+	// See docs/completed/2026-11-30/CHAT_MODALITY_AND_ACTOR_DESIGN.md §7 Phase 2.
+	subscribers map[int64]chan struct{}
+	nextSubID   int64
 	// clientIDs maps caller-supplied message ids (web optimistic ids,
 	// Telegram message ids) to stored message ids. Clients chain later
 	// turns onto their own ids, so every inbound reference (parent_id,
@@ -70,13 +80,19 @@ type ChatSession struct {
 	// tree contains dangling parents and the active path breaks on reload.
 	// Rebuilt from the persisted client_id column on load.
 	clientIDs map[string]string
+
+	// actors is the Actor registry for this session (Phase 3).
+	// Actors are long-lived execution containers attached to a session.
+	// Nil-safe: lazy-initialized on first access via Actors().
+	// See docs/completed/2026-11-30/CHAT_MODALITY_AND_ACTOR_DESIGN.md §2.3.
+	actors *ActorRegistry
 }
 
 // GetActiveRoleID returns the session's active role ID (thread-safe).
 // regression for audit LOGIC-1: ActiveRoleID was accessed without mutex.
 func (s *ChatSession) GetActiveRoleID() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.ActiveRoleID
 }
 
@@ -91,8 +107,8 @@ func (s *ChatSession) SetActiveRoleID(id string) {
 // GetOwnerID returns the session owner's user ID (thread-safe).
 // For shared sessions, this is used to override AuthOwnerKey for guest users.
 func (s *ChatSession) GetOwnerID() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.OwnerID
 }
 
@@ -105,8 +121,8 @@ func (s *ChatSession) SetOwnerID(id string) {
 
 // IsShared returns whether this session is shared with public users (thread-safe).
 func (s *ChatSession) IsShared() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.Shared
 }
 
@@ -117,11 +133,35 @@ func (s *ChatSession) SetShared(shared bool) {
 	s.Shared = shared
 }
 
+// Actors returns the session's Actor registry, initializing it on first
+// access (lazy). Thread-safe.
+func (s *ChatSession) Actors() *ActorRegistry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.actors == nil {
+		s.actors = NewActorRegistry()
+	}
+	return s.actors
+}
+
+// StopActors stops all actors attached to this session. Called during
+// session teardown. Nil-safe: no-op if no actors were ever registered.
+func (s *ChatSession) StopActors() error {
+	s.mu.Lock()
+	registry := s.actors
+	s.actors = nil
+	s.mu.Unlock()
+	if registry == nil {
+		return nil
+	}
+	return registry.StopAll()
+}
+
 // GetAwaitingReply returns the pending reply info, or nil if no turn is
 // outstanding (thread-safe).
 func (s *ChatSession) GetAwaitingReply() *AwaitingReplyInfo {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	if s.AwaitingReply == nil {
 		return nil
 	}
@@ -155,13 +195,14 @@ func (s *ChatSession) AddEvent(ev ChatEvent) ChatEvent {
 	if len(s.events) > chatEventBufferSize {
 		s.events = s.events[len(s.events)-chatEventBufferSize:]
 	}
+	s.notifySubscribersLocked()
 	return ev
 }
 
 // EventsAfter returns all events with Seq > lastSeq (for SSE resume).
 func (s *ChatSession) EventsAfter(lastSeq int64) []ChatEvent {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	out := make([]ChatEvent, 0, len(s.events))
 	for _, e := range s.events {
 		if e.Seq > lastSeq {
@@ -181,7 +222,7 @@ func (s *ChatSession) EventsAfter(lastSeq int64) []ChatEvent {
 // parentID is NOT the previous active leaf, the message forks the tree and
 // parentID is recorded as the fork origin so the UI can draw a connector.
 // Returns false if messageID was already processed.
-func (s *ChatSession) AppendUserMessage(messageID, content, parentID, replyTo string) bool {
+func (s *ChatSession) AppendUserMessage(messageID, content, parentID, replyTo, senderID string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.seenMsg == nil {
@@ -232,6 +273,7 @@ func (s *ChatSession) AppendUserMessage(messageID, content, parentID, replyTo st
 		ParentID:   parentID,
 		ReplyTo:    replyTo,
 		ForkedFrom: forkedFrom,
+		SenderID:   senderID,
 		Role:       "user",
 		Content:    content,
 		CreatedAt:  time.Now(),
@@ -323,8 +365,8 @@ func (s *ChatSession) getPathLocked(msgID string) []ChatMessage {
 
 // GetPath returns the ordered message path from root to msgID.
 func (s *ChatSession) GetPath(msgID string) []ChatMessage {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.getPathLocked(msgID)
 }
 
@@ -348,8 +390,8 @@ func (s *ChatSession) resolveClientIDLocked(ref string) string {
 // ListBranches returns all message IDs that are direct children of parentID.
 // Useful for discovering sibling branches ("information after the branch point").
 func (s *ChatSession) ListBranches(parentID string) []string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	var children []string
 	for id, m := range s.Messages {
 		if m.ParentID == parentID {
@@ -362,8 +404,8 @@ func (s *ChatSession) ListBranches(parentID string) []string {
 // GetMessage returns a copy of the message with the given ID, or nil if not found.
 // Thread-safe. Used for exact reference lookup (e.g. reply-to).
 func (s *ChatSession) GetMessage(msgID string) *ChatMessage {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	m := s.Messages[msgID]
 	if m == nil {
 		return nil
@@ -383,8 +425,8 @@ type MessageMeta struct {
 // for a batch of message IDs. Messages not found in the session are omitted
 // from the result. Thread-safe, single lock for the entire batch.
 func (s *ChatSession) GetMessagesMeta(ids []string) []MessageMeta {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	var result []MessageMeta
 	for _, id := range ids {
 		m := s.Messages[id]
@@ -406,8 +448,8 @@ func (s *ChatSession) GetMessagesMeta(ids []string) []MessageMeta {
 
 // SnapshotMessages returns the active branch path (root → ActiveLeafID).
 func (s *ChatSession) SnapshotMessages() []ChatMessage {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	if s.ActiveLeafID == "" {
 		return nil
 	}
@@ -422,8 +464,8 @@ func (s *ChatSession) SnapshotMessages() []ChatMessage {
 // message in the window (oldestID). If limit <= 0, returns all messages
 // from the starting point to root.
 func (s *ChatSession) SnapshotMessagesWindow(limit int, before string) (msgs []ChatMessage, hasMore bool, oldestID string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	if s.ActiveLeafID == "" {
 		return nil, false, ""
 	}
@@ -466,8 +508,8 @@ func (s *ChatSession) SnapshotMessagesWindow(limit int, before string) (msgs []C
 // center. Returns hasMoreOlder (messages exist before the window), hasMoreNewer
 // (messages exist after the window), and oldestID (cursor for loading older).
 func (s *ChatSession) SnapshotMessagesAnchor(targetID string, limit int) (msgs []ChatMessage, hasMoreOlder bool, hasMoreNewer bool, oldestID string, err error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	if s.ActiveLeafID == "" {
 		return nil, false, false, "", fmt.Errorf("session has no active leaf")
 	}
@@ -517,6 +559,7 @@ func (s *ChatSession) Clear() {
 	s.seenMsg = make(map[string]bool)
 	s.clientIDs = make(map[string]string)
 	s.dirtyMsgs = nil // audit PERF-6: reset dirty tracking on clear
+	s.notifySubscribersLocked()
 }
 
 // ChatSessionStore owns in-memory sessions and persists each to a JSON file

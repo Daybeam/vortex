@@ -16,7 +16,7 @@ import (
 // step system prompts and critic audit prompts, fixing the "断线" (broken
 // wire) where CharterPrompt had zero production callers.
 //
-// See docs/plan/CHARTER_INJECTION_AND_CONTESTED_ADJUDICATION.md §一.
+// See docs/completed/2026-12-02/CHARTER_INJECTION_AND_CONTESTED_ADJUDICATION.md §一.
 
 // TestCharterInjection_StepPromptContainsCharter verifies that when a task
 // has a Charter, the assembled system prompt contains the Charter's intent
@@ -187,7 +187,7 @@ func TestCharterInjection_CriticPromptNoCharter(t *testing.T) {
 // into a step's prompt: "standard" (full), "labeled" (with source header),
 // "isolated" (no upstream text).
 //
-// See docs/plan/CHARTER_INJECTION_AND_CONTESTED_ADJUDICATION.md §三.
+// See docs/completed/2026-12-02/CHARTER_INJECTION_AND_CONTESTED_ADJUDICATION.md §三.
 
 // TestContextPolicy_ResolveStepLevelPrecedence verifies that step-level
 // ContextPolicy takes precedence over role-level.
@@ -375,6 +375,105 @@ func TestContextPolicy_StandardIsDefault(t *testing.T) {
 	}
 	if strings.Contains(userText, "[context:") {
 		t.Errorf("standard mode should NOT add label header\nGot: %s", userText)
+	}
+}
+
+// ─── Defect Regression Tests ────────────────────────────────────────────
+
+// TestContextPolicy_FastPathPropagatesField is the regression test for the
+// fast-path bug where scheduler_submit.go's single-step Step construction
+// omitted ContextPolicy, silently dropping "labeled"/"isolated" modes.
+// The DAG path already copied it; only the fast-path was missing.
+func TestContextPolicy_FastPathPropagatesField(t *testing.T) {
+	tmpDir := t.TempDir()
+	ts := store.NewTaskStore(store.NewFileTaskBackend(tmpDir))
+	es := mustNewExperienceStore(t, tmpDir, ts, &config.SystemSettings{}, nil, nil)
+	reg := &config.Registry{}
+	logger := mustNewLogger(t, t.TempDir(), &config.SystemSettings{})
+	engine := NewDirectedEngine(reg, ts, es, nil, logger, nil, tmpDir, tmpDir, nil)
+	defer engine.Stop()
+
+	inputs := []schemas.StepInput{
+		{
+			ID:             "s1",
+			RoleID:         "worker",
+			Task:           "do something isolated",
+			ContextPolicy:  "isolated",
+		},
+	}
+	taskID, err := engine.Submit(inputs)
+	if err != nil {
+		t.Fatalf("Submit failed: %v", err)
+	}
+
+	graph := engine.GetTaskGraph(taskID)
+	if graph == nil {
+		t.Fatal("GetTaskGraph returned nil — graph not stored")
+	}
+	step := graph.Steps["s1"]
+	if step == nil {
+		t.Fatal("step s1 not found in graph")
+	}
+	if step.ContextPolicy != "isolated" {
+		t.Errorf("fast-path step ContextPolicy = %q, want %q (field was silently dropped before fix)",
+			step.ContextPolicy, "isolated")
+	}
+}
+
+// TestCharterInjection_SemanticAuditPromptContainsCharter verifies that
+// buildSemanticAuditPrompt (used by verifyExitCriteria Case 3) includes
+// the Charter section when a Charter is set. Previously only
+// buildCriticAuditPrompt (Cross-Family Debate path) had Charter injection;
+// the semantic audit path was missing it.
+func TestCharterInjection_SemanticAuditPromptContainsCharter(t *testing.T) {
+	graph := &schemas.TaskGraph{
+		TaskID: "test_semantic_charter_task",
+		Charter: &schemas.TaskCharter{
+			Intent:      "Generate a compliance report",
+			Constraints: []string{"must cite regulatory framework"},
+			Version:     1,
+		},
+	}
+	step := &schemas.Step{
+		ID:            "s1",
+		Task:          "write the report",
+		ExitCriteria:  "contains citations",
+	}
+	content := "The report covers GDPR..."
+	dynamicRules := "1. Check for citations"
+
+	prompt := buildSemanticAuditPrompt(graph, step, content, dynamicRules)
+
+	if !strings.Contains(prompt, "TASK CHARTER") {
+		t.Errorf("semantic audit prompt missing TASK CHARTER section\nGot: %s", prompt)
+	}
+	if !strings.Contains(prompt, "Generate a compliance report") {
+		t.Errorf("semantic audit prompt missing Charter intent\nGot: %s", prompt)
+	}
+	if !strings.Contains(prompt, "must cite regulatory framework") {
+		t.Errorf("semantic audit prompt missing Charter constraint\nGot: %s", prompt)
+	}
+}
+
+// TestCharterInjection_SemanticAuditPromptNoCharter verifies that
+// buildSemanticAuditPrompt does NOT include a Charter section when no
+// Charter is set (zero regression for tasks without Charter).
+func TestCharterInjection_SemanticAuditPromptNoCharter(t *testing.T) {
+	graph := &schemas.TaskGraph{
+		TaskID: "test_semantic_no_charter_task",
+	}
+	step := &schemas.Step{
+		ID:           "s1",
+		Task:         "write the report",
+		ExitCriteria: "contains citations",
+	}
+	content := "The report covers GDPR..."
+	dynamicRules := "1. Check for citations"
+
+	prompt := buildSemanticAuditPrompt(graph, step, content, dynamicRules)
+
+	if strings.Contains(prompt, "TASK CHARTER") {
+		t.Errorf("semantic audit prompt should NOT contain TASK CHARTER section when Charter is nil\nGot: %s", prompt)
 	}
 }
 

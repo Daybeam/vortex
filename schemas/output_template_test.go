@@ -1,6 +1,9 @@
 package schemas
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 // TestBuildOutputConstraintWithTemplate_EmptyFallsBackToDefault confirms
 // the zero-config path (no override configured) is byte-identical to
@@ -12,6 +15,13 @@ func TestBuildOutputConstraintWithTemplate_EmptyFallsBackToDefault(t *testing.T)
 	want := BuildOutputConstraint("analyze")
 	if got != want {
 		t.Fatalf("expected empty template to fall back to BuildOutputConstraint verbatim")
+	}
+	// Independent assertion: verify the output contains the analyze hint
+	// from resultSchemaHints, so a shared bug in both functions (e.g.
+	// both returning empty string) would still be caught.
+	analyzeHint := resultSchemaHints["analyze"]
+	if !strings.Contains(got, analyzeHint) {
+		t.Fatalf("output does not contain analyze hint %q", analyzeHint)
 	}
 }
 

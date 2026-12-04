@@ -26,6 +26,13 @@ type TaskRegistry interface {
 	UpdateTaskStatus(ctx context.Context, taskID, status string) error
 	LoadTask(ctx context.Context, taskID string) (*TaskRow, []byte, error)
 	ListTasks(ctx context.Context, limit int) ([]TaskRow, error)
+	// ListTasksAfter returns the next page ordered by update time and task ID.
+	ListTasksAfter(ctx context.Context, afterUpdatedAt, afterTaskID string, limit int) ([]TaskRow, error)
+}
+
+// TaskIDLister provides stable pagination for recovery scans over mutable task rows.
+type TaskIDLister interface {
+	ListTasksByTaskIDAfter(ctx context.Context, afterTaskID string, limit int) ([]TaskRow, error)
 }
 
 // StaleTaskSweeper is an optional capability of a TaskRegistry: close task rows
@@ -341,12 +348,66 @@ type IChatOutbox interface {
 	// it once it has run out of attempts. reason is recorded for the operator.
 	MarkFailed(ctx context.Context, id int64, holder, reason string) error
 
-	// Purge deletes rows that reached a terminal state before the bound and
-	// reports how many went.
+	// Purge deletes chat rows that reached a terminal state before the bound and
+	// reports how many went. Schedule delivery rows remain as recovery dedupe
+	// markers and are removed after task compaction only once delivery is terminal.
 	Purge(ctx context.Context, before time.Time) (int, error)
 
 	// RowExists reports whether a row with the given dedupe_key exists in
 	// the outbox, regardless of status. Used by the startup scan to
 	// determine whether a chat reply was enqueued before a crash.
 	RowExists(ctx context.Context, dedupeKey string) (bool, error)
+}
+
+// WakeQueueItem is a pending wake entry persisted in wake_queue. The payload
+// carries the full wake context (digest, fallback, declared, figures,
+// contracts) serialized as JSON so the wake turn can be reconstructed after
+// a process restart.
+type WakeQueueItem struct {
+	ID        int64
+	SessionID string
+	TaskID    string
+	Reason    string
+	Text      string
+	Payload   Wake927Payload
+	DedupeKey string
+	Status    string
+	Attempts  int
+	CreatedAt time.Time
+}
+
+// Wake927Payload holds the wake seed fields needed to reconstruct a
+// follow-up turn after restart. Serialized as JSON in wake_queue.payload_json.
+type Wake927Payload struct {
+	Digest    string   `json:"digest"`
+	Fallback  string   `json:"fallback"`
+	Declared  []string `json:"declared"`
+	Figures   []string `json:"figures"`
+	Contracts []string `json:"contracts"`
+	Budgeted  bool     `json:"budgeted"`
+}
+
+// WakeStateRecord tracks per-task wake budget usage.
+type WakeStateRecord struct {
+	TaskID   string
+	Total    int
+	LastWake time.Time
+}
+
+// IWakeStore persists model wake state across process restarts. Independent
+// from IChatOutbox: chat_outbox delivers user-facing notifications;
+// wake_queue delivers model-facing follow-up turns. See
+// docs/completed/2026-12-02/F3_DURABLE_WAKE_DESIGN-2026-12-01.md.
+type IWakeStore interface {
+	EnqueueWake(ctx context.Context, item WakeQueueItem) (bool, error)
+	ClaimPendingWake(ctx context.Context, holder string, limit int, lease time.Duration) ([]WakeQueueItem, error)
+	MarkWakeDelivered(ctx context.Context, id int64, holder string) (bool, error)
+	MarkWakeDeliveredByDedupeKey(ctx context.Context, dedupeKey string) error
+	MarkWakeFailed(ctx context.Context, id int64, holder, reason string) error
+	ListPendingWake(ctx context.Context, limit int) ([]WakeQueueItem, error)
+	PurgeWakeQueue(ctx context.Context, before time.Time) (int, error)
+
+	GetWakeState(ctx context.Context, taskID string) (*WakeStateRecord, error)
+	SaveWakeState(ctx context.Context, taskID string, total int, lastWake time.Time) error
+	DeleteWakeState(ctx context.Context, taskID string) error
 }

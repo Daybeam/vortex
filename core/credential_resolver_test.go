@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -49,8 +48,7 @@ func TestCredentialResolver_OAuth_ResolveBearerToken(t *testing.T) {
 }
 
 func TestCredentialResolver_APIKey_ResolveFromEnv(t *testing.T) {
-	os.Setenv("TEST_CRED_API_KEY", "my-api-secret")
-	t.Cleanup(func() { os.Unsetenv("TEST_CRED_API_KEY") })
+	t.Setenv("TEST_CRED_API_KEY", "my-api-secret")
 
 	resolver := NewOAuthCredentialResolver(nil) // nil TM — API key still works
 

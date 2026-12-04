@@ -14,6 +14,7 @@ import (
 	"github.com/daybeam/vortex/config"
 	"github.com/daybeam/vortex/core"
 	"github.com/daybeam/vortex/core/obs"
+	"github.com/daybeam/vortex/core/sop"
 	"github.com/daybeam/vortex/schemas"
 	"github.com/daybeam/vortex/tools"
 )
@@ -330,7 +331,7 @@ func TestSubmitSOPHandler_PreservesCallerOwner(t *testing.T) {
 	reg.Mu.Unlock()
 	app := &tools.App{
 		Registry: reg, Scheduler: engine, Logger: logger,
-		SOPManager: core.NewSOPManager(reg, t.TempDir()), OwnerIsolation: true,
+		SOPManager: sop.NewSOPManager(reg, t.TempDir()), OwnerIsolation: true,
 	}
 	h := NewAPIHandler(app)
 	req := httptest.NewRequest(http.MethodPost, "/api/tasks/submit-sop",

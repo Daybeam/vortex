@@ -37,6 +37,7 @@ type Registry struct {
 	SkillSyncSources         map[string]string // trusted repos for periodic skill sync, e.g. {"general": "mattpocock/skills"}
 	SkillsDir                string
 	RolesDir                 string
+	GroupBehavior            map[string]map[string]GroupBehaviorConfig
 	DynamicMCPs              map[string]*MCPDef // In-memory JIT tools
 	Secrets                  SecretProvider
 	EnvCapabilities          []string

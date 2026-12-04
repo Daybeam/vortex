@@ -46,6 +46,9 @@ type PlanStep struct {
 	// MCPID is the MCP server the AllowedTools belong to. Optional: when
 	// empty the parser uses singleMCP (the common case — one bound server).
 	MCPID string `json:"mcp_id,omitempty"`
+	// SideEffect (E3): when true, zombie reset blocks with a decision gate
+	// instead of silently re-running. Mirrors StepInput.SideEffect.
+	SideEffect bool `json:"side_effect,omitempty"`
 }
 
 // PlanParseOptions controls validation. All fields are required unless noted.
@@ -266,6 +269,7 @@ func ParsePlanDAG(raw string, opt PlanParseOptions) ([]StepInput, error) {
 			DependsOn:           append([]string(nil), ps.DependsOn...),
 			DeterministicChecks: append([]DeterministicCheck(nil), ps.DeterministicChecks...),
 			RequireAudit:        ps.RequireAudit,
+			SideEffect:          ps.SideEffect,
 		}
 		if mcpID != "" {
 			inp.AdditionalMCPs = []string{mcpID}

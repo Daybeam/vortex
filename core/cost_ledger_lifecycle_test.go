@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/daybeam/vortex/core/cost"
 	"github.com/daybeam/vortex/schemas"
 )
 
@@ -14,7 +15,7 @@ import (
 // path writes provider usage into the ledger. This exercises the walker path.
 func TestF8_LifecycleProviderUsageReachesSQLiteWithoutManualRecord(t *testing.T) {
 	engine := newLifecycleEngine(t)
-	ct, err := NewCostTracker(filepath.Join(t.TempDir(), "cost.db"))
+	ct, err := cost.NewCostTracker(filepath.Join(t.TempDir(), "cost.db"))
 	if err != nil {
 		t.Fatalf("NewCostTracker: %v", err)
 	}
@@ -50,7 +51,7 @@ func TestF8_LifecycleProviderUsageReachesSQLiteWithoutManualRecord(t *testing.T)
 	}
 
 	var input, output, cacheWrite, cacheRead int
-	if err := ct.db.QueryRow(
+	if err := ct.DB().QueryRow(
 		`SELECT input_tokens, output_tokens, cache_write_tokens, cache_read_tokens
 		 FROM cost_records WHERE task_id = ? AND step_id = ?`, taskID, "s1",
 	).Scan(&input, &output, &cacheWrite, &cacheRead); err != nil {
@@ -67,7 +68,7 @@ func TestF8_LifecycleProviderUsageReachesSQLiteWithoutManualRecord(t *testing.T)
 // the final call. Usage must accumulate across every spawn turn.
 func TestF8_MultiTurnProviderUsageAccumulatesInSQLite(t *testing.T) {
 	engine := newLifecycleEngine(t)
-	ct, err := NewCostTracker(filepath.Join(t.TempDir(), "cost.db"))
+	ct, err := cost.NewCostTracker(filepath.Join(t.TempDir(), "cost.db"))
 	if err != nil {
 		t.Fatalf("NewCostTracker: %v", err)
 	}
@@ -104,7 +105,7 @@ func TestF8_MultiTurnProviderUsageAccumulatesInSQLite(t *testing.T) {
 	}
 
 	var input, output, cacheWrite, cacheRead int
-	if err := ct.db.QueryRow(
+	if err := ct.DB().QueryRow(
 		`SELECT input_tokens, output_tokens, cache_write_tokens, cache_read_tokens
 		 FROM cost_records WHERE task_id = ? AND step_id = ?`, taskID, "s1",
 	).Scan(&input, &output, &cacheWrite, &cacheRead); err != nil {
@@ -121,7 +122,7 @@ func TestF8_MultiTurnProviderUsageAccumulatesInSQLite(t *testing.T) {
 // never written to the production ledger.
 func TestF8_SingleStepProviderUsageReachesSQLiteWithoutManualRecord(t *testing.T) {
 	engine := newLifecycleEngine(t)
-	ct, err := NewCostTracker(filepath.Join(t.TempDir(), "cost.db"))
+	ct, err := cost.NewCostTracker(filepath.Join(t.TempDir(), "cost.db"))
 	if err != nil {
 		t.Fatalf("NewCostTracker: %v", err)
 	}
@@ -156,7 +157,7 @@ func TestF8_SingleStepProviderUsageReachesSQLiteWithoutManualRecord(t *testing.T
 	}
 
 	var input, output, cacheWrite, cacheRead int
-	if err := ct.db.QueryRow(
+	if err := ct.DB().QueryRow(
 		`SELECT input_tokens, output_tokens, cache_write_tokens, cache_read_tokens
 		 FROM cost_records WHERE task_id = ? AND step_id = ?`, taskID, "s1",
 	).Scan(&input, &output, &cacheWrite, &cacheRead); err != nil {

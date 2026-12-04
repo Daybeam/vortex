@@ -15,8 +15,11 @@ import (
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/daybeam/vortex/config"
 	"github.com/daybeam/vortex/core"
+	"github.com/daybeam/vortex/core/redact"
+	"github.com/daybeam/vortex/core/cost"
 	"github.com/daybeam/vortex/core/jit"
 	"github.com/daybeam/vortex/core/obs"
+	"github.com/daybeam/vortex/core/sop"
 	"github.com/daybeam/vortex/pkg/bootmetrics"
 	ci "github.com/daybeam/vortex/pkg/codeintel/tools"
 	"github.com/daybeam/vortex/store"
@@ -166,11 +169,11 @@ type App struct {
 	CapProfile        *store.CapabilityProfileStore // same instance the spawner records routing telemetry into; nil = this process never wired it, which exp.get_capability_profile reports as "not wired" rather than an empty list (Q5-1 / O7)
 	Archive           *core.ContextArchive
 	Promoter          *Promoter // Optional usage-driven hot-promoter for invoke actions
-	SOPManager        *core.SOPManager
+	SOPManager        *sop.SOPManager
 	BudgetGate        *core.BudgetGate
 	QualityTracker    *core.QualityTracker
 	PendingSkillGC    *core.PendingSkillGC
-	CostTracker       *core.CostTracker
+	CostTracker       *cost.CostTracker
 	DB                *sql.DB
 	LifecycleCtx      context.Context // cancelled on shutdown; passed to subsystems for cancellable background work
 	editionSubsystems []EditionSubsystem
@@ -287,7 +290,7 @@ func jsonOKRedacted(v any) (*mcp.CallToolResult, error) {
 	if err != nil {
 		return mcp.NewToolResultError(err.Error()), nil
 	}
-	return mcp.NewToolResultText(core.RedactEgress(string(data))), nil
+	return mcp.NewToolResultText(redact.RedactEgress(string(data))), nil
 }
 
 // loggedHandler wraps an MCP tool handler with structured logging for observability.
@@ -459,6 +462,11 @@ func RegisterAll(s *server.MCPServer, app *App) {
 func RegisterTier1(s *server.MCPServer, app *App) {
 	RegisterSubsystems(app)
 	registerTaskList(s, app)
+	RegisterResources(s, app)
+	registerSkillsListTool(s, app)
+	registerSkillsGetTool(s, app)
+	registerTasksListTool(s, app)
+	registerPutFileTool(s, app)
 }
 
 // RegisterTier2 registers admin-only tools.

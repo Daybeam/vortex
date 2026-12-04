@@ -13,6 +13,7 @@ import (
 
 	"github.com/daybeam/vortex/config"
 	"github.com/daybeam/vortex/core/obs"
+	"github.com/daybeam/vortex/core/verify"
 	"github.com/daybeam/vortex/pkg/env"
 	lua "github.com/yuin/gopher-lua"
 )
@@ -97,7 +98,7 @@ func (r *HookRunner) Run(ctx context.Context, point string, hctx HookContext) Ho
 		}
 
 		// Verify script integrity before execution (Change 2/3).
-		if err := VerifyScriptIntegrity(h.Script, h.SHA256); err != nil {
+		if err := verify.VerifyScriptIntegrity(h.Script, h.SHA256); err != nil {
 			r.logger.Log("EventPluginIntegrityFailed", hctx.TaskID, hctx.StepID, map[string]any{
 				"point":  point,
 				"script": h.Script,
@@ -262,7 +263,7 @@ func (r *HookRunner) runSubprocessWithCmd(ctx context.Context, scriptPath, exe s
 	cmd.Stderr = &stderr
 
 	// Permission enforcement: filter env vars (Change 3b).
-	cmd.Env = FilterEnvVars(os.Environ(), perms.EnvVars)
+	cmd.Env = verify.FilterEnvVars(os.Environ(), perms.EnvVars)
 
 	if err := cmd.Run(); err != nil {
 		return HookResult{}, fmt.Errorf("hook subprocess failed: %w (stderr: %s)", err, stderr.String())

@@ -292,24 +292,37 @@ func (s *DirectedEngine) GetAllReadySteps() []ReadyStepPair {
 // coordinate step ownership.
 func (s *DirectedEngine) ClaimStep(taskID, stepID string) bool {
 	s.Mu.Lock()
-	defer s.Mu.Unlock()
-
 	graph := s.graphs[taskID]
 	if graph == nil || graph.Status != schemas.GraphRunning {
+		s.Mu.Unlock()
 		return false
 	}
 	step := graph.Steps[stepID]
 	if step == nil || step.Status != schemas.StepPending {
+		s.Mu.Unlock()
 		return false
 	}
+	s.Mu.Unlock()
 
-	// Distributed Lock Check
-	ok, _ := s.taskStore.Claim(s.lifecycleCtx, taskID, stepID)
+	ok, err := s.taskStore.Claim(s.lifecycleCtx, taskID, stepID)
+	if err != nil {
+		log.Printf("WARN: ClaimStep: distributed lock error for step %s in task %s: %v", stepID, taskID, err)
+		return false
+	}
 	if !ok {
 		return false
 	}
 
-	// Mark as claimed (running)
+	s.Mu.Lock()
+	defer s.Mu.Unlock()
+	graph = s.graphs[taskID]
+	if graph == nil || graph.Status != schemas.GraphRunning {
+		return false
+	}
+	step = graph.Steps[stepID]
+	if step == nil || step.Status != schemas.StepPending {
+		return false
+	}
 	step.Status = schemas.StepRunning
 	return true
 }
@@ -342,36 +355,58 @@ func (s *DirectedEngine) HandleSwarmOutput(taskID, stepID string, output *schema
 
 func (s *DirectedEngine) ClaimTask(stepID string) bool {
 	s.Mu.Lock()
-	defer s.Mu.Unlock()
-
-	// In this implementation, we assume stepID is unique across active graphs
-	// or we find the first graph that has this pending step.
 	var targetGraph *schemas.TaskGraph
+	var step *schemas.Step
 	for _, g := range s.graphs {
 		if g.Status != schemas.GraphRunning {
 			continue
 		}
-		if _, ok := g.Steps[stepID]; ok {
+		if st, ok := g.Steps[stepID]; ok {
 			targetGraph = g
+			step = st
 			break
 		}
 	}
-
-	if targetGraph == nil {
+	if targetGraph == nil || step == nil {
+		s.Mu.Unlock()
 		return false
 	}
-
-	step := targetGraph.Steps[stepID]
 	if step.Status != schemas.StepPending {
+		s.Mu.Unlock()
 		return false
 	}
+	taskID := targetGraph.TaskID
+	s.Mu.Unlock()
 
-	// Distributed Lock Check
-	ok, _ := s.taskStore.Claim(s.lifecycleCtx, targetGraph.TaskID, stepID)
+	ok, err := s.taskStore.Claim(s.lifecycleCtx, taskID, stepID)
+	if err != nil {
+		log.Printf("WARN: ClaimTask: distributed lock error for step %s in task %s: %v", stepID, taskID, err)
+		return false
+	}
 	if !ok {
 		return false
 	}
 
+	s.Mu.Lock()
+	defer s.Mu.Unlock()
+	targetGraph = nil
+	step = nil
+	for _, g := range s.graphs {
+		if g.Status != schemas.GraphRunning {
+			continue
+		}
+		if st, ok := g.Steps[stepID]; ok {
+			targetGraph = g
+			step = st
+			break
+		}
+	}
+	if targetGraph == nil || step == nil {
+		return false
+	}
+	if step.Status != schemas.StepPending {
+		return false
+	}
 	step.Status = schemas.StepRunning
 	return true
 }

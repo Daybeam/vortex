@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/daybeam/vortex/config"
+	"github.com/daybeam/vortex/core/redact"
 	"github.com/daybeam/vortex/core/obs"
 	"github.com/daybeam/vortex/providers"
 	"github.com/daybeam/vortex/schemas"
@@ -215,7 +216,7 @@ func sanitizePartialOutputForPassthrough(partialOutput, interceptionReason, owne
 		}
 	}
 	// Egress redaction: strip secrets before sending to model.
-	redacted := RedactEgressWithOwner(partialOutput, ownerID)
+	redacted := redact.RedactEgressWithOwner(partialOutput, ownerID)
 	// Truncate to bound prompt growth.
 	if len(redacted) > MaxPartialOutputChars {
 		head := redacted[:MaxPartialOutputChars/2]

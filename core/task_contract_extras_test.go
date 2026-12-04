@@ -6,6 +6,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/daybeam/vortex/schemas"
 )
 
 // ParseDeclaredContract is the column-split version of the section parser. The
@@ -156,5 +158,20 @@ func TestContractDefectsMarker(t *testing.T) {
 	long := []string{"a", "b", "c", "d", "e", "f", "g"}
 	if got := ContractDefectsMarker(nil, long); !strings.Contains(got, "and 1 more") {
 		t.Errorf("marker must cap the list, got %q", got)
+	}
+}
+
+func TestWorkspaceArtifactContractDefects(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "plan.json"), []byte(`{"count":"one"}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	contracts := []schemas.ArtifactContract{
+		{Path: "plan.json", RequiredFields: []string{"count"}, TypeSchema: map[string]string{"count": "number"}},
+		{Path: "absent.json", RequiredFields: []string{"id"}},
+	}
+	defects := WorkspaceArtifactContractDefects(root, contracts)
+	if len(defects) != 1 || !strings.Contains(defects[0], "plan.json") || !strings.Contains(defects[0], "count") {
+		t.Fatalf("typed workspace defects = %v, want only the present artifact's wrong type", defects)
 	}
 }

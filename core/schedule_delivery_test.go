@@ -151,7 +151,9 @@ func TestDeliverResult_NoOpWhenModeEmpty(t *testing.T) {
 	sm.deliverResult(context.Background(), s, map[string]any{})
 }
 
-func TestDeliverResult_UnknownModeNoOp(t *testing.T) {
+func TestDeliverResult_SessionNew_NoDeliverer(t *testing.T) {
+	// session_new without a NewSessionDeliverer wired should downgrade,
+	// not silently succeed.
 	sm := &ScheduleManager{logger: newTestLogger(t)}
 	s := &schemas.Schedule{
 		ID: "sched_test",
@@ -159,8 +161,38 @@ func TestDeliverResult_UnknownModeNoOp(t *testing.T) {
 			Mode: "session_new",
 		},
 	}
-	if err := sm.deliverResult(context.Background(), s, map[string]any{}); err == nil {
-		t.Error("session_new must report not implemented rather than silently succeeding")
+	err := sm.deliverResult(context.Background(), s, map[string]any{"task_id": "t1"})
+	if err == nil {
+		t.Error("session_new without NewSessionDeliverer should not silently succeed")
+	}
+}
+
+func TestDeliverResult_SessionNew_WithDeliverer(t *testing.T) {
+	mock := &mockNewSessionDeliverer{}
+	sm := &ScheduleManager{logger: newTestLogger(t), sessionDeliverer: mock}
+	s := &schemas.Schedule{
+		ID:      "sched_new",
+		OwnerID: "alice",
+		Deliver: schemas.DeliverTarget{
+			Mode:   "session_new",
+			Prompt: "Your scheduled report is ready.",
+		},
+	}
+	err := sm.deliverResult(context.Background(), s, map[string]any{"task_id": "t1", "status": "completed"})
+	if err != nil {
+		t.Fatalf("expected nil error, got %v", err)
+	}
+	if !mock.called {
+		t.Error("DeliverToNewSession was not called")
+	}
+	if mock.scheduleID != "sched_new" {
+		t.Errorf("expected scheduleID sched_new, got %q", mock.scheduleID)
+	}
+	if mock.ownerID != "alice" {
+		t.Errorf("expected ownerID alice, got %q", mock.ownerID)
+	}
+	if mock.prompt != "Your scheduled report is ready." {
+		t.Errorf("expected prompt, got %q", mock.prompt)
 	}
 }
 
@@ -180,6 +212,29 @@ func (m *mockSessionDeliverer) DeliverToSession(ctx context.Context, sessionID, 
 	m.scheduleID = scheduleID
 	m.result = result
 	return m.err
+}
+
+type mockNewSessionDeliverer struct {
+	mockSessionDeliverer
+	called     bool
+	scheduleID string
+	ownerID    string
+	prompt     string
+	taskID     string
+	result     map[string]any
+	sessionID  string
+	err        error
+}
+
+func (m *mockNewSessionDeliverer) DeliverToNewSession(ctx context.Context, scheduleID, ownerID, prompt, taskID string, result map[string]any) (string, error) {
+	m.called = true
+	m.scheduleID = scheduleID
+	m.ownerID = ownerID
+	m.prompt = prompt
+	m.taskID = taskID
+	m.result = result
+	m.sessionID = "new_session_123"
+	return m.sessionID, m.err
 }
 
 func TestDeliverResult_SessionCurrent_CallsDeliverer(t *testing.T) {

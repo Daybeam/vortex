@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/daybeam/vortex/config"
+	"github.com/daybeam/vortex/core/cost"
 	"github.com/daybeam/vortex/core/obs"
 	"github.com/daybeam/vortex/providers"
 	"github.com/daybeam/vortex/schemas"
@@ -16,7 +17,7 @@ import (
 // 950-line turn loop is split into cohesive helpers.
 func TestSpawnerObserveResponsePreservesTelemetry(t *testing.T) {
 	logger := mustNewLogger(t, t.TempDir(), &config.SystemSettings{})
-	s := &Spawner{logger: logger, cacheSentinel: NewCacheSentinel()}
+	s := &Spawner{logger: logger, cacheSentinel: cost.NewCacheSentinel()}
 	req := &SpawnRequest{TaskID: "observe-extraction", StepID: "step-1", MaxOutputTokens: 777}
 	st := &spawnLoopState{userBlocks: []schemas.ContentBlock{{Text: "history"}}}
 	pCfg := &config.ProviderConfig{Provider: "telemetry-provider", Model: "telemetry-model"}

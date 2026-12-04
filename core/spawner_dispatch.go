@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/daybeam/vortex/core/redact"
 	"github.com/daybeam/vortex/core/obs"
 	"github.com/daybeam/vortex/core/skeleton"
 	"github.com/daybeam/vortex/schemas"
@@ -61,7 +62,9 @@ func (s *Spawner) handleCoreToolCall(ctx context.Context, call schemas.ToolCall,
 	var result string
 	var herr error
 
-	if call.Name == "decompress" {
+	if strings.HasPrefix(call.Name, "system.") {
+		result, herr = s.handleSystemToolCall(ctx, call)
+	} else if call.Name == "decompress" {
 		// Handle decompress with the Spawner's FoldEngine.
 		segmentID, _ := call.Arguments["segment_id"].(string)
 		if segmentID == "" {
@@ -116,7 +119,7 @@ func (s *Spawner) handleCoreToolCall(ctx context.Context, call schemas.ToolCall,
 	// Egress redaction (I5): strip secrets before result enters LLM context.
 	// Output bounding: adaptive truncation for oversized tool results.
 	// See docs/completed/2026-10-21/TIER_GATED_WORKSPACE_SCOPE_DESIGN.md §4.2.
-	res = RedactEgressWithOwner(res, ownerID)
+	res = redact.RedactEgressWithOwner(res, ownerID)
 	// Skip second truncation for execute_code — its output is already gated
 	// inside executeCode() via AdaptiveOutputResult (8KB threshold). Double
 	// truncation at 2000 bytes would destroy useful script output that the

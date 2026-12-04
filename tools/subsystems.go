@@ -235,7 +235,10 @@ func (r *SubsystemRegistry) Invoke(ctx context.Context, app *App, subsystem, act
 		// Fire-and-forget usage tracking: promote frequently-used actions
 		if res.err == nil && app.Promoter != nil {
 			// audit R-4: recover prevents panic in Promoter.Record from crashing process.
+			// audit H1 (2026-11-29): track with handlerWg so Shutdown waits for it.
+			app.handlerWg.Add(1)
 			go func() {
+				defer app.handlerWg.Done()
 				defer func() {
 					if r := recover(); r != nil {
 						fmt.Fprintf(os.Stderr, "PANIC in Promoter.Record: %v\n", r)

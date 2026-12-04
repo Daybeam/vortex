@@ -51,6 +51,7 @@ const (
 	DecisionHumanApprovalRequired    DecisionType = "human_approval_required"
 	DecisionAutonomousAbortRequested DecisionType = "autonomous_abort_requested" // ADDED (2026-09-14): cost governance — Main Agent requests abort, user decides
 	DecisionGoalChangeRequested      DecisionType = "goal_change_requested"      // ADDED (2026-10-29): explicit goal/charter change request — see docs/completed/2026-10-30/TASK_DRIFT_CONTROL_DESIGN.md §P2
+	DecisionSideEffectReplay         DecisionType = "side_effect_replay"         // ADDED (2026-12-02, E3): zombie reset of a step with side_effect=true; decider chooses retry/skip/mark_complete
 )
 
 // VerificationFailureType categorises why a verification failed.

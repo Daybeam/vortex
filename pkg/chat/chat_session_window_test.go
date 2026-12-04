@@ -6,9 +6,9 @@ import (
 
 func TestSnapshotMessagesWindow_NoLimit(t *testing.T) {
 	s := &ChatSession{ID: "s1", Messages: make(map[string]*ChatMessage), seenMsg: map[string]bool{}}
-	s.AppendUserMessage("u1", "msg1", "", "")
+	s.AppendUserMessage("u1", "msg1", "", "", "")
 	s.AppendMessage(ChatMessage{Role: "assistant", Content: "reply1"}, "")
-	s.AppendUserMessage("u2", "msg2", "", "")
+	s.AppendUserMessage("u2", "msg2", "", "", "")
 	s.AppendMessage(ChatMessage{Role: "assistant", Content: "reply2"}, "")
 
 	msgs, hasMore, oldestID := s.SnapshotMessagesWindow(0, "")
@@ -29,7 +29,7 @@ func TestSnapshotMessagesWindow_NoLimit(t *testing.T) {
 func TestSnapshotMessagesWindow_WithLimit(t *testing.T) {
 	s := &ChatSession{ID: "s1", Messages: make(map[string]*ChatMessage), seenMsg: map[string]bool{}}
 	for i := 0; i < 10; i++ {
-		s.AppendUserMessage("", "msg", "", "")
+		s.AppendUserMessage("", "msg", "", "", "")
 		s.AppendMessage(ChatMessage{Role: "assistant", Content: "reply"}, "")
 	}
 
@@ -61,9 +61,9 @@ func TestSnapshotMessagesWindow_WithLimit(t *testing.T) {
 
 func TestSnapshotMessagesWindow_LimitExactlyReachesRoot(t *testing.T) {
 	s := &ChatSession{ID: "s1", Messages: make(map[string]*ChatMessage), seenMsg: map[string]bool{}}
-	s.AppendUserMessage("u1", "msg1", "", "")
+	s.AppendUserMessage("u1", "msg1", "", "", "")
 	s.AppendMessage(ChatMessage{Role: "assistant", Content: "reply1"}, "")
-	s.AppendUserMessage("u2", "msg2", "", "")
+	s.AppendUserMessage("u2", "msg2", "", "", "")
 	s.AppendMessage(ChatMessage{Role: "assistant", Content: "reply2"}, "")
 
 	msgs, hasMore, _ := s.SnapshotMessagesWindow(4, "")
@@ -77,7 +77,7 @@ func TestSnapshotMessagesWindow_LimitExactlyReachesRoot(t *testing.T) {
 
 func TestSnapshotMessagesWindow_BeforeIsRoot(t *testing.T) {
 	s := &ChatSession{ID: "s1", Messages: make(map[string]*ChatMessage), seenMsg: map[string]bool{}}
-	s.AppendUserMessage("u1", "msg1", "", "")
+	s.AppendUserMessage("u1", "msg1", "", "", "")
 	s.AppendMessage(ChatMessage{Role: "assistant", Content: "reply1"}, "")
 
 	path := s.SnapshotMessages()
@@ -94,7 +94,7 @@ func TestSnapshotMessagesWindow_BeforeIsRoot(t *testing.T) {
 
 func TestSnapshotMessagesWindow_BeforeNotFound(t *testing.T) {
 	s := &ChatSession{ID: "s1", Messages: make(map[string]*ChatMessage), seenMsg: map[string]bool{}}
-	s.AppendUserMessage("u1", "msg1", "", "")
+	s.AppendUserMessage("u1", "msg1", "", "", "")
 
 	msgs, hasMore, _ := s.SnapshotMessagesWindow(10, "nonexistent")
 	if len(msgs) != 0 {
@@ -122,7 +122,7 @@ func TestSnapshotMessagesWindow_EmptySession(t *testing.T) {
 
 func TestSnapshotMessagesWindow_SingleMessage(t *testing.T) {
 	s := &ChatSession{ID: "s1", Messages: make(map[string]*ChatMessage), seenMsg: map[string]bool{}}
-	s.AppendUserMessage("u1", "only", "", "")
+	s.AppendUserMessage("u1", "only", "", "", "")
 
 	msgs, hasMore, oldestID := s.SnapshotMessagesWindow(10, "")
 	if len(msgs) != 1 {
@@ -138,15 +138,15 @@ func TestSnapshotMessagesWindow_SingleMessage(t *testing.T) {
 
 func TestSnapshotMessagesWindow_BranchSwitch(t *testing.T) {
 	s := &ChatSession{ID: "s1", Messages: make(map[string]*ChatMessage), seenMsg: map[string]bool{}}
-	s.AppendUserMessage("u1", "msg1", "", "")
+	s.AppendUserMessage("u1", "msg1", "", "", "")
 	s.AppendMessage(ChatMessage{Role: "assistant", Content: "reply1"}, "")
-	s.AppendUserMessage("u2", "msg2", "", "")
+	s.AppendUserMessage("u2", "msg2", "", "", "")
 	s.AppendMessage(ChatMessage{Role: "assistant", Content: "reply2"}, "")
 
 	path := s.SnapshotMessages()
 	branchPoint := path[1].ID
 
-	s.AppendUserMessage("u3", "forked", branchPoint, "")
+	s.AppendUserMessage("u3", "forked", branchPoint, "", "")
 	s.AppendMessage(ChatMessage{Role: "assistant", Content: "forked-reply"}, "")
 
 	msgs, hasMore, _ := s.SnapshotMessagesWindow(2, "")

@@ -8,7 +8,7 @@ import (
 	"github.com/daybeam/vortex/core/obs"
 )
 
-// Regression (V9 in docs/plan/VERIFIED_ISSUES_2026-11-11.md): every tool_call
+// Regression (V9 in docs/reference/VERIFIED_ISSUES_2026-11-11.md): every tool_call
 // record carried tier=admin and no caller field, so one operator's MCP calls
 // could not be told apart from another session's. That already produced one
 // mis-attribution (61 operator calls counted as front-desk calls). Both phases

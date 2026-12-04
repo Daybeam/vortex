@@ -12,7 +12,7 @@ import (
 func TestMetaHandler_BasicLookup(t *testing.T) {
 	store := chat.NewChatSessionStore(t.TempDir(), nil)
 	session := store.GetOrCreate("s1")
-	session.AppendUserMessage("u1", "hello world this is a test message", "", "")
+	session.AppendUserMessage("u1", "hello world this is a test message", "", "", "")
 	session.AppendMessage(chat.ChatMessage{Role: "assistant", Content: "I can help with that"}, "")
 
 	path := session.SnapshotMessages()
@@ -39,7 +39,7 @@ func TestMetaHandler_PreviewTruncation(t *testing.T) {
 	store := chat.NewChatSessionStore(t.TempDir(), nil)
 	session := store.GetOrCreate("s1")
 	longContent := "This is a very long message that should be truncated to 60 characters when returned as a preview"
-	session.AppendUserMessage("u1", longContent, "", "")
+	session.AppendUserMessage("u1", longContent, "", "", "")
 
 	path := session.SnapshotMessages()
 	msgID := path[0].ID
@@ -68,7 +68,7 @@ func TestMetaHandler_PreviewTruncation(t *testing.T) {
 func TestMetaHandler_NotFoundIDs(t *testing.T) {
 	store := chat.NewChatSessionStore(t.TempDir(), nil)
 	session := store.GetOrCreate("s1")
-	session.AppendUserMessage("u1", "hello", "", "")
+	session.AppendUserMessage("u1", "hello", "", "", "")
 
 	path := session.SnapshotMessages()
 	realID := path[0].ID
@@ -119,7 +119,7 @@ func TestMetaHandler_NoIDs(t *testing.T) {
 func TestMetaHandler_RoleField(t *testing.T) {
 	store := chat.NewChatSessionStore(t.TempDir(), nil)
 	session := store.GetOrCreate("s1")
-	session.AppendUserMessage("u1", "user message", "", "")
+	session.AppendUserMessage("u1", "user message", "", "", "")
 	session.AppendMessage(chat.ChatMessage{Role: "assistant", Content: "assistant reply"}, "")
 
 	path := session.SnapshotMessages()

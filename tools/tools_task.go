@@ -13,6 +13,7 @@ import (
 	"github.com/daybeam/vortex/core"
 	"github.com/daybeam/vortex/core/jit"
 	"github.com/daybeam/vortex/core/skeleton"
+	"github.com/daybeam/vortex/core/sop"
 	"github.com/daybeam/vortex/schemas"
 	"github.com/daybeam/vortex/store"
 )
@@ -328,7 +329,7 @@ orchestrator_submit_task(steps:[{"id":"s1","role_id":"software_engineer","task":
 			if err != nil {
 				return errResult(err.Error())
 			}
-			return jsonOK(map[string]string{"task_id": id, "group_id": groupID})
+			return jsonOK(map[string]any{"task_id": id, "group_id": groupID, "mcp_task": taskToMCP(id, "running")})
 		}
 
 		stepsRaw := args["steps"]
@@ -498,7 +499,7 @@ orchestrator_submit_task(steps:[{"id":"s1","role_id":"software_engineer","task":
 				}
 			}
 			if len(routedCandidates) == 0 {
-				if candidates := core.MatchSOPCandidates(app.Registry, inputs[0].Task, 3); len(candidates) > 0 {
+				if candidates := sop.MatchSOPCandidates(app.Registry, inputs[0].Task, 3); len(candidates) > 0 {
 					for _, c := range candidates {
 						routedCandidates = append(routedCandidates, core.SOPRouteResult{
 							SOP:        c.SOP,
@@ -513,15 +514,15 @@ orchestrator_submit_task(steps:[{"id":"s1","role_id":"software_engineer","task":
 				for i, c := range routedCandidates {
 					ids[i] = c.SOP.ID
 				}
-				app.Logger.Log(core.EventSOPCandidatesOffered, "", "", map[string]any{"sop_ids": ids, "match_mode": routedCandidates[0].MatchMode})
-				var stdCandidates []core.SOPCandidate
+				app.Logger.Log(sop.EventSOPCandidatesOffered, "", "", map[string]any{"sop_ids": ids, "match_mode": routedCandidates[0].MatchMode})
+				var stdCandidates []sop.SOPCandidate
 				for _, rc := range routedCandidates {
-					stdCandidates = append(stdCandidates, core.SOPCandidate{
+					stdCandidates = append(stdCandidates, sop.SOPCandidate{
 						SOP:  rc.SOP,
 						Hits: int(rc.Confidence * 10),
 					})
 				}
-				inputs[0].Task += core.FormatSOPHints(stdCandidates)
+				inputs[0].Task += sop.FormatSOPHints(stdCandidates)
 			}
 		}
 		if app.ExpStore != nil {
@@ -638,6 +639,7 @@ orchestrator_submit_task(steps:[{"id":"s1","role_id":"software_engineer","task":
 			}
 		}
 
+		resp["mcp_task"] = taskToMCP(id, "running")
 		return jsonOK(resp)
 	})
 
@@ -668,7 +670,21 @@ orchestrator_submit_task(steps:[{"id":"s1","role_id":"software_engineer","task":
 			if full, ok := app.Scheduler.GetStatus(id, "full"); ok {
 				status = full
 			}
-			status["waiting_for_decision"] = true
+			if decisions, ok := status["decisions"].([]map[string]any); ok && len(decisions) > 0 {
+				for _, dm := range decisions {
+					d := decisionFromMap(dm)
+					if tryElicitDecision(ctx, s, app, id, d) {
+						status["elicited_decision"] = d.ID
+						if updated, ok := app.Scheduler.GetStatus(id, "summary"); ok {
+							status = updated
+						}
+						break
+					}
+				}
+			}
+			if pdc2, _ := status["pending_decision_count"].(int); pdc2 > 0 {
+				status["waiting_for_decision"] = true
+			}
 		}
 		return jsonOK(status)
 	})
@@ -689,6 +705,9 @@ orchestrator_submit_task(steps:[{"id":"s1","role_id":"software_engineer","task":
 		status, ok := app.Scheduler.GetStatus(id, view)
 		if !ok {
 			return errResult("not found")
+		}
+		if graphStatus, _ := status["status"].(string); graphStatus != "" {
+			status["mcp_task"] = taskToMCP(id, graphStatus)
 		}
 		return jsonOK(status)
 	})

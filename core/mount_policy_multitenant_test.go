@@ -243,7 +243,7 @@ func TestMultiTenant_BoundRiskyDynamicMCPIsRefused(t *testing.T) {
 }
 
 // T9 pins the IDENTITY axis (added after the shared-OAuth analysis, see
-// docs/plan/OAUTH_SHARED_MCP_MULTI_TENANT_DESIGN.md). Host-reachability is not
+// docs/completed/2026-11-30/OAUTH_SHARED_MCP_MULTI_TENANT_DESIGN.md). Host-reachability is not
 // the only server risk: a public URL that carries an env credential makes the
 // remote see the OPERATOR, so a tenant using it reads and writes the operator's
 // data — and no engine-side redaction can detect that, because per-user data

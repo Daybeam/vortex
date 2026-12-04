@@ -36,6 +36,7 @@ type ChatMessage struct {
 	// back to an earlier point). The UI renders a connector line from that
 	// message down to this one.
 	ForkedFrom string    `json:"forked_from,omitempty"`
+	SenderID   string    `json:"sender_id,omitempty"` // individual sender in group chats
 	Role       string    `json:"role"` // "user" | "assistant" | "tool"
 	Content    string    `json:"content"`
 	CreatedAt  time.Time `json:"created_at,omitempty"`

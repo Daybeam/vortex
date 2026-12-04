@@ -27,14 +27,10 @@ func TestSM5_EnvBridge_RejectsSensitiveVars(t *testing.T) {
 	sp.registerBridge(vm)
 
 	// Set a real env var so we can confirm the bridge WOULD return it without the fix.
-	os.Setenv("MY_SECRET_KEY", "super-secret-value")
-	os.Setenv("API_TOKEN", "token-123")
-	os.Setenv("DB_PASSWORD", "pw-456")
-	os.Setenv("MY_CREDENTIAL", "cred-789")
-	defer os.Unsetenv("MY_SECRET_KEY")
-	defer os.Unsetenv("API_TOKEN")
-	defer os.Unsetenv("DB_PASSWORD")
-	defer os.Unsetenv("MY_CREDENTIAL")
+	t.Setenv("MY_SECRET_KEY", "super-secret-value")
+	t.Setenv("API_TOKEN", "token-123")
+	t.Setenv("DB_PASSWORD", "pw-456")
+	t.Setenv("MY_CREDENTIAL", "cred-789")
 
 	sensitiveNames := []string{
 		"MY_SECRET_KEY",
@@ -79,12 +75,9 @@ func TestSM5_EnvBridge_AllowsNonSensitiveVars(t *testing.T) {
 	lua.OpenString(vm)
 	sp.registerBridge(vm)
 
-	os.Setenv("HOME", "/tmp/test-home")
-	os.Setenv("PATH", "/usr/bin:/bin")
-	os.Setenv("LANG", "en_US.UTF-8")
-	defer os.Unsetenv("HOME")
-	defer os.Unsetenv("PATH")
-	defer os.Unsetenv("LANG")
+	t.Setenv("HOME", "/tmp/test-home")
+	t.Setenv("PATH", "/usr/bin:/bin")
+	t.Setenv("LANG", "en_US.UTF-8")
 
 	safeNames := []string{"HOME", "PATH", "LANG", "NONEXISTENT_VAR"}
 

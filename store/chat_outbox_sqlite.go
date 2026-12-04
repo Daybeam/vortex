@@ -226,8 +226,13 @@ func (o *SQLiteChatOutbox) MarkFailed(ctx context.Context, id int64, holder, rea
 }
 
 func (o *SQLiteChatOutbox) Purge(ctx context.Context, before time.Time) (int, error) {
+	// Schedule rows double as durable dedupe markers for startup recovery and
+	// are removed after task compaction only once their delivery is terminal.
 	res, err := o.db.ExecContext(ctx, `
-		DELETE FROM chat_outbox WHERE status IN ('delivered', 'dropped') AND created_at < ?
+		DELETE FROM chat_outbox
+		WHERE status IN ('delivered', 'dropped')
+		  AND created_at < ?
+		  AND kind NOT LIKE 'schedule_%'
 	`, before.UTC())
 	if err != nil {
 		return 0, err

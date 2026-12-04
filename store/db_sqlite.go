@@ -550,6 +550,41 @@ func runMigrations(db *sql.DB) error {
 		updated_at     DATETIME DEFAULT CURRENT_TIMESTAMP,
 		PRIMARY KEY (owner_id, client_id, token_endpoint)
 	);
+
+	-- Wake queue (ADDED 2026-12-01 for F3 durable model wake persistence).
+	-- Stores pending wake entries that survive process restart. Independent
+	-- from chat_outbox: chat_outbox delivers user-facing notifications
+	-- (Telegram/HTTP); wake_queue delivers model-facing follow-up turns.
+	-- Same claim/dedupe/lease idiom as chat_outbox but separate table and
+	-- separate pump. See docs/completed/2026-12-02/F3_DURABLE_WAKE_DESIGN-2026-12-01.md.
+	CREATE TABLE IF NOT EXISTS wake_queue (
+		id               INTEGER PRIMARY KEY AUTOINCREMENT,
+		session_id       TEXT NOT NULL,
+		task_id          TEXT NOT NULL,
+		reason           TEXT NOT NULL,
+		text             TEXT NOT NULL,
+		payload_json     TEXT NOT NULL DEFAULT '{}',
+		dedupe_key       TEXT NOT NULL UNIQUE,
+		status           TEXT NOT NULL DEFAULT 'pending',
+		claim_holder     TEXT NOT NULL DEFAULT '',
+		claim_expires_at INTEGER NOT NULL DEFAULT 0,
+		attempts         INTEGER NOT NULL DEFAULT 0,
+		created_at       DATETIME,
+		delivered_at     DATETIME,
+		last_error       TEXT NOT NULL DEFAULT ''
+	);
+	CREATE INDEX IF NOT EXISTS idx_wake_queue_claimable ON wake_queue(status, claim_expires_at, id);
+	CREATE INDEX IF NOT EXISTS idx_wake_queue_session ON wake_queue(session_id, status);
+
+	-- Wake state (ADDED 2026-12-01 for F3): per-task wake budget tracking.
+	-- Survives restart so a task that already used 2/3 wakes cannot get 3
+	-- more after a crash. Cleaned up when the task reaches a terminal state.
+	CREATE TABLE IF NOT EXISTS wake_state (
+		task_id    TEXT PRIMARY KEY,
+		total      INTEGER NOT NULL DEFAULT 0,
+		last_wake  DATETIME,
+		updated_at DATETIME NOT NULL
+	);
 	`)
 	if err != nil {
 		return err

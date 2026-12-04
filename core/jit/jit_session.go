@@ -114,6 +114,8 @@ type JITSessionManager struct {
 	scriptPath string // absolute path to scripts/jit/repl_server.py
 	nodeScript string // absolute path to scripts/jit/repl_server.js
 
+	maxSessions int // H4: session count cap; default 16
+
 	mu       sync.RWMutex
 	sessions map[string]*JITSession
 	stopCh   chan struct{} // audit R-3: stop TTL goroutines on CloseAll
@@ -128,6 +130,7 @@ func NewJITSessionManager(reg *config.Registry, scriptsDir string) *JITSessionMa
 		registry:   reg,
 		scriptPath: filepath.Join(scriptsDir, "jit", "repl_server.py"),
 		nodeScript: filepath.Join(scriptsDir, "jit", "repl_server.js"),
+		maxSessions: 16, // H4: prevent session storms; TTL eviction already exists
 		sessions:   make(map[string]*JITSession),
 		stopCh:     make(chan struct{}), // audit R-3
 	}
@@ -149,6 +152,11 @@ func (m *JITSessionManager) GetOrCreateSession(sessionID, lang string, ttl time.
 		// Stale/dead: evict and fall through to respawn.
 		sess.Close()
 		delete(m.sessions, sessionID)
+	}
+	// H4: enforce session count cap to prevent session storms.
+	if len(m.sessions) >= m.maxSessions {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("jit_session: max sessions (%d) reached; existing sessions must expire or be closed before creating new ones", m.maxSessions)
 	}
 	m.mu.Unlock()
 

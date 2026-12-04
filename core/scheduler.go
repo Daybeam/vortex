@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/daybeam/vortex/config"
+	"github.com/daybeam/vortex/core/cost"
 	"github.com/daybeam/vortex/core/jit"
 	"github.com/daybeam/vortex/core/obs"
 	"github.com/daybeam/vortex/pkg/bootmetrics"
@@ -208,7 +209,7 @@ type DirectedEngine struct {
 	// costTracker (#18, ADDED 2026-10-15): per-LLM-call token spend to SQLite.
 	// Nil-safe: set by main*.go after construction.
 	// See docs/plan/STEP_PLAN_MODE_DESIGN.md §13.7.
-	costTracker *CostTracker
+	costTracker *cost.CostTracker
 }
 
 const defaultMaxHashCacheEntries = 10000
@@ -432,6 +433,9 @@ func (s *DirectedEngine) Stop() {
 	if s.reflection != nil {
 		s.reflection.Wait()
 	}
+	if s.expStore != nil {
+		s.expStore.WaitAsyncSaves()
+	}
 }
 
 // SetMemoryBankStore wires the MemoryBankStore into the ReflectionEngine
@@ -496,6 +500,19 @@ func (s *DirectedEngine) SetFoldEngine(fe *FoldEngine) {
 	if s.spawner != nil {
 		s.spawner.SetFoldEngine(fe)
 	}
+}
+
+func (s *DirectedEngine) SetEmitEventFunc(f EmitEventFunc) {
+	if s.spawner != nil {
+		s.spawner.SetEmitEventFunc(f)
+	}
+}
+
+func (s *DirectedEngine) EmitEvent(sessionID, eventType, data string, meta map[string]any) error {
+	if s.spawner == nil || s.spawner.OnEmitEvent == nil {
+		return fmt.Errorf("emit_event not configured")
+	}
+	return s.spawner.OnEmitEvent(sessionID, eventType, data, meta)
 }
 
 // goBackground launches a tracked background goroutine tied to the engine's

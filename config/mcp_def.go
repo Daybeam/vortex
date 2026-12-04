@@ -18,7 +18,7 @@ type FewShotExample struct {
 }
 
 // CredentialScope declares whose identity an MCP presents to the remote side.
-// See docs/plan/OAUTH_SHARED_MCP_MULTI_TENANT_DESIGN.md §4 L1.
+// See docs/completed/2026-11-30/OAUTH_SHARED_MCP_MULTI_TENANT_DESIGN.md §4 L1.
 type CredentialScope string
 
 const (
@@ -85,10 +85,26 @@ type MCPDef struct {
 	// (fail-closed): the default matches today's behavior — every MCP with
 	// api_key_env/url_auth_placeholder presents the operator's identity.
 	// Set to "per_tenant" when each tenant has their own credential.
-	// See docs/plan/OAUTH_SHARED_MCP_MULTI_TENANT_DESIGN.md §4 L1.
+	// See docs/completed/2026-11-30/OAUTH_SHARED_MCP_MULTI_TENANT_DESIGN.md §4 L1.
 	CredentialScope CredentialScope `json:"credential_scope,omitempty"`
 
 	SchemaFingerprint  string    `json:"schema_fingerprint,omitempty"`
 	SurfaceFingerprint string    `json:"surface_fingerprint,omitempty"`
 	FingerprintAt      time.Time `json:"fingerprint_at,omitempty"`
+
+	// P6: Client-side resource discovery — downstream MCP resources/templates
+	// discovered via resources/list and resources/templates/list during the
+	// discovery cycle. Used by the proxy resource layer to re-expose downstream
+	// resources under orchestrator://mcp/{server-id}/{original-uri} URIs.
+	ResourceDefinitions []ResourceDef  `json:"resource_definitions,omitempty"`
+	ResourceTemplates   []ResourceDef  `json:"resource_templates,omitempty"`
+}
+
+// ResourceDef is a minimal representation of a downstream MCP resource or
+// resource template, captured during discovery for proxy re-exposure.
+type ResourceDef struct {
+	URI         string `json:"uri"`
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	MIMEType    string `json:"mimeType,omitempty"`
 }

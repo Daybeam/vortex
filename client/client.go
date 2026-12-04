@@ -103,10 +103,13 @@ func NewMCPClient(command string, args []string, dir string, env map[string]stri
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
+		stdin.Close()
 		return nil, err
 	}
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
+		stdin.Close()
+		stdout.Close()
 		return nil, err
 	}
 
@@ -364,6 +367,22 @@ func (c *MCPClient) Initialize(ctx context.Context, protocolVersion string) erro
 		"protocolVersion": protocolVersion,
 		"capabilities":    map[string]any{},
 		"clientInfo":      map[string]any{"name": "orchestrator-mcp-go", "version": "1.0.0"},
+		"_meta": map[string]any{
+			"io.modelcontextprotocol/clientCapabilities": map[string]any{
+				"elicitation": map[string]any{
+					"form": map[string]any{},
+					"url":  map[string]any{},
+				},
+				"extensions": map[string]any{
+					"io.modelcontextprotocol/tasks": map[string]any{},
+				},
+			},
+			"io.orchestrator/host-approval": map[string]any{
+				"version":   1,
+				"guarantees": "blocking-human-approval-before-side-effect",
+				"receipt":   "signed-nonce-bound-to-args-hash",
+			},
+		},
 	}
 
 	_, err := c.SendRequest(ctx, "initialize", initReq)
@@ -454,7 +473,9 @@ func KillProcessTreeByPID(pid int) error {
 	}
 	// Unix: kill children by parent PID, then the parent itself.
 	// pkill -P pid kills all processes whose parent is pid.
-	_ = exec.Command("pkill", "-P", fmt.Sprintf("%d", pid)).Run()
+	if perr := exec.Command("pkill", "-P", fmt.Sprintf("%d", pid)).Run(); perr != nil {
+		log.Printf("[mcp-client] pkill -P %d failed (children may survive): %v", pid, perr)
+	}
 	proc, err := os.FindProcess(pid)
 	if err != nil {
 		return err

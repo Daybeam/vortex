@@ -31,6 +31,16 @@ type SessionDeliverer interface {
 	DeliverToSession(ctx context.Context, sessionID, taskID, scheduleID string, result map[string]any) error
 }
 
+// NewSessionDeliverer extends SessionDeliverer with the ability to create a
+// new chat session and deliver the task result there. Implemented by
+// pkg/api.ChatHandler when the schedule's Deliver.Mode is "session_new".
+// This is a separate interface so that mock/test deliverers that only need
+// session_current don't have to implement session_new.
+type NewSessionDeliverer interface {
+	SessionDeliverer
+	DeliverToNewSession(ctx context.Context, scheduleID, ownerID, prompt, taskID string, result map[string]any) (sessionID string, err error)
+}
+
 type SessionDeliveryError struct {
 	Kind string
 }
@@ -166,7 +176,11 @@ func resolveWebhookIPs(ctx context.Context, host string) ([]net.IP, error) {
 }
 
 func validateWebhookIP(ip net.IP) error {
-	if ip.IsPrivate() || ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() ||
+	ip4 := ip.To4()
+	specialUse := ip4 != nil && ((ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127) ||
+		(ip4[0] == 198 && ip4[1] == 18 && ip4[2] <= 63) ||
+		ip4[0] == 240)
+	if specialUse || ip.IsPrivate() || ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() ||
 		ip.IsLinkLocalMulticast() || ip.IsMulticast() {
 		return fmt.Errorf("non-public IP not allowed: %s", ip)
 	}
@@ -195,7 +209,7 @@ func validatedWebhookDialContext(ctx context.Context, network, address string) (
 }
 
 // deliverResult dispatches the task result to the configured delivery target.
-// Phase 1: webhook. Phase 2: session_current. Phase 3: session_new (pending).
+// Phase 1: webhook. Phase 2: session_current. Phase 3: session_new.
 func (sm *ScheduleManager) deliverResult(ctx context.Context, s *schemas.Schedule, result map[string]any) error {
 	if s.Deliver.Mode == "" || s.Deliver.Mode == "inbox" {
 		return nil
@@ -220,6 +234,32 @@ func (sm *ScheduleManager) deliverResult(ctx context.Context, s *schemas.Schedul
 			}
 			return err
 		}
+		return nil
+	case "session_new":
+		taskID, _ := result["task_id"].(string)
+		if taskID == "" {
+			return sm.downgradeSessionDelivery(s, result, "task_id missing")
+		}
+		newDeliverer, ok := sm.sessionDeliverer.(NewSessionDeliverer)
+		if !ok {
+			return sm.downgradeSessionDelivery(s, result, "new session delivery not supported")
+		}
+		prompt := s.Deliver.Prompt
+		if prompt == "" {
+			prompt = "A scheduled task has completed. Here is the result:"
+		}
+		sessionID, err := newDeliverer.DeliverToNewSession(ctx, s.ID, s.OwnerID, prompt, taskID, result)
+		if err != nil {
+			if errors.Is(err, ErrSessionBusy) {
+				return err
+			}
+			return sm.downgradeSessionDelivery(s, result, err.Error())
+		}
+		sm.logger.Log("schedule_session_new_created", "", "", map[string]any{
+			"schedule_id": s.ID,
+			"session_id":  sessionID,
+			"owner_id":    s.OwnerID,
+		})
 		return nil
 	default:
 		return fmt.Errorf("unsupported schedule delivery mode %q", s.Deliver.Mode)

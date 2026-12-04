@@ -91,7 +91,7 @@ func semanticAuditOutputText(result map[string]any) string {
 
 // buildCriticAuditPrompt constructs the critic audit prompt string.
 // Extracted from runCriticAudit for testability — allows verifying that
-// Charter injection works without needing a full Spawner setup.
+// Charter injection (§一) works without needing a full Spawner setup.
 func buildCriticAuditPrompt(graph *schemas.TaskGraph, step *schemas.Step, content string) string {
 	charterSection := ""
 	if graph.Charter != nil {
@@ -110,6 +110,32 @@ AGENT OUTPUT:
 
 Respond ONLY with 'PASS' or 'FAIL: <category>: <reason>'.
 Categories: TIMEOUT, PERMISSION, CONFLICT, LOGIC, SCHEMA`, step.Task, step.ExitCriteria, charterSection, content)
+}
+
+// buildSemanticAuditPrompt constructs the semantic audit prompt string used by
+// verifyExitCriteria Case 3. Extracted for testability — allows verifying
+// Charter injection (§一) without needing a full Spawner setup.
+func buildSemanticAuditPrompt(graph *schemas.TaskGraph, step *schemas.Step, content, dynamicRules string) string {
+	charterSection := ""
+	if graph.Charter != nil {
+		if ct := graph.Charter.CharterPrompt(MaxCharterChars); ct != "" {
+			charterSection = fmt.Sprintf("\nTASK CHARTER (invariants the output must not violate):\n%s\n", ct)
+		}
+	}
+	return fmt.Sprintf(`You are a strict security and correctness auditor. 
+Evaluate if the following agent output successfully satisfies the criteria for task: "%s".
+
+CRITERIA / EXIT CRITERIA:
+%s
+%s
+AGENT OUTPUT:
+%s
+
+STRICT RULES TO FAIL (Respond 'FAIL: LOGIC: <reason>'):
+%s
+
+Respond ONLY with 'PASS' or 'FAIL: <category>: <reason>'.
+Categories: TIMEOUT, PERMISSION, CONFLICT, LOGIC, SCHEMA`, step.Task, step.ExitCriteria, charterSection, content, dynamicRules)
 }
 
 // runCriticAudit runs a single VerifierModel audit pass on the given content.
@@ -272,7 +298,7 @@ func validateArtifactContract(graph *schemas.TaskGraph, step *schemas.Step) (boo
 				RequiredFields: step.OutputContract.RequiredFields,
 				TypeSchema:     step.OutputContract.TypeSchema,
 			}
-			if err := ValidateArtifact(ephAc); err != nil {
+			if err := verify.ValidateArtifact(ephAc); err != nil {
 				return false, fmt.Sprintf("artifact contract violated: %s", err.Error()),
 					schemas.FailureSchemaViolation
 			}
@@ -391,20 +417,7 @@ func (s *DirectedEngine) verifyExitCriteria(ctx context.Context, graph *schemas.
 			}
 		}
 
-		auditPrompt := fmt.Sprintf(`You are a strict security and correctness auditor. 
-Evaluate if the following agent output successfully satisfies the criteria for task: "%s".
-
-CRITERIA / EXIT CRITERIA:
-%s
-
-AGENT OUTPUT:
-%s
-
-STRICT RULES TO FAIL (Respond 'FAIL: LOGIC: <reason>'):
-%s
-
-Respond ONLY with 'PASS' or 'FAIL: <category>: <reason>'.
-Categories: TIMEOUT, PERMISSION, CONFLICT, LOGIC, SCHEMA`, step.Task, step.ExitCriteria, content, dynamicRules)
+		auditPrompt := buildSemanticAuditPrompt(graph, step, content, dynamicRules)
 
 		auditRes, err := s.spawner.Spawn(ctx, &SpawnRequest{
 			TaskID:           graph.TaskID,
@@ -421,6 +434,9 @@ Categories: TIMEOUT, PERMISSION, CONFLICT, LOGIC, SCHEMA`, step.Task, step.ExitC
 		if err == nil {
 			auditText := semanticAuditOutputText(auditRes.Output.Result)
 			upperText := strings.ToUpper(strings.TrimSpace(auditText))
+			// Strict PASS match: must be exactly "PASS" or start with "PASS "
+			// or "PASS\n" — prevents false positives from words like "PASSION"
+			// or "PASSED" (which could be a past-tense failure description).
 			if upperText == "PASS" || strings.HasPrefix(upperText, "PASS ") || strings.HasPrefix(upperText, "PASS\n") {
 				return true, "", schemas.FailureNone
 			}
@@ -439,6 +455,9 @@ Categories: TIMEOUT, PERMISSION, CONFLICT, LOGIC, SCHEMA`, step.Task, step.ExitC
 
 			return false, auditText, failType
 		}
+		// O47 P0 FIX: audit Spawn failed — fail-closed. Previously this
+		// fell through to Case 4, where empty ExitCriteria returned true,
+		// silently passing a step whose audit could not even run.
 		s.logger.Log("EventAutoAuditError", graph.TaskID, step.ID, map[string]any{
 			"error": err.Error(),
 		})

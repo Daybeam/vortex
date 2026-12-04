@@ -34,14 +34,15 @@ func (s *DirectedEngine) loadGraphs() {
 			if err != nil {
 				continue
 			}
-			var graph schemas.TaskGraph
-			if err := json.Unmarshal(data, &graph); err == nil {
+			graph := &schemas.TaskGraph{}
+			if err := json.Unmarshal(data, graph); err == nil {
+				graph = s.reconcileTerminalLedger(graph)
 				// P10: load pinned baseline BEFORE acquiring s.Mu so the
 				// network I/O (GetBaseline + LoadPinnedRole) doesn't block
 				// all graph operations (audit P-6). Safe because graph isn't
 				// in s.graphs yet — no concurrent access to it.
 				if graph.Status == schemas.GraphRunning {
-					s.applyPinnedBaseline(&graph)
+					s.applyPinnedBaseline(graph)
 				}
 				s.Mu.Lock()
 				// Check if already in memory to avoid duplicate goroutines and pointer replacement
@@ -51,13 +52,35 @@ func (s *DirectedEngine) loadGraphs() {
 					continue
 				}
 
-				s.graphs[graph.TaskID] = &graph
+				s.graphs[graph.TaskID] = graph
 				// Resume running tasks
+				var sideEffectSteps []*schemas.Step
 				if graph.Status == schemas.GraphRunning {
-					// Reset zombie steps to pending so s.run() picks them up
+					// Reset zombie steps to pending so s.run() picks them up.
+					// E3: steps with SideEffect=true are blocked with a decision
+					// gate instead of silently re-running, to prevent duplicate
+					// external effects (API calls, DB writes, etc.).
+					// Decisions are created and appended to PendingDecisions
+					// IN-LINE (under the lock) so that run() — which starts via
+					// startGraphExecutor below — sees pendingDecs > 0 and does
+					// not fire detectUpstreamInsufficient. addDecision cannot be
+					// called here because it acquires s.Mu internally.
 					for _, step := range graph.Steps {
 						if step.Status == schemas.StepRunning {
-							step.Status = schemas.StepPending
+							if step.SideEffect {
+								step.Status = schemas.StepBlocked
+								sideEffectSteps = append(sideEffectSteps, step)
+								graph.PendingDecisions = append(graph.PendingDecisions, &schemas.Decision{
+									ID:      schemas.NewDecisionID(),
+									StepID:  step.ID,
+									Type:    schemas.DecisionSideEffectReplay,
+									Context: map[string]any{"reason": "zombie_reset_side_effect"},
+									Options: []string{"retry", "skip", "mark_complete"},
+									Created: time.Now(),
+								})
+							} else {
+								step.Status = schemas.StepPending
+							}
 						}
 					}
 
@@ -73,9 +96,51 @@ func (s *DirectedEngine) loadGraphs() {
 					s.startGraphExecutor(ctx, graph.TaskID)
 				}
 				s.Mu.Unlock()
+				// E3: broadcast + persist for side-effect decisions that were
+				// created in-line under the lock.
+				if len(sideEffectSteps) > 0 {
+					s.broadcastDone(graph.TaskID)
+					s.goBackground(func() { s.persistGraph(graph) })
+				}
 			}
 		}
 	}
+}
+
+// reconcileTerminalLedger prevents a stale running manifest from resuming work
+// whose terminal state was already committed to SQLite before a crash.
+func (s *DirectedEngine) reconcileTerminalLedger(graph *schemas.TaskGraph) *schemas.TaskGraph {
+	if graph.Status != schemas.GraphRunning {
+		return graph
+	}
+	registry := s.taskRegistry()
+	if registry == nil {
+		return graph
+	}
+	row, _, err := registry.LoadTask(s.lifecycleCtx, graph.TaskID)
+	if err != nil || row == nil {
+		return graph
+	}
+	ledgerStatus := schemas.GraphStatus(row.Status)
+	if !isTerminalStatus(ledgerStatus) {
+		return graph
+	}
+
+	graph.Status = ledgerStatus
+	if graph.CompletedAt == nil {
+		for _, layout := range []string{"2006-01-02 15:04:05", time.RFC3339Nano} {
+			if completedAt, parseErr := time.Parse(layout, row.UpdatedAt); parseErr == nil {
+				graph.CompletedAt = &completedAt
+				break
+			}
+		}
+	}
+	if data, marshalErr := json.Marshal(graph); marshalErr == nil {
+		if writeErr := os.WriteFile(filepath.Join(s.outputBase, graph.TaskID, "manifest.json"), data, 0644); writeErr != nil {
+			log.Printf("WARN: loadGraphs: failed to reconcile terminal manifest for task %s: %v", graph.TaskID, writeErr)
+		}
+	}
+	return graph
 }
 
 // applyPinnedBaseline loads the pinned Role version from the archive and
@@ -149,18 +214,15 @@ func (s *DirectedEngine) persistGraph(graph *schemas.TaskGraph) {
 		return
 	}
 
-	// H-5 (2026-10-04): Debounce — skip if the same graph was persisted
-	// < 200ms ago. Eliminates redundant persists at adjacent state
-	// transitions (e.g., scheduler_dag.go:147+162 are < 10ms apart).
-	// 200ms is conservative: step transitions involve LLM calls (> 1s),
-	// so meaningful persists are never skipped.
-	//
-	// Terminal states bypass debounce: a completed/failed/cancelled/orphaned
-	// graph must be persisted immediately so that a process crash or rehydrate
-	// after the terminal transition reads the correct final status, not a
-	// stale "running" from the previous checkpoint.
+	// H-5 (2026-10-04): Debounce redundant non-terminal persists at adjacent
+	// state transitions. Terminal writes must never be skipped: fast local
+	// providers can finish inside the window, and loadGraphs trusts the manifest
+	// to decide whether a task needs resuming after restart.
 	now := time.Now()
-	if !isGraphTerminalStatus(graph.Status) {
+	s.Mu.RLock()
+	terminal := isTerminalStatus(graph.Status)
+	s.Mu.RUnlock()
+	if !terminal {
 		if last, ok := s.lastPersistAt.Load(graph.TaskID); ok {
 			if t, ok := last.(time.Time); ok {
 				if now.Sub(t) < 200*time.Millisecond {
@@ -211,6 +273,21 @@ func (s *DirectedEngine) persistGraph(graph *schemas.TaskGraph) {
 	graph.Artifacts = artifacts
 	s.Mu.Unlock()
 
+	// F9-D27: a terminal manifest is the recovery authority for execution, so
+	// its matching ledger row must be durable before the manifest becomes visible.
+	if terminal {
+		if registry := s.taskRegistry(); registry != nil {
+			if len(statusData) == 0 {
+				log.Printf("WARN: persistGraph: refusing to publish terminal manifest for task %s without ledger state", graph.TaskID)
+				return
+			}
+			if err := registry.SaveTask(s.lifecycleCtx, graph.TaskID, statusStr, statusData); err != nil {
+				log.Printf("WARN: persistTaskState: failed to save terminal state for %s: %v", graph.TaskID, err)
+				return
+			}
+		}
+	}
+
 	// File I/O outside lock (P-H5)
 	if err := os.MkdirAll(outDir, 0755); err != nil {
 		log.Printf("WARN: persistGraph: failed to create output dir %s: %v", outDir, err)
@@ -230,7 +307,7 @@ func (s *DirectedEngine) persistGraph(graph *schemas.TaskGraph) {
 			log.Printf("WARN: persistGraph: failed to write artifacts.json for task %s: %v", graph.TaskID, werr)
 		}
 	}
-	if tr := s.taskRegistry(); tr != nil && len(statusData) > 0 {
+	if tr := s.taskRegistry(); !terminal && tr != nil && len(statusData) > 0 {
 		if serr := tr.SaveTask(s.lifecycleCtx, graph.TaskID, statusStr, statusData); serr != nil {
 			log.Printf("WARN: persistTaskState: failed to save task state for %s: %v", graph.TaskID, serr)
 		}
@@ -295,14 +372,6 @@ func (s *DirectedEngine) buildArtifactsLocked(graph *schemas.TaskGraph) []schema
 // before returning, so callers looping over many artifacts do not accumulate
 // open handles (a defer inside the loop would hold every handle until the
 // enclosing function returns).
-func isGraphTerminalStatus(status schemas.GraphStatus) bool {
-	switch status {
-	case schemas.GraphCompleted, schemas.GraphCompletedWithSkips, schemas.GraphFailed, schemas.GraphCancelled, schemas.GraphOrphaned:
-		return true
-	}
-	return false
-}
-
 func sha256File(path string) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {

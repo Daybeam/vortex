@@ -15,8 +15,8 @@ func AuditInterceptor(logger *obs.Logger) Interceptor {
 
 	return func(ctx context.Context, req *SpawnRequest, next SpawnerHandler) (*SpawnResult, error) {
 		start := time.Now()
-		traceID := GetTraceID(ctx)
-		spanID := GetSpanID(ctx)
+	traceID := observability.GetTraceID(ctx)
+	spanID := observability.GetSpanID(ctx)
 
 		metrics.Inc("orchestrator_subagent_calls_total", 1)
 

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/daybeam/vortex/core/verify"
 	"github.com/daybeam/vortex/schemas"
 )
 
@@ -35,7 +36,7 @@ func (e *FastPathEngine) ExecuteFastPath(ctx context.Context, contract schemas.A
 	}
 
 	// 2. Deterministic Validation
-	err = ValidateArtifact(contract)
+	err = verify.ValidateArtifact(contract)
 	if err != nil {
 		return nil, fmt.Errorf("fastpath: contract violation: %w", err)
 	}

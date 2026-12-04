@@ -54,6 +54,12 @@ func TestAudit_CountsMCPServerSchemaTokens(t *testing.T) {
 		t.Errorf("A10 REGRESSION: OriginalTokens (%d) must include the schema tokens (%d)",
 			res.OriginalTokens, res.MCSchemaTokens)
 	}
+	// audit FIX 2026-11-30: assert Decision == LevelNone (PASS) since
+	// maxCtx=4000 provides plenty of headroom for 2 small tools + 10 tokens.
+	if res.Decision != LevelNone {
+		t.Errorf("expected Decision=LevelNone (PASS) with headroom, got %v (ActionTaken=%s)",
+			res.Decision, res.ActionTaken)
+	}
 	t.Logf("[a10] MCSchemaTokens=%d OriginalTokens=%d decision=%v",
 		res.MCSchemaTokens, res.OriginalTokens, res.Decision)
 }

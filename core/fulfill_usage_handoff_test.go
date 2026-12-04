@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/daybeam/vortex/core/cost"
 	"github.com/daybeam/vortex/schemas"
 )
 
@@ -24,7 +25,7 @@ import (
 func TestFulfillStep_UsageReachesCostTracker(t *testing.T) {
 	engine := newDelegationTestEngine(t)
 
-	ct, err := NewCostTracker(filepath.Join(t.TempDir(), "cost.db"))
+	ct, err := cost.NewCostTracker(filepath.Join(t.TempDir(), "cost.db"))
 	if err != nil {
 		t.Fatalf("NewCostTracker: %v", err)
 	}

@@ -21,6 +21,7 @@ type CookbookSyncer struct {
 	stopOnce       sync.Once
 	ctx            context.Context
 	cancel         context.CancelFunc
+	wg             sync.WaitGroup
 }
 
 func NewCookbookSyncer(reg *config.Registry, loader *ResourceLoader, logger *obs.Logger) *CookbookSyncer {
@@ -36,7 +37,11 @@ func NewCookbookSyncer(reg *config.Registry, loader *ResourceLoader, logger *obs
 }
 
 func (s *CookbookSyncer) Start() {
-	go s.loop()
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		s.loop()
+	}()
 }
 
 func (s *CookbookSyncer) Stop() {
@@ -44,6 +49,7 @@ func (s *CookbookSyncer) Stop() {
 		s.cancel()
 		close(s.stopChan)
 	})
+	s.wg.Wait()
 }
 
 func (s *CookbookSyncer) loop() {

@@ -330,6 +330,7 @@ func (r *Registry) loadLocked() error {
 	r.RoleCookbookSources = cfg.RoleCookbookSources
 	r.SkillsDir = cfg.SkillsDir
 	r.RolesDir = cfg.RolesDir
+	r.GroupBehavior = cfg.GroupBehavior
 	r.walCheckpoint = cfg.WALCheckpoint
 
 	r.EnvCapabilities = env.DetectRuntimes()

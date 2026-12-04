@@ -4,6 +4,8 @@ import (
 	"encoding/base64"
 	"strings"
 	"testing"
+
+	"github.com/daybeam/vortex/core/redact"
 )
 
 // Regression/design tests for L1 input normalization + injection marking
@@ -134,10 +136,10 @@ func TestRedactAndMarkUntrusted(t *testing.T) {
 }
 
 // The seam contract: redactAndMarkUntrusted must subsume RedactEgress (it is
-// the 1:1 replacement for `md = RedactEgress(md)` in both MCP branches).
+// the 1:1 replacement for `md = redact.RedactEgress(md)` in both MCP branches).
 func TestRedactAndMarkUntrusted_SubsumesRedactEgress(t *testing.T) {
 	input := "Benign payload with api_key=sk-test1234567890abcdef content."
-	redacted := RedactEgress(input)
+	redacted := redact.RedactEgress(input)
 	got := redactAndMarkUntrusted(input, "")
 	if got != redacted && got != untrustedToolResultTag+"\n"+redacted+"\n</untrusted_data>" {
 		t.Fatalf("must equal RedactEgress output (optionally wrapped), got %q want %q", got, redacted)

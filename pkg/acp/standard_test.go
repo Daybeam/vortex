@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -368,9 +367,7 @@ func TestACP_StandardDialect_ProtocolVersionNegotiation(t *testing.T) {
 
 func TestACP_VORTEX_ACP_DIALECT_StandardForced(t *testing.T) {
 	// VORTEX_ACP_DIALECT=standard forces standard mode even without protocolVersion.
-	old := os.Getenv("VORTEX_ACP_DIALECT")
-	os.Setenv("VORTEX_ACP_DIALECT", "standard")
-	defer os.Setenv("VORTEX_ACP_DIALECT", old)
+	t.Setenv("VORTEX_ACP_DIALECT", "standard")
 
 	out := runStandardACP(t, &eventMockEngine{},
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`+"\n")
@@ -388,9 +385,7 @@ func TestACP_VORTEX_ACP_DIALECT_StandardForced(t *testing.T) {
 
 func TestACP_VORTEX_ACP_DIALECT_LegacyForced(t *testing.T) {
 	// VORTEX_ACP_DIALECT=legacy forces legacy mode even with protocolVersion.
-	old := os.Getenv("VORTEX_ACP_DIALECT")
-	os.Setenv("VORTEX_ACP_DIALECT", "legacy")
-	defer os.Setenv("VORTEX_ACP_DIALECT", old)
+	t.Setenv("VORTEX_ACP_DIALECT", "legacy")
 
 	out := runStandardACP(t, &eventMockEngine{},
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}`+"\n")
@@ -438,7 +433,7 @@ func TestACP_StandardDialect_PingInStandardMode(t *testing.T) {
 	}
 }
 
-// Regression for docs/plan/O47_O35_Q3_ADJUSTMENT_PLAN.md §3.5: the engine's
+// Regression for docs/completed/2026-12-02/O47_O35_Q3_ADJUSTMENT_PLAN.md §3.5: the engine's
 // terminal answer is payload.result, not payload.status.
 func TestACP_StandardDialect_FinalResultPayload(t *testing.T) {
 	var out safeBuffer
@@ -470,7 +465,7 @@ type resolvingEventEngine struct {
 
 func (m *resolvingEventEngine) ResolveTaskResult(string) string { return m.result }
 
-// Regression for docs/plan/O47_O35_Q3_ADJUSTMENT_PLAN.md §3.5: successful
+// Regression for docs/completed/2026-12-02/O47_O35_Q3_ADJUSTMENT_PLAN.md §3.5: successful
 // tasks can reach the terminal event without an inline result. QwenPaw's real
 // ACP client then receives an empty agent_message_chunk unless the server
 // resolves the persisted step result.
@@ -498,7 +493,7 @@ func TestACP_StandardDialect_FinalResultFromEngine(t *testing.T) {
 	}
 }
 
-// Regression for docs/plan/O47_O35_Q3_ADJUSTMENT_PLAN.md §3.5: cancellation
+// Regression for docs/completed/2026-12-02/O47_O35_Q3_ADJUSTMENT_PLAN.md §3.5: cancellation
 // belongs to one prompt turn and must not poison later prompts in the session.
 func TestACP_StandardDialect_SessionReusableAfterCancel(t *testing.T) {
 	engine := &reusableSessionEngine{submitted: make(chan string, 2)}

@@ -3,9 +3,11 @@ package api
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/daybeam/vortex/core"
 	"github.com/daybeam/vortex/core/obs"
+	"github.com/daybeam/vortex/pkg/chat"
 	"github.com/daybeam/vortex/tools"
 )
 
@@ -92,5 +94,82 @@ func (h *ChatHandler) DeliverToSession(ctx context.Context, sessionID, taskID, s
 		return nil
 	default:
 		return core.ErrSessionUnavailable
+	}
+}
+
+// DeliverToNewSession implements core.NewSessionDeliverer. It creates a new
+// chat session owned by the schedule's owner, then starts a wake turn with
+// the schedule's Prompt as the trigger text. The new session ID is returned
+// so the caller can log it for traceability.
+//
+// See SCHEDULE_DELIVERY_TARGETS_DESIGN.md §1 (session_new) and §6 Phase 3.
+func (h *ChatHandler) DeliverToNewSession(ctx context.Context, scheduleID, ownerID, prompt, taskID string, result map[string]any) (string, error) {
+	if h == nil || h.Harness == nil || h.Store == nil || taskID == "" {
+		return "", core.ErrSessionUnavailable
+	}
+
+	// Generate a deterministic-but-unique session ID.
+	sessionID := fmt.Sprintf("schedule_%s_%d", scheduleID, time.Now().Unix())
+
+	// Create the session with the schedule's owner.
+	session, err := h.Store.GetOrCreateOwned(sessionID, ownerID, ownerID != "", func(s *chat.ChatSession) error {
+		return nil
+	})
+	if err != nil {
+		return "", core.ErrSessionUnavailable
+	}
+	if session == nil {
+		return "", core.ErrSessionUnavailable
+	}
+
+	// Build the trigger text: prompt + task result summary.
+	taskDesc, _ := result["task"].(string)
+	if taskDesc == "" {
+		taskDesc = taskID
+	}
+	status, _ := result["status"].(string)
+	evType := string(obs.EventTaskFailed)
+	if status == "completed" || status == "completed_with_skips" {
+		evType = string(obs.EventTaskCompleted)
+	}
+
+	outcome := collectTaskOutcome(taskID, taskDesc, evType, result)
+	summary := outcome.summary()
+
+	text := prompt
+	if summary != "" {
+		text += "\n\n" + summary
+	}
+
+	reason := fmt.Sprintf("cron:%s:%s", scheduleID, taskID)
+
+	seed := wakeSeed{
+		digest:    wakeArtifactDigest(outcome),
+		fallback:  wakeFallbackReport(outcome),
+		declared:  outcome.Declared,
+		contracts: outcome.Contracts,
+		figures:   headlineFigures(outcome.WorkspaceRoot, outcome.Declared, defaultMinSigDigits),
+	}
+
+	switch h.startFollowUpTurnWithTriggerSeed(sessionID, taskID, reason, text, seed) {
+	case followUpStarted:
+		return sessionID, nil
+	case followUpBusy:
+		// A brand-new session should not be busy, but handle it anyway.
+		h.enqueueWake(sessionID, pendingWakeEntry{
+			taskID:    taskID,
+			reason:    reason,
+			text:      text,
+			digest:    seed.digest,
+			fallback:  seed.fallback,
+			declared:  seed.declared,
+			figures:   seed.figures,
+			contracts: seed.contracts,
+		})
+		return sessionID, core.ErrSessionBusy
+	case followUpSuppressed:
+		return sessionID, nil
+	default:
+		return sessionID, core.ErrSessionUnavailable
 	}
 }

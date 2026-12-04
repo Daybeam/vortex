@@ -383,3 +383,383 @@ func TestApplySemanticPruning_LowDensityDropped(t *testing.T) {
 		t.Error("tail lost")
 	}
 }
+
+// --- Integration / Boundary tests (audit M5) ---
+
+func TestSqueeze_LevelNone_ReturnsOriginal(t *testing.T) {
+	reg := &config.Registry{Providers: make(map[string]*config.ProviderConfig)}
+	cm := NewContextManager(reg)
+	provider := &MockProvider{name: "test"}
+
+	req := &schemas.CompleteRequest{
+		System: "System prompt",
+		User:   "User prompt",
+	}
+	squeezedReq, result, err := cm.Squeeze(context.Background(), provider, req, LevelNone)
+	if err != nil {
+		t.Fatalf("Squeeze failed: %v", err)
+	}
+	if squeezedReq != req {
+		t.Error("expected original request returned for LevelNone")
+	}
+	if result.Decision != LevelNone {
+		t.Errorf("expected LevelNone, got %v", result.Decision)
+	}
+	if result.CompressionRatio != 1.0 {
+		t.Errorf("expected ratio 1.0, got %f", result.CompressionRatio)
+	}
+}
+
+func TestAudit_HardLimitBreachFork(t *testing.T) {
+	reg := &config.Registry{
+		Providers: map[string]*config.ProviderConfig{
+			"p1": {Provider: "test", MaxContextWindow: 100, EffectiveContextWindow: 80, TokenLimit: 50},
+		},
+	}
+	cm := NewContextManager(reg)
+	provider := &MockProvider{name: "test"}
+
+	req := &schemas.CompleteRequest{
+		System: strings.Repeat("x", 400), // 100 tokens by MockProvider heuristic
+		User:   strings.Repeat("y", 400), // 100 tokens
+	}
+	res, err := cm.Audit(context.Background(), provider, req)
+	if err != nil {
+		t.Fatalf("Audit failed: %v", err)
+	}
+	if res.Decision != LevelCritical {
+		t.Errorf("expected LevelCritical, got %v (action: %s)", res.Decision, res.ActionTaken)
+	}
+	if res.ActionTaken != "HARD_LIMIT_BREACH_FORK" {
+		t.Errorf("expected HARD_LIMIT_BREACH_FORK, got %s", res.ActionTaken)
+	}
+}
+
+func TestAudit_ForceFork(t *testing.T) {
+	reg := &config.Registry{
+		Providers: map[string]*config.ProviderConfig{
+			"p1": {Provider: "test", MaxContextWindow: 100, EffectiveContextWindow: 80, TokenLimit: 0},
+		},
+	}
+	cm := NewContextManager(reg)
+	provider := &MockProvider{name: "test"}
+
+	// totalTokens > effectiveMaxCtx but < tokenLimit (which defaults to effectiveMaxCtx)
+	// With MaxContextWindow=100, ReserveTokens defaults to 4096 which exceeds maxCtx,
+	// so reserve is skipped and effectiveMaxCtx = 100.
+	// Need totalTokens > 100 but tokenLimit defaults to effectiveMaxCtx=100 too,
+	// so this will be HARD_LIMIT_BREACH_FORK. To get FORCE_FORK we need
+	// totalTokens > effectiveMaxCtx but <= tokenLimit. Set TokenLimit high.
+	reg.Providers["p1"].TokenLimit = 500
+
+	req := &schemas.CompleteRequest{
+		System: strings.Repeat("x", 400), // 100 tokens
+		User:   strings.Repeat("y", 400), // 100 tokens
+	}
+	res, err := cm.Audit(context.Background(), provider, req)
+	if err != nil {
+		t.Fatalf("Audit failed: %v", err)
+	}
+	if res.Decision != LevelCritical {
+		t.Errorf("expected LevelCritical, got %v (action: %s)", res.Decision, res.ActionTaken)
+	}
+	if res.ActionTaken != "FORCE_FORK" {
+		t.Errorf("expected FORCE_FORK, got %s", res.ActionTaken)
+	}
+}
+
+func TestAudit_ProtectedZoneOverrunFork(t *testing.T) {
+	reg := &config.Registry{
+		Providers: map[string]*config.ProviderConfig{
+			"p1": {Provider: "test", MaxContextWindow: 100, EffectiveContextWindow: 80, TokenLimit: 500},
+		},
+	}
+	cm := NewContextManager(reg)
+	provider := &MockProvider{name: "test"}
+
+	// Protected zone > 75% of maxCtx (100) → need > 75 tokens in protected
+	// 76 tokens = 304 chars
+	protectedText := strings.Repeat("p", 304) // 76 tokens
+
+	req := &schemas.CompleteRequest{
+		ProtectedSystemBlocks: []schemas.ContentBlock{{Type: "text", Text: protectedText}},
+		User:                   "short",
+	}
+	res, err := cm.Audit(context.Background(), provider, req)
+	if err != nil {
+		t.Fatalf("Audit failed: %v", err)
+	}
+	if res.Decision != LevelCritical {
+		t.Errorf("expected LevelCritical, got %v (action: %s)", res.Decision, res.ActionTaken)
+	}
+	if res.ActionTaken != "PROTECTED_ZONE_OVERRUN_FORK" {
+		t.Errorf("expected PROTECTED_ZONE_OVERRUN_FORK, got %s", res.ActionTaken)
+	}
+}
+
+func TestAudit_LevelAggressive_SemanticPruning(t *testing.T) {
+	reg := &config.Registry{
+		Providers: map[string]*config.ProviderConfig{
+			"p1": {Provider: "test", MaxContextWindow: 1000, EffectiveContextWindow: 200, TokenLimit: 1500},
+		},
+	}
+	cm := NewContextManager(reg)
+	provider := &MockProvider{name: "test"}
+
+	// Volatile tokens > compressibleBudget (effCtx - uncompressible - reserve)
+	// effCtx=200, uncompressible=0 (no protected), reserve skipped (4096 > 1000)
+	// compressibleBudget = 200 - 0 - 0 = 200
+	// Need volatile > 200 tokens = 800 chars
+	req := &schemas.CompleteRequest{
+		System: "short",
+		User:   strings.Repeat("u", 1000), // 250 tokens
+	}
+	res, err := cm.Audit(context.Background(), provider, req)
+	if err != nil {
+		t.Fatalf("Audit failed: %v", err)
+	}
+	if res.Decision != LevelAggressive {
+		t.Errorf("expected LevelAggressive, got %v (action: %s)", res.Decision, res.ActionTaken)
+	}
+	if res.ActionTaken != "SEMANTIC_PRUNING" {
+		t.Errorf("expected SEMANTIC_PRUNING, got %s", res.ActionTaken)
+	}
+}
+
+func TestAudit_LevelLight_StructuralDedup(t *testing.T) {
+	reg := &config.Registry{
+		Providers: map[string]*config.ProviderConfig{
+			"p1": {Provider: "test", MaxContextWindow: 1000, EffectiveContextWindow: 400, TokenLimit: 1500},
+		},
+	}
+	cm := NewContextManager(reg)
+	provider := &MockProvider{name: "test"}
+
+	// compressibleBudget = 400 - 0 - 0 = 400
+	// Need volatile > 200 (budget/2) but <= 400
+	// 300 tokens = 1200 chars
+	req := &schemas.CompleteRequest{
+		System: "short",
+		User:   strings.Repeat("u", 1200), // 300 tokens
+	}
+	res, err := cm.Audit(context.Background(), provider, req)
+	if err != nil {
+		t.Fatalf("Audit failed: %v", err)
+	}
+	if res.Decision != LevelLight {
+		t.Errorf("expected LevelLight, got %v (action: %s)", res.Decision, res.ActionTaken)
+	}
+	if res.ActionTaken != "STRUCTURAL_DEDUP" {
+		t.Errorf("expected STRUCTURAL_DEDUP, got %s", res.ActionTaken)
+	}
+}
+
+func TestAudit_ProviderNotInRegistry(t *testing.T) {
+	reg := &config.Registry{Providers: make(map[string]*config.ProviderConfig)}
+	cm := NewContextManager(reg)
+	provider := &MockProvider{name: "nonexistent"}
+
+	req := &schemas.CompleteRequest{
+		System: "test",
+		User:   "test",
+	}
+	res, err := cm.Audit(context.Background(), provider, req)
+	if err != nil {
+		t.Fatalf("Audit failed: %v", err)
+	}
+	if res.Decision != LevelNone {
+		t.Errorf("expected LevelNone when provider not in registry, got %v", res.Decision)
+	}
+}
+
+func TestSqueeze_ProtectedBlocksPreserved(t *testing.T) {
+	reg := &config.Registry{Providers: make(map[string]*config.ProviderConfig)}
+	cm := NewContextManager(reg)
+	provider := &MockProvider{name: "test"}
+
+	protectedText := "PROTECTED: Critical SOP rules that must survive."
+	req := &schemas.CompleteRequest{
+		ProtectedSystemBlocks: []schemas.ContentBlock{{Type: "text", Text: protectedText}},
+		System:                 "Volatile system content",
+		User:                   "Volatile user content with some noise Progress: 50%",
+	}
+	squeezedReq, _, err := cm.Squeeze(context.Background(), provider, req, LevelLight)
+	if err != nil {
+		t.Fatalf("Squeeze failed: %v", err)
+	}
+	// Protected blocks should be carried through unchanged
+	if len(squeezedReq.ProtectedSystemBlocks) != 1 {
+		t.Fatalf("expected 1 protected system block, got %d", len(squeezedReq.ProtectedSystemBlocks))
+	}
+	if squeezedReq.ProtectedSystemBlocks[0].Text != protectedText {
+		t.Error("protected system block text was modified")
+	}
+	// Protected content should appear in the flat System string
+	if !strings.Contains(squeezedReq.System, protectedText) {
+		t.Error("protected text not found in flat System string")
+	}
+}
+
+func TestSqueeze_LevelAggressive_AnchorVerification(t *testing.T) {
+	reg := &config.Registry{Providers: make(map[string]*config.ProviderConfig)}
+	cm := NewContextManager(reg)
+	provider := &MockProvider{name: "test"}
+
+	// Include an anchor ("Goal:") in the original text
+	req := &schemas.CompleteRequest{
+		System: "Goal: Analyze NVDA",
+		User:   "Processing data... Progress: 10%\nFinal Result: NVDA is Bullish",
+	}
+	squeezedReq, result, err := cm.Squeeze(context.Background(), provider, req, LevelAggressive)
+	if err != nil {
+		t.Fatalf("Squeeze failed: %v", err)
+	}
+	// Should not trigger ANCHOR_LOSS_FORCE_FORK since "Goal:" is preserved
+	if result.ActionTaken != "" && strings.HasPrefix(result.ActionTaken, "ANCHOR_LOSS") {
+		t.Errorf("unexpected anchor loss: %s", result.ActionTaken)
+	}
+	// Goal anchor should survive
+	if !strings.Contains(squeezedReq.System, "Goal:") {
+		t.Error("anchor 'Goal:' lost during aggressive compression")
+	}
+}
+
+func TestVerifyAnchors_DetectsLoss(t *testing.T) {
+	reg := &config.Registry{Providers: make(map[string]*config.ProviderConfig)}
+	cm := NewContextManager(reg)
+
+	original := "Goal: Analyze NVDA\nDecisionID: abc-123\nSome other content"
+	compressed := "Some other content" // Both anchors removed
+
+	faithful, lost := cm.VerifyAnchors(original, compressed)
+	if faithful {
+		t.Error("expected anchors to be detected as lost")
+	}
+	if lost == "" {
+		t.Error("expected non-empty lost anchor name")
+	}
+}
+
+func TestVerifyAnchors_AllPreserved(t *testing.T) {
+	reg := &config.Registry{Providers: make(map[string]*config.ProviderConfig)}
+	cm := NewContextManager(reg)
+
+	original := "Goal: Analyze NVDA\nDecisionID: abc-123"
+	compressed := "Goal: Analyze NVDA\nDecisionID: abc-123"
+
+	faithful, lost := cm.VerifyAnchors(original, compressed)
+	if !faithful {
+		t.Errorf("expected anchors preserved, but lost: %s", lost)
+	}
+}
+
+func TestAudit_CompressionHint_Terse(t *testing.T) {
+	reg := &config.Registry{
+		Providers: map[string]*config.ProviderConfig{
+			"p1": {Provider: "test", MaxContextWindow: 1000, EffectiveContextWindow: 400, TokenLimit: 1500},
+		},
+	}
+	cm := NewContextManager(reg)
+	provider := &MockProvider{name: "test"}
+
+	// With "terse" hint, effCtx is halved: 400/2 = 200
+	// compressibleBudget = 200 - 0 - 0 = 200
+	// compressibleBudget/2 = 100
+	// Need volatile > 100 but <= 200 for LevelLight
+	// 150 tokens = 600 chars
+	req := &schemas.CompleteRequest{
+		System:           "short",
+		User:             strings.Repeat("u", 600), // 150 tokens
+		CompressionHint:  "terse",
+	}
+	res, err := cm.Audit(context.Background(), provider, req)
+	if err != nil {
+		t.Fatalf("Audit failed: %v", err)
+	}
+	// With terse, 150 tokens > 100 (budget/2) → LevelLight
+	// Without terse, 150 tokens < 200 (budget/2=200) → LevelNone
+	if res.Decision != LevelLight {
+		t.Errorf("expected LevelLight with terse hint, got %v (action: %s)", res.Decision, res.ActionTaken)
+	}
+}
+
+func TestAudit_CompressionHint_Verbose(t *testing.T) {
+	reg := &config.Registry{
+		Providers: map[string]*config.ProviderConfig{
+			"p1": {Provider: "test", MaxContextWindow: 1000, EffectiveContextWindow: 400, TokenLimit: 1500},
+		},
+	}
+	cm := NewContextManager(reg)
+	provider := &MockProvider{name: "test"}
+
+	// With "verbose" hint, effCtx is scaled by 3/2: 400*3/2 = 600
+	// compressibleBudget = 600 - 0 - 0 = 600
+	// compressibleBudget/2 = 300
+	// 250 tokens would be LevelLight without verbose (250 > 200=budget/2)
+	// but with verbose, 250 < 300 (budget/2) → LevelNone
+	req := &schemas.CompleteRequest{
+		System:           "short",
+		User:             strings.Repeat("u", 1000), // 250 tokens
+		CompressionHint:  "verbose",
+	}
+	res, err := cm.Audit(context.Background(), provider, req)
+	if err != nil {
+		t.Fatalf("Audit failed: %v", err)
+	}
+	if res.Decision != LevelNone {
+		t.Errorf("expected LevelNone with verbose hint for 250 tokens, got %v (action: %s)", res.Decision, res.ActionTaken)
+	}
+}
+
+func TestAudit_OutputBudgetPressure(t *testing.T) {
+	reg := &config.Registry{
+		Providers: map[string]*config.ProviderConfig{
+			"p1": {Provider: "test", MaxContextWindow: 1000, EffectiveContextWindow: 800, TokenLimit: 1500},
+		},
+	}
+	cm := NewContextManager(reg)
+	provider := &MockProvider{name: "test"}
+
+	// totalTokens <= maxCtx (1000), but totalTokens > effectiveMaxCtx - maxTokens
+	// effectiveMaxCtx = 1000 (reserve skipped since 4096 > 1000)
+	// maxTokens = 300, inputCap = 1000 - 300 = 700
+	// Need totalTokens > 700 but <= 1000, with volatile > 0
+	// 800 tokens = 3200 chars
+	req := &schemas.CompleteRequest{
+		System:    "short",
+		User:      strings.Repeat("u", 3200), // 800 tokens
+		MaxTokens: 300,
+	}
+	res, err := cm.Audit(context.Background(), provider, req)
+	if err != nil {
+		t.Fatalf("Audit failed: %v", err)
+	}
+	if res.Decision != LevelAggressive {
+		t.Errorf("expected LevelAggressive (OUTPUT_BUDGET_PRESSURE), got %v (action: %s)", res.Decision, res.ActionTaken)
+	}
+	if res.ActionTaken != "OUTPUT_BUDGET_PRESSURE" {
+		t.Errorf("expected OUTPUT_BUDGET_PRESSURE, got %s", res.ActionTaken)
+	}
+}
+
+func TestAudit_EmptyRequest(t *testing.T) {
+	reg := &config.Registry{
+		Providers: map[string]*config.ProviderConfig{
+			"p1": {Provider: "test", MaxContextWindow: 1000, EffectiveContextWindow: 500, TokenLimit: 1200},
+		},
+	}
+	cm := NewContextManager(reg)
+	provider := &MockProvider{name: "test"}
+
+	req := &schemas.CompleteRequest{}
+	res, err := cm.Audit(context.Background(), provider, req)
+	if err != nil {
+		t.Fatalf("Audit failed: %v", err)
+	}
+	if res.Decision != LevelNone {
+		t.Errorf("expected LevelNone for empty request, got %v", res.Decision)
+	}
+	if res.ActionTaken != "PASS" {
+		t.Errorf("expected PASS, got %s", res.ActionTaken)
+	}
+}

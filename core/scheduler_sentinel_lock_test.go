@@ -4,6 +4,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/daybeam/vortex/core/cost"
 	"github.com/daybeam/vortex/schemas"
 )
 
@@ -13,7 +14,7 @@ import (
 // graph.TokensUsed/TokenBudget/Steps were read without RLock, causing a
 // data race with concurrent DeductBudget writes from parallel step goroutines.
 func TestBudgetSentinelConcurrentRead(t *testing.T) {
-	sentinel := NewBudgetSentinel()
+	sentinel := cost.NewBudgetSentinel()
 
 	// Simulate the fixed pattern: snapshot under RLock, use outside lock.
 	// We test that Observe produces correct tiers and doesn't panic when
@@ -53,7 +54,7 @@ func TestBudgetSentinelConcurrentRead(t *testing.T) {
 // M4 fix: values read under RLock are used consistently outside the lock,
 // preventing torn reads of graph.TokensUsed/TokenBudget.
 func TestBudgetSentinelSnapshotPattern(t *testing.T) {
-	sentinel := NewBudgetSentinel()
+	sentinel := cost.NewBudgetSentinel()
 
 	graph := &schemas.TaskGraph{
 		TaskID:      "task-snapshot",

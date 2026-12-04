@@ -87,9 +87,12 @@ func acpMockServerMain() {
 					"task_id": "mock-task-1",
 					"report":  "streaming task completed",
 				})
-			case "hang":
-				// never send completion — test will use context timeout
-				time.Sleep(3 * time.Second)
+		case "hang":
+			// never send completion — test will use context timeout
+			// Audit 2026-12-02: reduced from 3s to 1s. The test's context
+			// timeout is 500ms, so 1s is more than sufficient to ensure
+			// the mock never completes before the context expires.
+			time.Sleep(1 * time.Second)
 			case "flood":
 				// R-28-1 regression: flood 200 notifications without
 				// completion. The client's short context expires long

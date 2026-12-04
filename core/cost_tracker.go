@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/daybeam/vortex/core/cost"
 	_ "modernc.org/sqlite"
 )
 
@@ -163,6 +164,6 @@ func (ct *CostTracker) Close() {
 
 // SetCostTracker wires a CostTracker into the scheduler for per-call token spend logging.
 // Call once after NewDirectedEngine; nil-safe (passing nil disables tracking).
-func (s *DirectedEngine) SetCostTracker(ct *CostTracker) {
+func (s *DirectedEngine) SetCostTracker(ct *cost.CostTracker) {
 	s.costTracker = ct
 }

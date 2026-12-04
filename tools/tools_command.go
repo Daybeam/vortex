@@ -16,6 +16,7 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/daybeam/vortex/core"
+	"github.com/daybeam/vortex/core/redact"
 	"github.com/daybeam/vortex/core/obs"
 	"github.com/daybeam/vortex/core/skeleton"
 )
@@ -401,11 +402,30 @@ func registerGetCommandResult(s *server.MCPServer, app *App) {
 // RedactEgress runs BEFORE SummarizeOutput so a truncated tail can never
 // retain a partial secret. Toggled by VORTEX_DISABLE_EGRESS_REDACTION.
 func redactAndGateOutput(stdout, stderr []byte, cmdName string) ([]byte, []byte) {
-	ro := core.RedactEgress(string(stdout))
-	re := core.RedactEgress(string(stderr))
+	ro := redact.RedactEgress(string(stdout))
+	re := redact.RedactEgress(string(stderr))
 	gatedOut := []byte(skeleton.SummarizeOutput([]byte(ro), cmdName))
 	gatedErr := []byte(skeleton.SummarizeOutput([]byte(re), cmdName))
 	return gatedOut, gatedErr
+}
+
+// jsonOKGated marshals v to JSON, then applies the same RedactEgress →
+// SummarizeOutput pipeline used by redactAndGateOutput. Used for
+// orchestrator_invoke results so subsystem action output is bounded and
+// secret-stripped before entering the LLM context window.
+//
+// H5 (EMBEDDED_TIER_MEMORY_HARDENING_DESIGN.md §6): invoke results had no
+// unified cap and bypassed RedactEgress. This function reuses the existing
+// output gateway discipline — same order invariant (truncate tail never
+// retains a partial secret), same SummarizeOutput threshold.
+func jsonOKGated(v any, hint string) (*mcp.CallToolResult, error) {
+	data, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return mcp.NewToolResultError(err.Error()), nil
+	}
+	redacted := redact.RedactEgress(string(data))
+	gated := skeleton.SummarizeOutput([]byte(redacted), hint)
+	return mcp.NewToolResultText(gated), nil
 }
 
 // parseRunCommandArgs parses the "args" parameter for orchestrator_run_command.

@@ -35,6 +35,9 @@ func (m *mockTaskRegistryForTraversal) LoadTask(ctx context.Context, taskID stri
 func (m *mockTaskRegistryForTraversal) ListTasks(ctx context.Context, limit int) ([]store.TaskRow, error) {
 	return nil, nil
 }
+func (m *mockTaskRegistryForTraversal) ListTasksAfter(ctx context.Context, afterUpdatedAt, afterTaskID string, limit int) ([]store.TaskRow, error) {
+	return nil, nil
+}
 
 // TestSH3_StepResultHandler_RejectsPathTraversal is a regression test for
 // audit S-H3: StepResultHandler must skip output file paths containing ".."

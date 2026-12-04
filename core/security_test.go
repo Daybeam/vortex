@@ -3,6 +3,8 @@ package core
 import (
 	"strings"
 	"testing"
+
+	"github.com/daybeam/vortex/core/redact"
 )
 
 func TestScrubSecrets(t *testing.T) {
@@ -17,7 +19,7 @@ func TestScrubSecrets(t *testing.T) {
 	}
 
 	for _, tc := range tests {
-		got := ScrubSecrets(tc.input)
+		got := redact.ScrubSecrets(tc.input)
 		// T-H09 fix: previously the assertion was relaxed — it skipped when
 		// tc.input == tc.expected, meaning a secret that ScrubSecrets failed
 		// to redact would pass if the input happened to equal the expected.

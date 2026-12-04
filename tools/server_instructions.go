@@ -66,7 +66,7 @@ Task lifecycle (stable contract):
 // stop calling tools altogether and fabricate a "done" answer instead --
 // this is believed to be a significant contributor to the low tool-
 // utilization / premature-completion behavior observed with public clients.
-const ServerInstructionsPublic = `orchestrator_mcp delegates multi-step, tool-using work to a supervised sub-agent. You are connected via the public tier: only orchestrator_submit_task, orchestrator_wait_task, orchestrator_get_task_status, orchestrator_discover, orchestrator_context_search, orchestrator_get_logs, and orchestrator_submit_decision are available.
+const ServerInstructionsPublic = `orchestrator_mcp delegates multi-step, tool-using work to a supervised sub-agent. You are connected via the public tier: only orchestrator_submit_task, orchestrator_wait_task, orchestrator_get_task_status, orchestrator_tasks_list, orchestrator_put_file, orchestrator_discover, orchestrator_context_search, orchestrator_get_logs, orchestrator_submit_decision, orchestrator_skills_list, and orchestrator_skills_get are available.
 
 Core Philosophy: "Professional Roles for Professional Tasks"
 Use Orchestrator to prevent your system prompt from being cluttered with diverse domain knowledge. Delegating to specialized roles (software dev, research, etc.) keeps your context efficient and focused.

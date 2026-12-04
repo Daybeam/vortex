@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/daybeam/vortex/config"
+	"github.com/daybeam/vortex/core/sop"
 	"github.com/daybeam/vortex/schemas"
 )
 
@@ -278,7 +279,7 @@ func (r *IntentRouter) Route(ctx context.Context, reg *config.Registry, userInpu
 				fmt.Fprintf(os.Stderr, "[intent-router] goroutine panic: %v\n%s", r, debug.Stack())
 			}
 		}()
-		candidates := MatchSOPCandidates(reg, userInput, maxResults)
+		candidates := sop.MatchSOPCandidates(reg, userInput, maxResults)
 		if len(candidates) == 0 {
 			keywordChan <- raceResult{err: errors.New("no keyword matches")}
 			return

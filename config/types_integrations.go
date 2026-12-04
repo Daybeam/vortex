@@ -92,6 +92,10 @@ type Config struct {
 	// See docs/completed/2026-10-26/STEP_PLAN_MODE_DESIGN.md §9.
 	StepPlan StepPlanConfig `json:"step_plan,omitempty"`
 	ACP      ACPConfig      `json:"acp,omitempty"`
+
+	VisionCompression VisionCompressionConfig `json:"vision_compression,omitempty"`
+	VisionFallback   VisionFallbackConfig     `json:"vision_fallback,omitempty"`
+	GroupBehavior    map[string]map[string]GroupBehaviorConfig `json:"group_behavior,omitempty"`
 }
 
 type ACPConfig struct {
