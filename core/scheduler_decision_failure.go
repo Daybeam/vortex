@@ -54,6 +54,11 @@ func (s *DirectedEngine) emitConfirmationDecision(graph *schemas.TaskGraph, step
 			"reversible": cc.Reversible,
 			"effects":    cc.Effects,
 			"arguments":  cc.Arguments,
+			// preview must survive this hop: the gate runs the dry-run
+			// (maybeRunPreview) before Check returns, and ApprovalCard renders
+			// its result. Omitting it here silently drops the before/after diff
+			// the operator needs to judge the call.
+			"preview": cc.Preview,
 		},
 	}
 	s.addDecision(graph, step, schemas.DecisionHumanApprovalRequired, ctx, []string{"approve", "reject"})

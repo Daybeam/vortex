@@ -38,9 +38,8 @@ import (
 //	  (core/scheduler_planner.go:67), no tool_definitions. The caller answers with
 //	  {"steps":[...]} through the same fulfill call, which branches on this kind and
 //	  routes the payload to ParsePlanDAG + graph surgery instead of writing an output
-//	  (core/scheduler_status.go:392). Register O52: no host-facing text says the
-//	  three payloads differ, and the pinned consumer rule in
-//	  delegation_contract_test.go returns false for this kind.
+//	  (core/scheduler_status.go:392). The host-facing tool description names this
+//	  payload shape alongside the external_subagent and dag_surgery contracts.
 const (
 	DelegationKindExternalSubagent = "external_subagent"
 	DelegationKindDAGSurgery       = "dag_surgery"
@@ -78,12 +77,11 @@ func (s *DirectedEngine) maybeBlock(graph *schemas.TaskGraph, step *schemas.Step
 		s.Mu.Unlock()
 		return
 	}
-	// Block any dependents — iterate graph.Steps under Lock (MutateGraphTopology can add entries)
-	for _, other := range graph.Steps {
-		for _, dep := range other.DependsOn {
-			if dep == step.ID && other.Status == schemas.StepPending {
-				other.Status = schemas.StepBlocked // audit C-9
-			}
+	// Block any dependents — use PendingDependentsOf for reverse lookup
+	// (audit 2026-12-09: was O(n×m) inline scan, now centralized method).
+	for _, depID := range graph.PendingDependentsOf(step.ID) {
+		if other, ok := graph.Steps[depID]; ok && other.Status == schemas.StepPending {
+			other.Status = schemas.StepBlocked // audit C-9
 		}
 	}
 	s.Mu.Unlock() // release before addDecision which takes its own Lock
@@ -186,6 +184,16 @@ func (s *DirectedEngine) addDecision(
 		Created: time.Now(),
 	}
 
+	// Infer Kind from context: if response_schema is present, this is a
+	// structured-input (form) decision; otherwise default to choice.
+	// See docs/plan/mcp-interaction-boundary-revision.md §6 v1.3.
+	if rs, ok := ctx["response_schema"].(map[string]any); ok {
+		dec.Kind = schemas.DecisionKindForm
+		dec.ResponseSchema = rs
+	} else {
+		dec.Kind = schemas.DecisionKindChoice
+	}
+
 	// #15: Audit hash chain — record decision creation (tamper-evident).
 	if s.auditLogger != nil {
 		s.auditLogger.Log("addDecision", graph.TaskID, step.ID, dec.ID, string(dtype), "", options)
@@ -236,15 +244,24 @@ func (s *DirectedEngine) addDecision(
 
 	s.publishDecisionEvent(graph, step, dec, dtype, ctx, options)
 
+	// E5 fix (2026-10-02): NonInteractive auto-resolution. The full strategy
+	// and risk-tier rationale lives on maybeAutoResolveNonInteractive, which
+	// this call defers to.
 	s.maybeAutoResolveNonInteractive(graph, step, dec, dtype, ctx, options)
 }
 
+// publishDecisionEvent emits the DecisionRequired log + event with the D7
+// prompt/workspace payload and confirmation descriptor. Extracted from
+// addDecision for size ratchet compliance.
 func (s *DirectedEngine) publishDecisionEvent(graph *schemas.TaskGraph, step *schemas.Step, dec *schemas.Decision, dtype schemas.DecisionType, ctx map[string]any, options []string) {
 	s.logger.Log(obs.EventDecisionRequired, graph.TaskID, step.ID, map[string]any{
 		"decision_id": dec.ID,
 		"type":        dtype,
 		"options":     options,
 	})
+	// D7 fix (DELEGATION_HANDOVER_REDESIGN.md §4.7): include prompt (truncated
+	// to 8KB) and workspace in the event payload so webhook receivers know
+	// WHAT to execute, not just THAT a decision exists.
 	eventPayload := map[string]any{
 		"decision_id": dec.ID,
 		"type":        string(dtype),
@@ -252,11 +269,19 @@ func (s *DirectedEngine) publishDecisionEvent(graph *schemas.TaskGraph, step *sc
 	}
 	if prompt, ok := ctx["prompt"]; ok {
 		if promptMap, ok := prompt.(map[string]any); ok {
+			// D7 §10.2: truncate field values before marshaling, not marshaled
+			// bytes, to avoid severing UTF-8 or cutting mid-JSON.
 			eventPayload["prompt"] = truncatePromptForEvent(promptMap, 8192)
 			if ws, ok := promptMap["workspace"]; ok {
 				eventPayload["workspace"] = ws
 			}
 		}
+	}
+	// Confirmation gate: include the confirmation descriptor in the event
+	// payload so the frontend can render an ApprovalCard. See
+	// docs/plan/mcp-confirmation-ui-design.md §3 L0.
+	if conf, ok := ctx["confirmation"]; ok {
+		eventPayload["confirmation"] = conf
 	}
 	s.publishEvent(graph.TaskID, step.ID, obs.EventDecisionRequired, eventPayload)
 }
@@ -280,7 +305,7 @@ func (s *DirectedEngine) publishDecisionEvent(graph *schemas.TaskGraph, step *sc
 //   - Non-critical → 30s rate limit per step; if same step had a decision
 //     within 30s, skip auto-resolution (let maxTurns exhaust naturally).
 //
-// See docs/plan/STEP_PLAN_MODE_DESIGN.md §13.3.
+// See docs/completed/2026-10-26/STEP_PLAN_MODE_DESIGN.md §13.3.
 func (s *DirectedEngine) maybeAutoResolveNonInteractive(graph *schemas.TaskGraph, step *schemas.Step, dec *schemas.Decision, dtype schemas.DecisionType, ctx map[string]any, options []string) {
 	if s.registry == nil || !s.registry.System.NonInteractive {
 		return
@@ -364,23 +389,38 @@ func (s *DirectedEngine) maybeAutoResolveNonInteractive(graph *schemas.TaskGraph
 		default:
 			return // semaphore full; skip this resolution attempt
 		}
-		choice := s.resolveNonInteractiveDecision(deciderRole, taskID, decID, step.ID, dtype, ctx, options, deciderSubmitterIsAdmin, deciderOwnerID)
+		choice, payload := s.resolveNonInteractiveDecision(deciderRole, taskID, decID, step.ID, dtype, ctx, options, deciderSubmitterIsAdmin, deciderOwnerID, dec.Kind, dec.ResponseSchema)
 		if choice == "" {
 			return // must not auto-resolve (e.g. human_approval_required)
 		}
-		if err := s.SubmitDecision(taskID, decID, choice); err != nil {
-			s.logger.Log(obs.EventDecisionAutoResolved, taskID, step.ID, map[string]any{
-				"decision_id":        decID,
-				"auto_resolve_error": err.Error(),
-			})
+		if payload != "" {
+			if err := s.SubmitDecisionWithPayload(taskID, decID, choice, payload); err != nil {
+				s.logger.Log(obs.EventDecisionAutoResolved, taskID, step.ID, map[string]any{
+					"decision_id":        decID,
+					"auto_resolve_error": err.Error(),
+				})
+			}
+		} else {
+			if err := s.SubmitDecision(taskID, decID, choice); err != nil {
+				s.logger.Log(obs.EventDecisionAutoResolved, taskID, step.ID, map[string]any{
+					"decision_id":        decID,
+					"auto_resolve_error": err.Error(),
+				})
+			}
 		}
 	})
 }
 
 // resolveNonInteractiveDecision picks a choice for a blocked decision in
-// unattended mode. If deciderRole is non-empty, it spawns that role to
-// evaluate the decision and choose; on any failure it falls back to the
-// conservative default. Returns "" if the decision must not be auto-resolved.
+// unattended mode. Returns (choice, payload); choice="" means must not
+// auto-resolve. For kind=choice, payload is always "". For kind=form|
+// free_text|edit, payload carries the structured response.
+//
+// Kind dispatch (v1.3, docs/plan/mcp-interaction-boundary-revision.md §6):
+//   - kind=choice: System One → decider → conservative (byte-identical to pre-v1.3)
+//   - kind=form|free_text|edit: skip System One (it produces no free text),
+//     decider generates structured JSON per ResponseSchema, fail-fast on
+//     no decider / generation failure / schema violation.
 func (s *DirectedEngine) resolveNonInteractiveDecision(
 	deciderRole, taskID, decID, stepID string,
 	dtype schemas.DecisionType,
@@ -388,17 +428,66 @@ func (s *DirectedEngine) resolveNonInteractiveDecision(
 	options []string,
 	submitterIsAdmin bool,
 	ownerID string,
-) string {
+	kind schemas.DecisionKind,
+	responseSchema map[string]any,
+) (string, string) {
 	// human_approval_required: legal/compliance gate. Must not auto-resolve
 	// unless explicitly overridden via AllowHumanApprovalAutoResolve.
 	if dtype == schemas.DecisionHumanApprovalRequired &&
 		s.registry != nil && !s.registry.System.AllowHumanApprovalAutoResolve {
-		return "" // must wait for a human
+		return "", "" // must wait for a human
 	}
+
+	// Non-choice kinds: skip System One (Text:"" produces no free text),
+	// use decider with ResponseSchema, fail-fast if no decider.
+	if kind != schemas.DecisionKindChoice && kind != "" {
+		if deciderRole == "" || s.spawner == nil {
+			// Fail-fast: no decider configured for structured input.
+			// Fall back to conservative default (skip/abort) rather than
+			// silently hanging for 24h until stale timeout.
+			s.logger.Log(obs.EventDecisionAutoResolved, taskID, stepID, map[string]any{
+				"decision_id": decID,
+				"fallback":    "no_decider_for_structured_input",
+				"kind":        string(kind),
+			})
+			choice, ok := defaultNonInteractiveChoice(dtype, options)
+			if !ok {
+				return "", ""
+			}
+			if s.auditLogger != nil {
+				s.auditLogger.Log("autoResolve", taskID, stepID, decID, string(dtype), choice, options)
+			}
+			return choice, ""
+		}
+		observability.GetGlobalMetrics().Inc("orchestrator.decision_gate.calls", 1)
+		choice, payload, ok := s.spawnStructuredDecider(deciderRole, taskID, stepID, dtype, ctx, options, responseSchema, submitterIsAdmin, ownerID)
+		if !ok {
+			// Decider failed or schema violation — fail-fast to conservative.
+			s.logger.Log(obs.EventDecisionAutoResolved, taskID, stepID, map[string]any{
+				"decision_id": decID,
+				"fallback":    "structured_decider_failed",
+				"kind":        string(kind),
+			})
+			choice, ok := defaultNonInteractiveChoice(dtype, options)
+			if !ok {
+				return "", ""
+			}
+			if s.auditLogger != nil {
+				s.auditLogger.Log("autoResolve", taskID, stepID, decID, string(dtype), choice, options)
+			}
+			return choice, ""
+		}
+		if s.auditLogger != nil {
+			s.auditLogger.Log("autoResolve", taskID, stepID, decID, string(dtype), choice, options)
+		}
+		return choice, payload
+	}
+
+	// kind=choice (default): original strategy chain, byte-identical.
 	// System One strategy: fast probability-based pick (38.8ms vs 2-5s LLM).
 	if s.systemOneProvider != nil && s.systemOneCfg.EnableDecisionGate {
 		if choice, _, ok := s.askSystemOneForDecision(taskID, decID, stepID, dtype, ctx, options); ok {
-			return choice
+			return choice, ""
 		}
 		s.logger.Log(obs.EventDecisionAutoResolved, taskID, stepID, map[string]any{
 			"decision_id": decID,
@@ -409,7 +498,7 @@ func (s *DirectedEngine) resolveNonInteractiveDecision(
 	if deciderRole != "" && s.spawner != nil {
 		observability.GetGlobalMetrics().Inc("orchestrator.decision_gate.calls", 1)
 		if choice, ok := s.spawnDecider(deciderRole, taskID, stepID, dtype, ctx, options, submitterIsAdmin, ownerID); ok {
-			return choice
+			return choice, ""
 		}
 		// Decider failed or returned invalid choice — fall through to conservative.
 		s.logger.Log(obs.EventDecisionAutoResolved, taskID, stepID, map[string]any{
@@ -420,13 +509,13 @@ func (s *DirectedEngine) resolveNonInteractiveDecision(
 	// Conservative strategy: hardcoded safe defaults.
 	choice, ok := defaultNonInteractiveChoice(dtype, options)
 	if !ok {
-		return ""
+		return "", ""
 	}
 	// #15: Audit hash chain — record auto-resolution (tamper-evident).
 	if s.auditLogger != nil {
 		s.auditLogger.Log("autoResolve", taskID, stepID, decID, string(dtype), choice, options)
 	}
-	return choice
+	return choice, ""
 }
 
 // spawnDecider asks the configured decider role to choose an option for a
@@ -496,6 +585,93 @@ Choose exactly ONE option from the list above. Respond with ONLY the option name
 	return "", false
 }
 
+// spawnStructuredDecider asks the decider role to produce a structured answer
+// for a non-choice decision (kind=form|free_text|edit). The decider receives
+// the ResponseSchema and must output JSON: {"choice":"<option>","response":{...}}.
+// Returns (choice, payload, true) on success, or ("", "", false) on any error.
+// See docs/plan/mcp-interaction-boundary-revision.md §6 v1.3.
+func (s *DirectedEngine) spawnStructuredDecider(
+	roleID, taskID, stepID string,
+	dtype schemas.DecisionType,
+	ctx map[string]any,
+	options []string,
+	responseSchema map[string]any,
+	submitterIsAdmin bool,
+	ownerID string,
+) (string, string, bool) {
+	schemaJSON, _ := json.Marshal(responseSchema)
+	prompt := fmt.Sprintf(`You are a decision arbiter. A workflow step has blocked and requires structured input.
+
+Decision type: %s
+Decision context: %v
+Available options: %s
+Response schema: %s
+
+Choose exactly ONE option from the list above and provide a response object that satisfies the schema.
+Output ONLY valid JSON in this exact format: {"choice":"<option_name>","response":{...}}
+Do not include any text outside the JSON object.`,
+		dtype, ctx, strings.Join(options, ", "), string(schemaJSON))
+
+	res, err := s.spawner.Spawn(s.lifecycleCtx, &SpawnRequest{
+		TaskID:      taskID,
+		StepID:      stepID + "_decider_struct",
+		RoleID:      roleID,
+		Task:        prompt,
+		RoutingMode: schemas.RoutingModeLegacy,
+		SubmitterIsAdmin: submitterIsAdmin,
+		OwnerID:          ownerID,
+	})
+	if err != nil || res == nil {
+		return "", "", false
+	}
+
+	raw := strings.TrimSpace(fmt.Sprintf("%v", res.Output.Result))
+	// Extract JSON from the response (the decider may wrap it in markdown).
+	raw = extractJSON(raw)
+	if raw == "" {
+		return "", "", false
+	}
+
+	var parsed struct {
+		Choice   string         `json:"choice"`
+		Response map[string]any `json:"response"`
+	}
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+		return "", "", false
+	}
+
+	// Validate choice is in options.
+	for _, opt := range options {
+		if opt == parsed.Choice {
+			payloadBytes, _ := json.Marshal(parsed.Response)
+			return opt, string(payloadBytes), true
+		}
+	}
+	return "", "", false
+}
+
+// extractJSON finds the first JSON object in s, handling markdown code fences
+// and leading/trailing prose. Returns the JSON substring or "" if none found.
+func extractJSON(s string) string {
+	// Strip markdown code fences.
+	s = strings.TrimSpace(s)
+	if strings.HasPrefix(s, "```") {
+		// Remove first line (```json or ```).
+		if idx := strings.Index(s, "\n"); idx >= 0 {
+			s = s[idx+1:]
+		}
+		s = strings.TrimSuffix(strings.TrimSpace(s), "```")
+		s = strings.TrimSpace(s)
+	}
+	// Find first { and last }.
+	start := strings.Index(s, "{")
+	end := strings.LastIndex(s, "}")
+	if start < 0 || end < 0 || end <= start {
+		return ""
+	}
+	return s[start : end+1]
+}
+
 // containsWord reports whether s contains word as a whole word (bounded by
 // non-word characters or string edges). Both inputs must be lowercased.
 // audit M2: replaces strings.Contains in the decider fuzzy fallback so option
@@ -529,10 +705,16 @@ func isWordChar(b byte) bool {
 }
 
 // askSystemOneForDecision uses the System One decision model to pick an option
-// for a blocked decision. Returns (choice, true) if the model picked a valid
-// option with sufficient confidence, or ("", false) on any error or low
-// confidence. The call has a 3s timeout — on timeout or error, the caller
-// falls back to the LLM decider or conservative defaults.
+// for a blocked decision. Returns (choice, confidence, true) if the model
+// picked a valid option with sufficient confidence, or ("", 0, false) on any
+// error or low confidence. The call has a 3s timeout — on timeout or error,
+// the caller falls back to the LLM decider or conservative defaults.
+//
+// Every outcome emits an EventDecisionAutoResolved trace event carrying the
+// numeric confidence and decision_id, so global_trajectory.jsonl can build a
+// reliability diagram (confidence vs downstream gold label — deterministic
+// verifier / human approval) to audit MinConfidence thresholds against the
+// real traffic distribution instead of trusting vendor-reported ECE.
 func (s *DirectedEngine) askSystemOneForDecision(
 	taskID, decID, stepID string,
 	dtype schemas.DecisionType,
@@ -601,6 +783,7 @@ func (s *DirectedEngine) askSystemOneForDecision(
 				return opt, confidence, true
 			}
 		}
+		// Model picked an option outside the offered set — treat as error-grade.
 		s.logger.LogWithConfidence(obs.EventDecisionAutoResolved, taskID, stepID, confidence, map[string]any{
 			"decision_id": decID,
 			"outcome":     "systemone_invalid_choice",
@@ -608,6 +791,7 @@ func (s *DirectedEngine) askSystemOneForDecision(
 		})
 		return "", confidence, false
 	}
+	// No q1 answer in ToolCalls.
 	s.logger.Log(obs.EventDecisionAutoResolved, taskID, stepID, map[string]any{
 		"decision_id": decID,
 		"outcome":     "systemone_no_answer",
@@ -749,7 +933,7 @@ func defaultNonInteractiveChoice(dtype schemas.DecisionType, options []string) (
 // (cost governance, dead-loop detection, etc.). It does NOT cancel the task —
 // it creates a human-in-the-loop decision. The user confirms or rejects.
 //
-// Design ref: docs/architecture/COST_GOVERNANCE_ACTIVE_ALERT_AND_CONTROL.md §3.3-3.4.
+// Design ref: docs/completed/2026-09-14/COST_GOVERNANCE_ACTIVE_ALERT_AND_CONTROL.md §3.3-3.4.
 // Main Agent has recommendation power; user has approval power.
 func (s *DirectedEngine) RequestAutonomousAbort(taskID, stepID string, failureClass FailureClass, reason string) {
 	s.Mu.RLock()
@@ -767,7 +951,7 @@ func (s *DirectedEngine) RequestAutonomousAbort(taskID, stepID string, failureCl
 	// P1-7 (2026-10-10): Path B — before aborting, attempt to re-plan with
 	// the task_planner role. If the planner produces a new plan, the abort
 	// decision includes it as a "replan" option.
-	// See docs/plan/CONTEXT_ARCHIVE_TOPIC_SEGMENTATION_DESIGN.md §3.2.
+	// See docs/completed/CONTEXT_ARCHIVE_TOPIC_SEGMENTATION_DESIGN.md §3.2.
 	replanResult := s.tryPlannerReplan(taskID, stepID, reason, graph.SubmitterIsAdmin, graph.OwnerID)
 
 	decisionCtx := map[string]any{
@@ -788,7 +972,7 @@ func (s *DirectedEngine) RequestAutonomousAbort(taskID, stepID string, failureCl
 // output (a markdown plan) or empty string if planning fails or is not configured.
 //
 // Path B (Planner Role): uses SearchAllStepSummaries to get full task history.
-// See docs/plan/CONTEXT_ARCHIVE_TOPIC_SEGMENTATION_DESIGN.md §3.2.
+// See docs/completed/CONTEXT_ARCHIVE_TOPIC_SEGMENTATION_DESIGN.md §3.2.
 func (s *DirectedEngine) tryPlannerReplan(taskID, stepID, reason string, submitterIsAdmin bool, ownerID string) string {
 	// Check if task_planner role exists in registry.
 	if s.registry == nil {
@@ -929,60 +1113,4 @@ Note: the problem step will be marked deprecated and replaced by the steps you e
 		return ""
 	}
 	return string(payload)
-}
-
-// truncatePromptForEvent truncates a prompt map's string values so the
-// marshaled JSON fits within maxBytes. Unlike cutting the marshaled JSON
-// string by bytes (which can sever UTF-8 multi-byte characters and produce
-// invalid JSON), this truncates individual string values at rune boundaries
-// BEFORE marshaling, guaranteeing valid UTF-8 and valid JSON.
-//
-// D7 truncation fix (DELEGATION_HANDOVER_REDESIGN.md §10.2).
-func truncatePromptForEvent(m map[string]any, maxBytes int) string {
-	// Fast path: if the full marshal fits, no truncation needed.
-	if b, err := json.Marshal(m); err == nil && len(b) <= maxBytes {
-		return string(b)
-	}
-	// Truncate string values at rune boundaries, progressively reducing
-	// the per-field limit until the marshaled result fits.
-	for maxFieldRunes := 4096; maxFieldRunes >= 64; maxFieldRunes /= 2 {
-		truncated := truncateMapStrings(m, maxFieldRunes)
-		if b, err := json.Marshal(truncated); err == nil && len(b) <= maxBytes {
-			return string(b)
-		}
-	}
-	// Fallback: marshal a minimal summary so receivers always get valid JSON.
-	summary := map[string]any{"_truncated": true}
-	for k := range m {
-		summary[k] = "(truncated)"
-	}
-	b, _ := json.Marshal(summary)
-	return string(b)
-}
-
-// truncateMapStrings recursively walks a map/slice/string value and truncates
-// all string values to maxRunes runes. Non-string scalars are passed through.
-func truncateMapStrings(v any, maxRunes int) any {
-	switch val := v.(type) {
-	case string:
-		r := []rune(val)
-		if len(r) <= maxRunes {
-			return val
-		}
-		return string(r[:maxRunes]) + "...(truncated)"
-	case map[string]any:
-		result := make(map[string]any, len(val))
-		for k, v2 := range val {
-			result[k] = truncateMapStrings(v2, maxRunes)
-		}
-		return result
-	case []any:
-		result := make([]any, len(val))
-		for i, v2 := range val {
-			result[i] = truncateMapStrings(v2, maxRunes)
-		}
-		return result
-	default:
-		return v
-	}
 }
