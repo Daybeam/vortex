@@ -292,6 +292,7 @@ func (re *ReflectionEngine) ReflectOnTask(lifecycleCtx context.Context, graph *s
 		defer gcancel()
 		re.ScanForHybridMerge(gctx)
 		re.ScanAndPromoteCompoundSkills(gctx)
+		re.expStore.ScanForTermMerge()
 		re.expStore.PruneByMetabolicROI()
 	}()
 

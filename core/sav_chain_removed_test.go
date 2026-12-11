@@ -55,7 +55,7 @@ func TestDeterministicVerifierStillLive(t *testing.T) {
 		Params: map[string]any{"path": "report.md"},
 	}}
 
-	passed, msg, failType := verify.RunDeterministicChecks(context.Background(), dir, checks)
+	passed, msg, failType := verify.RunDeterministicChecks(context.Background(), dir, checks, nil)
 	if !passed {
 		t.Fatalf("file_exists check failed (%s / %s); the live verifier chain is what broke, not SAV", msg, failType)
 	}
