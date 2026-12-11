@@ -49,6 +49,31 @@ type StaleTaskSweeper interface {
 	SweepStaleRunning(ctx context.Context, cutoff time.Time) ([]string, error)
 }
 
+// FenceStore is an optional capability of a TaskRegistry: atomic fence claim and
+// conditional persist using SQLite CAS. When available, the engine uses it
+// instead of the file-based fence.json, closing the TOCTOU window documented in
+// core/scheduler_fence.go limit 1. Detected by type assertion; when absent, the
+// engine falls back to file-based fence.json with no regression.
+type FenceStore interface {
+	// ClaimFence atomically claims the fence for owner using compare-and-swap.
+	// expectedSeq is the seq the caller last observed; if the current fence_seq
+	// matches (or fence_owner is NULL), the claim succeeds and returns the new
+	// seq. If the task row does not exist, returns (1, true, nil) — no
+	// competitor can exist for a row nobody has written.
+	ClaimFence(ctx context.Context, taskID, owner string, expectedSeq int64) (newSeq int64, held bool, err error)
+
+	// GetFenceState returns the current fence owner and seq for a task.
+	// Returns ("", 0, nil) if the row does not exist.
+	GetFenceState(ctx context.Context, taskID string) (owner string, seq int64, err error)
+
+	// SaveTaskFenced is SaveTask with a fence condition: the write only
+	// succeeds if the task's fence_owner matches owner AND fence_seq matches
+	// expectedSeq. For a new task (row does not exist), the INSERT sets
+	// fence_owner and fence_seq=expectedSeq. Returns true if the write
+	// succeeded, false if the fence condition failed (another engine claimed).
+	SaveTaskFenced(ctx context.Context, taskID, status string, graphJSON []byte, owner string, expectedSeq int64) (bool, error)
+}
+
 // BaselineStore pins and retrieves SOP/Role versions at task creation time.
 // Nil-safe: consumers must nil-check before use (mirrors TaskRegistry pattern).
 // See docs/completed/2026-10-06/BASELINE_VERSION_PINNING_DESIGN.md
@@ -112,6 +137,7 @@ type IExperienceBackend interface {
 	SaveRoleProfile(ctx context.Context, rp *RoleProfile) error
 	SaveRouteWeight(ctx context.Context, rw *RouteWeight) error
 	SaveGeneratedSkill(ctx context.Context, gs *GeneratedSkill) error
+	SaveGeneratedTerm(ctx context.Context, gt *GeneratedTerm) error
 	SaveDecisionOutcome(ctx context.Context, do *DecisionOutcome) error
 	SaveSkillAffinity(ctx context.Context, sa *SkillAffinity) error
 	SaveEnvironmentIssue(ctx context.Context, ei *EnvironmentIssue) error
@@ -198,6 +224,10 @@ type IExperienceStore interface {
 	GetCompoundCandidates(ctx context.Context, minCount int, minSuccessRate float64) ([]*CooccurrenceEntry, error)
 	GetCooccurrencePartners(ctx context.Context, toolA string, minCount int) ([]*CooccurrenceEntry, error)
 	PruneByMetabolicROI() []string
+
+	// Term table lifecycle (design §9.2.2/4)
+	MaybePromoteTerm(termID string) bool
+	ScanForTermMerge() []string
 
 	// WaitAsyncSaves waits for all in-flight async DB save goroutines to finish.
 	// audit H10: prevents data loss on shutdown.

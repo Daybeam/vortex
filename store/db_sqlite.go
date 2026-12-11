@@ -97,6 +97,11 @@ func InitDB(dbPath string) (*sql.DB, error) {
 
 	// Migration (2026-11-01): add project_id to tasks for project space support.
 	_, _ = db.Exec(`ALTER TABLE tasks ADD COLUMN project_id TEXT DEFAULT 'default'`)
+
+	// Migration (2026-12-05): fence token moves from fence.json into the tasks
+	// table so claim is a single-transaction CAS (TOCTOU closure, register O33).
+	_, _ = db.Exec(`ALTER TABLE tasks ADD COLUMN fence_owner TEXT`)
+	_, _ = db.Exec(`ALTER TABLE tasks ADD COLUMN fence_seq INTEGER DEFAULT 0`)
 	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks(project_id)`)
 
 	// Migration (2026-11-22): add schema_hashes_json to anti_patterns for
@@ -149,6 +154,8 @@ func runMigrations(db *sql.DB) error {
 		task_id    TEXT PRIMARY KEY,
 		status     TEXT NOT NULL DEFAULT 'running',
 		graph_json BLOB,
+		fence_owner TEXT,
+		fence_seq  INTEGER DEFAULT 0,
 		created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
 		updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 	);
@@ -224,6 +231,15 @@ func runMigrations(db *sql.DB) error {
 		avg_latency_ms REAL DEFAULT 0,
 		metabolic_roi REAL DEFAULT 1.0,
 		skill_status TEXT DEFAULT 'active'
+	);
+
+	CREATE TABLE IF NOT EXISTS generated_terms (
+		id TEXT PRIMARY KEY,
+		parent_id TEXT,
+		usage_count INTEGER DEFAULT 0,
+		is_verified BOOLEAN DEFAULT FALSE,
+		embedding BLOB,
+		alias_of TEXT
 	);
 
 	CREATE TABLE IF NOT EXISTS decision_outcomes (

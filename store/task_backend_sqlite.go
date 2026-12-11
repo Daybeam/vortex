@@ -283,6 +283,7 @@ func (b *SQLiteTaskBackend) ListTasksByTaskIDAfter(ctx context.Context, afterTas
 var (
 	_ TaskIDLister     = (*SQLiteTaskBackend)(nil)
 	_ StaleTaskSweeper = (*SQLiteTaskBackend)(nil)
+	_ FenceStore       = (*SQLiteTaskBackend)(nil)
 )
 
 // staleRunningPredicate is the one definition of "this row may be closed":
@@ -341,4 +342,90 @@ func (b *SQLiteTaskBackend) SweepStaleRunning(ctx context.Context, cutoff time.T
 		closed = append(closed, taskID)
 	}
 	return closed, nil
+}
+
+// ─── FenceStore (F1: TOCTOU closure via SQLite CAS) ──────────────────────
+
+func (b *SQLiteTaskBackend) ClaimFence(ctx context.Context, taskID, owner string, expectedSeq int64) (int64, bool, error) {
+	res, err := b.db.ExecContext(ctx, `
+		UPDATE tasks SET fence_owner=?, fence_seq=fence_seq+1, updated_at=CURRENT_TIMESTAMP
+		WHERE task_id=? AND (fence_seq=? OR fence_owner IS NULL)
+	`, owner, taskID, expectedSeq)
+	if err != nil {
+		return 0, false, err
+	}
+	rows, _ := res.RowsAffected()
+	if rows == 1 {
+		var newSeq int64
+		err = b.db.QueryRowContext(ctx, `SELECT fence_seq FROM tasks WHERE task_id=?`, taskID).Scan(&newSeq)
+		if err != nil {
+			return 0, false, err
+		}
+		return newSeq, true, nil
+	}
+
+	var currentOwner string
+	var currentSeq int64
+	err = b.db.QueryRowContext(ctx, `SELECT fence_owner, fence_seq FROM tasks WHERE task_id=?`, taskID).Scan(&currentOwner, &currentSeq)
+	if err == sql.ErrNoRows {
+		return 1, true, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return currentSeq, false, nil
+}
+
+func (b *SQLiteTaskBackend) GetFenceState(ctx context.Context, taskID string) (string, int64, error) {
+	var owner sql.NullString
+	var seq int64
+	err := b.db.QueryRowContext(ctx, `SELECT fence_owner, fence_seq FROM tasks WHERE task_id=?`, taskID).Scan(&owner, &seq)
+	if err == sql.ErrNoRows {
+		return "", 0, nil
+	}
+	if err != nil {
+		return "", 0, err
+	}
+	return owner.String, seq, nil
+}
+
+func (b *SQLiteTaskBackend) SaveTaskFenced(ctx context.Context, taskID, status string, graphJSON []byte, owner string, expectedSeq int64) (bool, error) {
+	tx, err := b.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("SaveTaskFenced: begin tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	var existingJSON []byte
+	err = tx.QueryRowContext(ctx, `SELECT graph_json FROM tasks WHERE task_id = ?`, taskID).Scan(&existingJSON)
+	if err == nil && existingJSON != nil {
+		var oldGraph, newGraph schemas.TaskGraph
+		if json.Unmarshal(existingJSON, &oldGraph) == nil && json.Unmarshal(graphJSON, &newGraph) == nil {
+			for stepID, oldStep := range oldGraph.Steps {
+				if oldStep.RequireHumanApproval {
+					if newStep, ok := newGraph.Steps[stepID]; ok && !newStep.RequireHumanApproval {
+						return false, fmt.Errorf("immutable field violation: require_human_approval cannot be cleared")
+					}
+				}
+			}
+		}
+	}
+
+	res, err := tx.ExecContext(ctx, `
+		INSERT INTO tasks (task_id, status, graph_json, fence_owner, fence_seq, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+		ON CONFLICT(task_id) DO UPDATE SET
+			status=excluded.status,
+			graph_json=excluded.graph_json,
+			updated_at=CURRENT_TIMESTAMP
+		WHERE tasks.fence_owner=? AND tasks.fence_seq=?
+	`, taskID, status, graphJSON, owner, expectedSeq, owner, expectedSeq)
+	if err != nil {
+		return false, err
+	}
+	rows, _ := res.RowsAffected()
+	if rows != 1 {
+		return false, tx.Commit()
+	}
+	return true, tx.Commit()
 }
