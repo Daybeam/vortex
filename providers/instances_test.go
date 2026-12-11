@@ -95,11 +95,11 @@ func TestRegisterConfiguredInstances_RegistersDistinctSlots(t *testing.T) {
 	}
 }
 
-// TestRegisterConfiguredInstances_UnsupportedProviderType_LoggedNotPanicked
-// verifies a bad instance definition (e.g. a typo'd provider type) is
-// reported via logFn and skipped, rather than panicking or aborting the
-// whole registration pass.
-func TestRegisterConfiguredInstances_UnsupportedProviderType_LoggedNotPanicked(t *testing.T) {
+// TestRegisterConfiguredInstances_UnknownProviderType_FallsBackToOpenAI
+// verifies that an unknown provider type degrades to OpenAI-compatible format
+// instead of failing. This is the default fallback behavior — most new LLM
+// providers offer OpenAI-compatible APIs.
+func TestRegisterConfiguredInstances_UnknownProviderType_FallsBackToOpenAI(t *testing.T) {
 	reg := &config.Registry{
 		Providers: map[string]*config.ProviderConfig{
 			"bad": {
@@ -117,10 +117,10 @@ func TestRegisterConfiguredInstances_UnsupportedProviderType_LoggedNotPanicked(t
 	})
 
 	if len(logs) != 1 {
-		t.Fatalf("expected exactly 1 log line for the failed instance, got %d: %v", len(logs), logs)
+		t.Fatalf("expected exactly 1 log line, got %d: %v", len(logs), logs)
 	}
-	if !strings.Contains(logs[0], "failed to register") {
-		t.Errorf("expected a failure log message, got: %s", logs[0])
+	if !strings.Contains(logs[0], "registered provider instance") {
+		t.Errorf("expected a successful registration log message, got: %s", logs[0])
 	}
 }
 
