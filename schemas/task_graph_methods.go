@@ -217,6 +217,28 @@ func (g *TaskGraph) FallbackFor(stepID string) *Step {
 	return nil
 }
 
+// PendingDependentsOf returns the IDs of steps that depend on stepID and are
+// still Pending. This is the reverse-lookup counterpart to Step.DependsOn,
+// used by the scheduler to find which steps to signal/block when a step
+// completes or fails. O(n×m) over all steps × their dependency lists; if
+// profiling shows this as a hotspot on large DAGs, add a cached reverse
+// index maintained at DAG construction / surgery time.
+func (g *TaskGraph) PendingDependentsOf(stepID string) []string {
+	var dependents []string
+	for _, other := range g.Steps {
+		if other.Status != StepPending {
+			continue
+		}
+		for _, dep := range other.DependsOn {
+			if dep == stepID {
+				dependents = append(dependents, other.ID)
+				break
+			}
+		}
+	}
+	return dependents
+}
+
 // IsTerminal returns true when all steps have reached a terminal state.
 func (g *TaskGraph) IsTerminal() bool {
 	for _, s := range g.Steps {

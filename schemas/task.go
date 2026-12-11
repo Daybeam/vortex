@@ -353,9 +353,11 @@ type Decision struct {
 	ID      string         `json:"id"`
 	StepID  string         `json:"step_id"`
 	Type    DecisionType   `json:"type"`
+	Kind    DecisionKind   `json:"kind,omitempty"`
 	Context map[string]any `json:"context"`
 	Options []string       `json:"options"`
-	Created time.Time      `json:"created_at"`
+	ResponseSchema map[string]any `json:"response_schema,omitempty"`
+	Created        time.Time      `json:"created_at"`
 }
 
 // DecisionNode represents a structured autonomous decision made by the agent.

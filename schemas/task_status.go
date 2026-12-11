@@ -54,6 +54,18 @@ const (
 	DecisionSideEffectReplay         DecisionType = "side_effect_replay"         // ADDED (2026-12-02, E3): zombie reset of a step with side_effect=true; decider chooses retry/skip/mark_complete
 )
 
+// DecisionKind determines the answer shape for a decision.
+// "choice" decisions (the default) accept one of the listed Options.
+// Non-choice kinds (form, free_text, edit) accept a payload instead.
+type DecisionKind string
+
+const (
+	DecisionKindChoice   DecisionKind = "choice"
+	DecisionKindForm     DecisionKind = "form"
+	DecisionKindFreeText DecisionKind = "free_text"
+	DecisionKindEdit     DecisionKind = "edit"
+)
+
 // VerificationFailureType categorises why a verification failed.
 type VerificationFailureType string
 
