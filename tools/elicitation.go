@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"time"
@@ -29,6 +30,12 @@ func decisionFromMap(m map[string]any) *schemas.Decision {
 			}
 		}
 	}
+	if kind, ok := m["kind"].(string); ok {
+		d.Kind = schemas.DecisionKind(kind)
+	}
+	if rs, ok := m["response_schema"].(map[string]any); ok {
+		d.ResponseSchema = rs
+	}
 	if created, ok := m["created"].(string); ok {
 		if t, err := time.Parse(time.RFC3339, created); err == nil {
 			d.Created = t
@@ -38,8 +45,10 @@ func decisionFromMap(m map[string]any) *schemas.Decision {
 }
 
 // buildElicitationParams derives an ElicitationParams form schema from a
-// Decision. The schema presents the decision's options as an enum and
-// includes an optional output field for fulfill-type decisions.
+// Decision. For choice kind, the schema presents options as an enum with an
+// optional output field. For non-choice kinds (form/free_text/edit), a
+// "response" field is added carrying the ResponseSchema or a free-text string.
+// See docs/plan/mcp-interaction-boundary-revision.md §6 v1.3.
 func buildElicitationParams(d *schemas.Decision) mcp.ElicitationParams {
 	msg := fmt.Sprintf("Decision required for step %q (type: %s).", d.StepID, d.Type)
 	if prompt, ok := d.Context["prompt"].(string); ok && prompt != "" {
@@ -55,10 +64,33 @@ func buildElicitationParams(d *schemas.Decision) mcp.ElicitationParams {
 	}
 	required := []string{"choice"}
 
-	if d.Type == schemas.DecisionDelegationRequired || d.Type == schemas.DecisionStepFailed {
-		properties["output"] = map[string]any{
-			"type":        "string",
-			"description": "Payload for fulfill decisions (e.g. SubagentOutput JSON)",
+	// Choice kind (default, backward-compatible): optional output field for
+	// delegation/step_failed decisions.
+	if d.Kind == "" || d.Kind == schemas.DecisionKindChoice {
+		if d.Type == schemas.DecisionDelegationRequired || d.Type == schemas.DecisionStepFailed {
+			properties["output"] = map[string]any{
+				"type":        "string",
+				"description": "Payload for fulfill decisions (e.g. SubagentOutput JSON)",
+			}
+		}
+	} else {
+		// Non-choice kinds: add a "response" field for structured input.
+		switch d.Kind {
+		case schemas.DecisionKindFreeText:
+			properties["response"] = map[string]any{
+				"type":        "string",
+				"description": "Free text response",
+			}
+		case schemas.DecisionKindForm, schemas.DecisionKindEdit:
+			if d.ResponseSchema != nil {
+				properties["response"] = d.ResponseSchema
+			} else {
+				// No schema defined — accept arbitrary structured input.
+				properties["response"] = map[string]any{
+					"type":        "object",
+					"description": "Structured response",
+				}
+			}
 		}
 	}
 
@@ -96,16 +128,25 @@ func tryElicitDecision(ctx context.Context, s *server.MCPServer, app *App, taskI
 
 	switch result.Action {
 	case mcp.ElicitationResponseActionAccept:
-		choice, _ := result.Content.(map[string]any)["choice"].(string)
+		content, _ := result.Content.(map[string]any)
+		choice, _ := content["choice"].(string)
 		if choice == "" {
 			return false
 		}
-		output := ""
-		if out, ok := result.Content.(map[string]any)["output"].(string); ok {
-			output = out
+		// For non-choice kinds, extract the "response" field as JSON payload.
+		// For choice kind, fall back to the legacy "output" string field.
+		payload := ""
+		if d.Kind != "" && d.Kind != schemas.DecisionKindChoice {
+			if response, ok := content["response"]; ok {
+				if b, err := json.Marshal(response); err == nil {
+					payload = string(b)
+				}
+			}
+		} else if out, ok := content["output"].(string); ok {
+			payload = out
 		}
-		if output != "" {
-			if err := app.Scheduler.SubmitDecisionWithPayload(taskID, d.ID, choice, output); err != nil {
+		if payload != "" {
+			if err := app.Scheduler.SubmitDecisionWithPayload(taskID, d.ID, choice, payload); err != nil {
 				log.Printf("[elicitation] submit decision %s: %v", d.ID, err)
 				return false
 			}
