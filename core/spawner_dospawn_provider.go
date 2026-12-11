@@ -13,6 +13,7 @@ import (
 	"github.com/daybeam/vortex/pkg/observability"
 	"github.com/daybeam/vortex/providers"
 	"github.com/daybeam/vortex/schemas"
+	"github.com/daybeam/vortex/store"
 )
 
 type spawnTurnAction int
@@ -34,11 +35,81 @@ func addSpawnUsage(st *spawnLoopState, resp *providers.ProviderResponse) {
 	st.usage.CacheReadTokens += resp.CacheReadTokens
 }
 
-func spawnResultWithUsage(result *SpawnResult, st *spawnLoopState) *SpawnResult {
+func spawnResultWithUsage(result *SpawnResult, st *spawnLoopState, hub *ContextHub) *SpawnResult {
 	if result != nil {
 		result.Output.Usage = &st.usage
+		if len(st.mcpUsed) > 0 {
+			result.Output.MCPUsed = make([]string, 0, len(st.mcpUsed))
+			for mcpID := range st.mcpUsed {
+				result.Output.MCPUsed = append(result.Output.MCPUsed, mcpID)
+			}
+		}
+		if hub != nil {
+			domain := deriveDomainFromMCPs(st.mcpUsed, hub)
+			if domain == "" && len(result.Output.SkillIDs) > 0 {
+				domain = deriveDomainFromSkills(result.Output.SkillIDs, hub)
+			}
+			result.Output.Domain = domain
+		}
 	}
 	return result
+}
+
+// deriveDomainFromMCPs implements L1 of the domain label derivation
+// (design §5): for each MCP used in this step, look up MCPDef.Domain,
+// then majority-vote. Ties produce no label (avoid rank instability).
+func deriveDomainFromMCPs(mcpUsed map[string]struct{}, hub *ContextHub) string {
+	if hub == nil || len(mcpUsed) == 0 {
+		return ""
+	}
+	counts := make(map[string]int)
+	for mcpID := range mcpUsed {
+		mcpDef := hub.GetMCP(mcpID)
+		if mcpDef != nil && mcpDef.Domain != "" {
+			counts[mcpDef.Domain]++
+		}
+	}
+	return majorityDomain(counts)
+}
+
+// deriveDomainFromSkills implements L2 of the domain label derivation
+// (design §5): when L1 produces no label, look up Skill.Domain for
+// each skill ID in the output, then majority-vote.
+func deriveDomainFromSkills(skillIDs []string, hub *ContextHub) string {
+	if hub == nil || hub.Registry == nil || len(skillIDs) == 0 {
+		return ""
+	}
+	counts := make(map[string]int)
+	for _, skillID := range skillIDs {
+		if skill, ok := hub.Registry.Skills[skillID]; ok && skill.Domain != "" {
+			counts[skill.Domain]++
+		}
+	}
+	return majorityDomain(counts)
+}
+
+// majorityDomain returns the domain with the strict majority of votes.
+// Ties produce empty string (design §5 L1: ties → no label).
+func majorityDomain(counts map[string]int) string {
+	if len(counts) == 0 {
+		return ""
+	}
+	var bestDomain string
+	var bestCount int
+	var tie bool
+	for domain, count := range counts {
+		if count > bestCount {
+			bestDomain = domain
+			bestCount = count
+			tie = false
+		} else if count == bestCount {
+			tie = true
+		}
+	}
+	if tie {
+		return ""
+	}
+	return store.SanitizeDomain(bestDomain)
 }
 
 func spawnErrorWithUsage(err error, modelID string, st *spawnLoopState) error {
