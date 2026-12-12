@@ -509,7 +509,22 @@ func (es *ExperienceStore) rerankWithRRF(
 	}
 
 	// RRF fusion: combine coarse rank (slice order) with fine rank (by score).
-	fusedOrder := rrfFuse(scores)
+	coarseRank := make([]int, len(results))
+	for i := range coarseRank {
+		coarseRank[i] = i
+	}
+	fineOrder := make([]int, len(results))
+	for i := range fineOrder {
+		fineOrder[i] = i
+	}
+	sort.Slice(fineOrder, func(i, j int) bool {
+		return scores[fineOrder[i]] > scores[fineOrder[j]]
+	})
+	fineRank := make([]int, len(results))
+	for rank, idx := range fineOrder {
+		fineRank[idx] = rank
+	}
+	fusedOrder := rrfFuseArms([][]int{coarseRank, fineRank})
 
 	reordered := make([]*ExperienceNode, len(results))
 	for i, idx := range fusedOrder {
@@ -524,48 +539,39 @@ func (es *ExperienceStore) rerankWithRRF(
 	return reordered, true
 }
 
-// rrfFuse computes Reciprocal Rank Fusion of two ranked lists:
-//   - Coarse rank: candidate i has rank i (results slice order from Tier1→Tier2→Tier3)
-//   - Fine rank:   candidates ranked by fineScores (higher score = better rank)
+// rrfFuseArms computes Reciprocal Rank Fusion of N ranked lists (design §7.3).
+// Each arm is a rank vector: arms[k][docIdx] = rank of doc in arm k
+// (rank 0 = best). Returns indices in fused (best-first) order.
 //
-// RRF_Score(d) = 1/(k + coarseRank(d)) + 1/(k + fineRank(d))  (whitepaper §3.2)
+// RRF_Score(d) = Σ_k 1/(rrfK + arms[k][d])  (whitepaper §3.2)
 //
-// Returns indices in fused (best-first) order. Using rank — not absolute score —
-// makes fusion immune to different scoring scales across backends (Jev vs Laya).
-func rrfFuse(fineScores []float64) []int {
-	n := len(fineScores)
-
-	// Compute fine ranks: sort indices by score descending, rank 0 = best.
-	fineOrder := make([]int, n)
-	for i := range fineOrder {
-		fineOrder[i] = i
+// Using rank — not absolute score — makes fusion immune to different
+// scoring scales across backends. The two-arm case (coarse + fine)
+// is the historical usage; generalization to N arms enables domain
+// rank as a third fusion arm without touching the fusion formula.
+func rrfFuseArms(arms [][]int) []int {
+	if len(arms) == 0 {
+		return nil
 	}
-	sort.Slice(fineOrder, func(i, j int) bool {
-		return fineScores[fineOrder[i]] > fineScores[fineOrder[j]]
-	})
-	fineRank := make([]int, n)
-	for rank, idx := range fineOrder {
-		fineRank[idx] = rank
+	n := len(arms[0])
+	if n == 0 {
+		return nil
 	}
-
-	// Compute RRF scores and sort by fused score descending.
 	type rrfEntry struct {
 		idx      int
 		rrfScore float64
 	}
 	entries := make([]rrfEntry, n)
 	for i := 0; i < n; i++ {
-		coarseRank := i // results slice position = coarse rank
-		entries[i] = rrfEntry{
-			idx: i,
-			rrfScore: 1.0/float64(rrfK+coarseRank) +
-				1.0/float64(rrfK+fineRank[i]),
+		var sum float64
+		for _, arm := range arms {
+			sum += 1.0 / float64(rrfK+arm[i])
 		}
+		entries[i] = rrfEntry{idx: i, rrfScore: sum}
 	}
 	sort.Slice(entries, func(i, j int) bool {
 		return entries[i].rrfScore > entries[j].rrfScore
 	})
-
 	out := make([]int, n)
 	for i, e := range entries {
 		out[i] = e.idx

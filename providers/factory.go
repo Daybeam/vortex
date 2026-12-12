@@ -203,7 +203,7 @@ func newProvider(cfg *config.ProviderConfig, runtimes config.ExternalRuntimes) (
 	case "host":
 		return &HostProvider{name: brand}, nil
 	default:
-		return nil, fmt.Errorf("unsupported provider %q (supported: anthropic, openai, gemini, ollama, script, external, swarm, systemone, host)", cfg.Provider)
+		return &OpenAIProvider{cfg: cfg, name: brand, client: SharedHTTPClient(300 * time.Second)}, nil
 	}
 }
 

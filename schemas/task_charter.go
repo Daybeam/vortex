@@ -16,6 +16,7 @@ import (
 // See docs/completed/2026-10-30/TASK_DRIFT_CONTROL_DESIGN.md §P1.
 type TaskCharter struct {
 	Intent      string   `json:"intent,omitempty"`        // why this task exists, 1-3 sentences
+	Goals       []string `json:"goals,omitempty"`         // authorized targets (e.g. hosts in scope)
 	NonGoals    []string `json:"non_goals,omitempty"`     // explicitly out of scope
 	Constraints []string `json:"constraints,omitempty"`   // invariants that must hold
 	Version     int      `json:"version,omitempty"`       // incremented on each approved change

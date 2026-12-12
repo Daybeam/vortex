@@ -138,7 +138,9 @@ func (f *fakeExperienceStore) GetCooccurrencePartners(ctx context.Context, toolA
 	return nil, nil
 }
 func (f *fakeExperienceStore) PruneByMetabolicROI() []string { return nil }
-func (f *fakeExperienceStore) WaitAsyncSaves()               {}
+func (f *fakeExperienceStore) MaybePromoteTerm(termID string) bool { return false }
+func (f *fakeExperienceStore) ScanForTermMerge() []string          { return nil }
+func (f *fakeExperienceStore) WaitAsyncSaves()                     {}
 
 // newTestEngineForHandleOutput builds a minimal, bare &DirectedEngine{} for
 // testing handleOutput in isolation, following the exact same construction

@@ -13,7 +13,56 @@ import (
 	"github.com/daybeam/vortex/schemas"
 )
 
-// DeterministicVerifier defines the zero-token hard verification contract.
+// TaskCheckContext provides task-level context for deterministic checks.
+// Passed via context.Context to avoid modifying the DeterministicVerifier interface.
+// Only CommandPassVerifier consumes it (for env parameter template substitution).
+type TaskCheckContext struct {
+	Charter *schemas.TaskCharter
+}
+
+type taskCheckContextKey struct{}
+
+func WithTaskCheckContext(ctx context.Context, taskCtx *TaskCheckContext) context.Context {
+	return context.WithValue(ctx, taskCheckContextKey{}, taskCtx)
+}
+
+func GetTaskCheckContext(ctx context.Context) *TaskCheckContext {
+	v, _ := ctx.Value(taskCheckContextKey{}).(*TaskCheckContext)
+	return v
+}
+
+// resolveTemplate substitutes {{charter_goals}}, {{charter_non_goals}}, {{target_host}}
+// from TaskCheckContext. Returns empty string for unknown variables or nil context.
+func resolveTemplate(tmpl string, taskCtx *TaskCheckContext) string {
+	if taskCtx == nil || taskCtx.Charter == nil {
+		return strings.ReplaceAll(strings.ReplaceAll(strings.ReplaceAll(tmpl,
+			"{{charter_goals}}", ""),
+			"{{charter_non_goals}}", ""),
+			"{{target_host}}", "")
+	}
+	c := taskCtx.Charter
+	goals := strings.Join(c.Goals, "\n")
+	nonGoals := strings.Join(c.NonGoals, "\n")
+	targetHost := ""
+	if len(c.Goals) > 0 {
+		targetHost = c.Goals[0]
+	}
+	return strings.ReplaceAll(strings.ReplaceAll(strings.ReplaceAll(tmpl,
+		"{{charter_goals}}", goals),
+		"{{charter_non_goals}}", nonGoals),
+		"{{target_host}}", targetHost)
+}
+
+// sanitizeEnvValue rejects control characters in substituted env values.
+// This prevents newline injection from charter content into environment variables.
+func sanitizeEnvValue(val string) error {
+	for _, ch := range val {
+		if ch == '\n' || ch == '\r' || ch == '\x00' {
+			return fmt.Errorf("env value contains control character after template substitution")
+		}
+	}
+	return nil
+}
 // Implementations must be fast (milliseconds), side-effect-free (read-only),
 // and never call an LLM. See docs/TIERED_SHORT_CIRCUIT_AUDIT.md
 type DeterministicVerifier interface {
@@ -113,6 +162,23 @@ func (v *CommandPassVerifier) Verify(ctx context.Context, workdir string, criter
 	if workdir != "" {
 		cmd.Dir = workdir
 	}
+
+	// env parameter injection (SCOPE_GATE): inject task context as environment
+	// variables via template substitution. Values are sanitized to prevent
+	// control character injection from charter content.
+	if envRaw, ok := criteria["env"].(map[string]any); ok {
+		taskCtx := GetTaskCheckContext(ctx)
+		cmd.Env = os.Environ()
+		for k, vRaw := range envRaw {
+			v, _ := vRaw.(string)
+			resolved := resolveTemplate(v, taskCtx)
+			if err := sanitizeEnvValue(resolved); err != nil {
+				return false, fmt.Sprintf("env injection rejected: %s (key %s)", err, k), nil
+			}
+			cmd.Env = append(cmd.Env, k+"="+resolved)
+		}
+	}
+
 	// On Windows, cmd.exe builtins (echo, type, etc.) have no standalone
 	// executable. If LookPath fails, fall back to cmd /c. Safe because
 	// metacharacters are already rejected (audit S-C1).
@@ -192,7 +258,10 @@ func resolveCheckPath(workdir, p string) (string, error) {
 // workdir is the base directory for relative path resolution (typically s.outputBase).
 // Exported at package extraction (core → core/verify, P2.4, 2026-10-22); sole production
 // caller is core's scheduler_decision_audit.go (Case 2.5 gate).
-func RunDeterministicChecks(ctx context.Context, workdir string, checks []schemas.DeterministicCheck) (bool, string, string) {
+func RunDeterministicChecks(ctx context.Context, workdir string, checks []schemas.DeterministicCheck, taskCtx *TaskCheckContext) (bool, string, string) {
+	if taskCtx != nil {
+		ctx = WithTaskCheckContext(ctx, taskCtx)
+	}
 	for _, check := range checks {
 		verifier, ok := deterministicVerifiers[check.Type]
 		if !ok {

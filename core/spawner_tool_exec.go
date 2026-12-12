@@ -56,6 +56,7 @@ type toolExecState struct {
 	turnAttachments   []schemas.Attachment
 	statesVisited     []string
 	previousState     string
+	mcpUsed           map[string]struct{}
 }
 
 // stickyToolPatterns matches tool names that produce persistent context (auth,
@@ -376,6 +377,27 @@ func (s *Spawner) processToolCalls(
 			continue
 		}
 
+		if EmitToolNames[call.Name] {
+			res, status := s.handleEmitEventCall(req, call)
+			interaction := store.ToolInteraction{
+				ToolName:  call.Name,
+				Arguments: call.Arguments,
+				Result:    res,
+			}
+			state.trace = append(state.trace, interaction)
+			env := s.processor.Wrap(call.Name, res, status, "orchestrator", "")
+			md := env.ToMarkdown(call.Name)
+			if status != "error" {
+				noteToolResult(state, callKey, md)
+			}
+			state.toolResults = append(state.toolResults, md)
+			s.logger.Log("EventEmitEventCall", req.TaskID, req.StepID, map[string]any{
+				"tool":   call.Name,
+				"status": status,
+			})
+			continue
+		}
+
 		// Core tools (write_file, read_file, execute_code) — handled directly
 		if CoreToolNames[call.Name] {
 			taskDir := filepath.Join(s.outputBase, req.TaskID)
@@ -402,6 +424,9 @@ func (s *Spawner) processToolCalls(
 		}
 
 		mcpID := s.ResolveToolMCP(call.Name, bindings, req.Hub)
+		if mcpID != "" {
+			state.mcpUsed[mcpID] = struct{}{}
+		}
 		mcpDef := req.Hub.GetMCP(mcpID)
 		// Copy arguments so _decision_id stays in the state.trace only and
 		// doesn't leak into the actual MCP tool call payload (fix M2).

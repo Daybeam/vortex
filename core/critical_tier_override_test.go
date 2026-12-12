@@ -115,11 +115,12 @@ func TestHumanApprovalOverride_Default_ReturnsEmpty(t *testing.T) {
 	reg.System.NonInteractive = true
 	// AllowHumanApprovalAutoResolve defaults false.
 
-	choice := s.resolveNonInteractiveDecision(
+	choice, _ := s.resolveNonInteractiveDecision(
 		"", "task-ha-default", "dec1", "s1",
 		schemas.DecisionHumanApprovalRequired,
 		map[string]any{}, []string{"abort", "approve"},
 		false, "",
+		schemas.DecisionKindChoice, nil,
 	)
 	if choice != "" {
 		t.Fatalf("expected empty choice for human_approval_required when "+
@@ -137,11 +138,12 @@ func TestHumanApprovalOverride_Enabled_ReturnsAbort(t *testing.T) {
 	reg.System.NonInteractive = true
 	reg.System.AllowHumanApprovalAutoResolve = true
 
-	choice := s.resolveNonInteractiveDecision(
+	choice, _ := s.resolveNonInteractiveDecision(
 		"", "task-ha-override", "dec1", "s1",
 		schemas.DecisionHumanApprovalRequired,
 		map[string]any{}, []string{"abort", "approve"},
 		false, "",
+		schemas.DecisionKindChoice, nil,
 	)
 	if choice != "abort" {
 		t.Fatalf("expected conservative 'abort' for human_approval_required "+

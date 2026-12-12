@@ -38,6 +38,12 @@ package core
 //     .go:177 SaveTask is an unconditional upsert today, so that needs a backend
 //     change, not a call-site change). Recorded as the known next step, not done.
 //
+//  F1 (2026-12-05): the SQLite CAS path is now implemented. When the task
+//  registry satisfies store.FenceStore, claimFence and holdsFence use a single
+//  UPDATE ... WHERE fence_seq=? as the compare-and-write, closing the TOCTOU
+//  window. The file-based fence.json remains as fallback for engines without a
+//  SQLite registry (tests, file-mode deployments).
+//
 //  2. Refusing writes alone would not be enough. A muted-but-running executor
 //     still burns tokens and still fires external MCP calls, which are side
 //     effects no fence can take back. That is why the loss path cancels.
@@ -50,6 +56,8 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"time"
+
+	"github.com/daybeam/vortex/store"
 )
 
 // fenceFileName is a sibling of manifest.json, deliberately not a field of the
@@ -59,6 +67,17 @@ import (
 // inside the manifest would be dropped by one of them. It is also coordination
 // state, not task state, so it should not appear in resume output or the API.
 const fenceFileName = "fence.json"
+
+// fenceLossFileName is a marker written by recordFenceLoss so the new holder's
+// loadGraphs can distinguish fence_loss from zombie_reset in side_effect decision
+// gates (F2). Consumed and deleted on first load.
+const fenceLossFileName = "fence_loss.json"
+
+type fenceLossMarker struct {
+	LostOwner string `json:"lost_owner"`
+	LostSeq   int64  `json:"lost_seq"`
+	Timestamp string `json:"timestamp"`
+}
 
 // graphFence is the content of fence.json: who holds the right to persist this
 // task, and which claim number that was.
@@ -86,6 +105,40 @@ func fenceOwnerToken() string {
 
 func (s *DirectedEngine) fencePath(taskID string) string {
 	return filepath.Join(s.outputBase, taskID, fenceFileName)
+}
+
+func (s *DirectedEngine) fenceLossPath(taskID string) string {
+	return filepath.Join(s.outputBase, taskID, fenceLossFileName)
+}
+
+func (s *DirectedEngine) writeFenceLossMarker(taskID string) {
+	marker := fenceLossMarker{Timestamp: time.Now().Format(time.RFC3339Nano)}
+	if v, ok := s.fences.Load(taskID); ok {
+		if mine, ok := v.(graphFence); ok {
+			marker.LostOwner = mine.Owner
+			marker.LostSeq = mine.Seq
+		}
+	}
+	data, err := json.Marshal(marker)
+	if err != nil {
+		return
+	}
+	path := s.fenceLossPath(taskID)
+	_ = os.MkdirAll(filepath.Dir(path), 0o755)
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		return
+	}
+	_ = os.Rename(tmp, path)
+}
+
+func (s *DirectedEngine) hasFenceLossMarker(taskID string) bool {
+	_, err := os.Stat(s.fenceLossPath(taskID))
+	return err == nil
+}
+
+func (s *DirectedEngine) removeFenceLossMarker(taskID string) {
+	_ = os.Remove(s.fenceLossPath(taskID))
 }
 
 // readGraphFence returns the on-disk token. A missing or unparseable file is
@@ -150,11 +203,20 @@ func writeGraphFence(path string, f graphFence) error {
 // TestResumeSuspendedTask_SwarmModeRestartsWatchdog went red.
 func (s *DirectedEngine) hasFenceToken() bool { return s.fenceOwner != "" }
 
-// claimFence preempts the holder of taskID and records the token as ours. It
-// re-reads after the rename to confirm we won; if someone claimed after us, we
-// take their seq and try again, so two claimers converge on one holder instead
-// of both believing they hold. That convergence is the whole of what this buys
-// against limit 1 — it narrows the window, it does not close it.
+// fenceStore returns the task registry as a FenceStore if it supports atomic
+// CAS claims. When nil, the engine falls back to file-based fence.json.
+func (s *DirectedEngine) fenceStore() store.FenceStore {
+	if fs, ok := s.taskRegistry().(store.FenceStore); ok {
+		return fs
+	}
+	return nil
+}
+
+// claimFence preempts the holder of taskID and records the token as ours.
+//
+// F1 (2026-12-05): When FenceStore is available, the claim is a single-transaction
+// CAS (UPDATE ... WHERE fence_seq=?), which closes the TOCTOU window documented as
+// limit 1. The file-based path remains as fallback.
 //
 // A claim that cannot be written still returns normally: on a backend where
 // outputs/ is read-only the engine must keep doing what it did before this fence
@@ -167,22 +229,51 @@ func (s *DirectedEngine) claimFence(taskID string) {
 	if !s.hasFenceToken() {
 		return // unfenced engine (see hasFenceToken)
 	}
-	path := s.fencePath(taskID)
 	// A claim is the only thing that lifts a recorded loss: this engine is being
 	// told to drive the task again, so the sticky refusal has served its purpose.
 	s.fenceBroken.Delete(taskID)
 
+	if fs := s.fenceStore(); fs != nil {
+		s.claimFenceSQLite(fs, taskID)
+		return
+	}
+	s.claimFenceFile(taskID)
+}
+
+// claimFenceSQLite claims via single-transaction CAS on the tasks table.
+func (s *DirectedEngine) claimFenceSQLite(fs store.FenceStore, taskID string) {
+	for attempt := 0; attempt < 2; attempt++ {
+		expectedSeq := int64(0)
+		if cur, ok := s.fences.Load(taskID); ok {
+			if mine, isFence := cur.(graphFence); isFence && mine.Owner == s.fenceOwner {
+				expectedSeq = mine.Seq
+			}
+		}
+		newSeq, held, err := fs.ClaimFence(s.lifecycleCtx, taskID, s.fenceOwner, expectedSeq)
+		if err != nil {
+			s.fences.Delete(taskID)
+			return
+		}
+		if held {
+			s.fences.Store(taskID, graphFence{Owner: s.fenceOwner, Seq: newSeq})
+			return
+		}
+		// Lost CAS: record the winner's seq as the base for the next attempt.
+		s.fences.Store(taskID, graphFence{Owner: "", Seq: newSeq})
+	}
+	s.recordFenceLoss(taskID)
+}
+
+// claimFenceFile is the legacy file-based claim path (TOCTOU window documented
+// as limit 1). Used when no FenceStore is available.
+func (s *DirectedEngine) claimFenceFile(taskID string) {
+	path := s.fencePath(taskID)
 	for attempt := 0; attempt < 2; attempt++ {
 		mine := graphFence{Owner: s.fenceOwner, Seq: 1}
 		if onDisk, present := readGraphFence(path); present {
 			mine.Seq = onDisk.Seq + 1
 		}
 		if err := writeGraphFence(path, mine); err != nil {
-			// A claim that never reached disk must not be believed locally either:
-			// holdsFence would compare the phantom against the previous holder's
-			// token, find a mismatch, and freeze this engine's own persists on a
-			// backend where nothing was ever claimed. Forgetting the claim is what
-			// "no fence here" has always meant.
 			s.fences.Delete(taskID)
 			return
 		}
@@ -191,7 +282,6 @@ func (s *DirectedEngine) claimFence(taskID string) {
 		if after.Owner == mine.Owner && after.Seq == mine.Seq {
 			return // held
 		}
-		// Lost the claim race: loop, taking the winner's seq as our base.
 	}
 	s.recordFenceLoss(taskID)
 }
@@ -215,9 +305,16 @@ func (s *DirectedEngine) stampFence(taskID string) {
 		return
 	}
 	if cur, ok := s.fences.Load(taskID); ok {
-		if mine, isFence := cur.(graphFence); isFence {
-			if onDisk, present := readGraphFence(s.fencePath(taskID)); present && onDisk == mine {
-				return // already published and still ours
+		if mine, isFence := cur.(graphFence); isFence && mine.Owner == s.fenceOwner {
+			if fs := s.fenceStore(); fs != nil {
+				owner, seq, err := fs.GetFenceState(s.lifecycleCtx, taskID)
+				if err == nil && owner == mine.Owner && seq == mine.Seq {
+					return // already published and still ours
+				}
+			} else {
+				if onDisk, present := readGraphFence(s.fencePath(taskID)); present && onDisk == mine {
+					return // already published and still ours
+				}
 			}
 		}
 	}
@@ -228,6 +325,11 @@ func (s *DirectedEngine) stampFence(taskID string) {
 // single-step graph that never started an executor, or a test that put a graph
 // in s.graphs directly) are allowed: the fence exists to stop a second executor,
 // not to police every writer that predates it.
+//
+// F1 (2026-12-05): When FenceStore is available, the comparison reads the
+// fence_owner/fence_seq columns from the tasks table instead of fence.json.
+// This is the same check, but against the row that SaveTaskFenced will also
+// condition on, so the compare and the write cannot diverge.
 func (s *DirectedEngine) holdsFence(taskID string) bool {
 	if _, broken := s.fenceBroken.Load(taskID); broken {
 		return false // sticky until a fresh claim; see recordFenceLoss
@@ -236,13 +338,22 @@ func (s *DirectedEngine) holdsFence(taskID string) bool {
 	if !ok {
 		return true // no claim by this process, which also covers an untokened engine
 	}
-	onDisk, present := readGraphFence(s.fencePath(taskID))
-	if !present {
-		return true // deleted out from under us: nothing here says another engine took over
-	}
 	mine, ok := cur.(graphFence)
 	if !ok {
 		return true // unexpected type in fences map — treat as no claim
+	}
+
+	if fs := s.fenceStore(); fs != nil {
+		owner, seq, err := fs.GetFenceState(s.lifecycleCtx, taskID)
+		if err != nil || owner == "" {
+			return true // no fence row or no owner = no competitor
+		}
+		return owner == mine.Owner && seq == mine.Seq
+	}
+
+	onDisk, present := readGraphFence(s.fencePath(taskID))
+	if !present {
+		return true // deleted out from under us: nothing here says another engine took over
 	}
 	return onDisk.Owner == mine.Owner && onDisk.Seq == mine.Seq
 }
@@ -255,6 +366,7 @@ func (s *DirectedEngine) recordFenceLoss(taskID string) {
 	if _, already := s.fenceBroken.LoadOrStore(taskID, struct{}{}); already {
 		return
 	}
+	s.writeFenceLossMarker(taskID)
 	held := ""
 	if v, ok := s.fences.Load(taskID); ok {
 		if mine, ok := v.(graphFence); ok {
@@ -288,4 +400,5 @@ func (s *DirectedEngine) dropFence(taskID string) {
 	s.fences.Delete(taskID)
 	s.fenceBroken.Delete(taskID)
 	s.fenceCancels.Delete(taskID)
+	s.removeFenceLossMarker(taskID)
 }

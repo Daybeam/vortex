@@ -132,14 +132,7 @@ func (s *DirectedEngine) handleStepSuccess(graph *schemas.TaskGraph, step *schem
 		// audit L-1.2: collect dependent step IDs under RLock to prevent
 		// concurrent map iteration race with MutateGraphTopology.
 		s.Mu.RLock()
-		dependents := make([]string, 0, len(graph.Steps))
-		for _, other := range graph.Steps {
-			for _, dep := range other.DependsOn {
-				if dep == step.ID && other.Status == schemas.StepPending {
-					dependents = append(dependents, other.ID)
-				}
-			}
-		}
+		dependents := graph.PendingDependentsOf(step.ID)
 		s.Mu.RUnlock()
 		for _, depID := range dependents {
 			s.SignalField.Deposit(types.LayerDependency, depID, intensity*0.5)

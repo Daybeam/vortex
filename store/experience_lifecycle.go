@@ -61,6 +61,10 @@ func (b *FileExperienceBackend) SaveGeneratedSkill(ctx context.Context, gs *Gene
 	return nil
 }
 
+func (b *FileExperienceBackend) SaveGeneratedTerm(ctx context.Context, gt *GeneratedTerm) error {
+	return nil
+}
+
 func (b *FileExperienceBackend) SaveSkillAffinity(ctx context.Context, sa *SkillAffinity) error {
 	return nil
 }
@@ -149,6 +153,8 @@ type ExperienceStore struct {
 	skillAffinityBySkill map[string][]string
 	GeneratedSkills      map[string]*GeneratedSkill
 	ArchivedSkills       map[string]*GeneratedSkill
+	GeneratedTerms       map[string]*GeneratedTerm
+	ArchivedTerms        map[string]*GeneratedTerm
 	// RoutingMatrix indices: [RoleID][ModelID][Capability][SkillID]
 	RoutingMatrix      map[string]map[string]map[string]map[string]*RouteWeight
 	EnvironmentIssues  map[string]*EnvironmentIssue
@@ -280,6 +286,8 @@ func NewExperienceStore(dir string, ts ITaskStore, sys *config.SystemSettings, e
 		skillAffinityBySkill: make(map[string][]string),
 		GeneratedSkills:      make(map[string]*GeneratedSkill),
 		ArchivedSkills:       make(map[string]*GeneratedSkill),
+		GeneratedTerms:       make(map[string]*GeneratedTerm),
+		ArchivedTerms:        make(map[string]*GeneratedTerm),
 		RoutingMatrix:        make(map[string]map[string]map[string]map[string]*RouteWeight),
 		EnvironmentIssues:    make(map[string]*EnvironmentIssue),
 		DecisionPrecedents:   make(map[string]*schemas.DecisionNode),
@@ -293,6 +301,7 @@ func NewExperienceStore(dir string, ts ITaskStore, sys *config.SystemSettings, e
 	}
 	es.load()
 	es.loadSeeds()
+	es.SeedDomainTerms()
 	return es, nil
 }
 
@@ -327,6 +336,8 @@ func (es *ExperienceStore) load() {
 	readJSON(filepath.Join(es.dir, "routing_matrix.json"), &es.RoutingMatrix)
 	readJSON(filepath.Join(es.dir, "generated_skills.json"), &es.GeneratedSkills)
 	readJSON(filepath.Join(es.dir, "archived_skills.json"), &es.ArchivedSkills)
+	readJSON(filepath.Join(es.dir, "generated_terms.json"), &es.GeneratedTerms)
+	readJSON(filepath.Join(es.dir, "archived_terms.json"), &es.ArchivedTerms)
 	readJSON(filepath.Join(es.dir, "environment_issues.json"), &es.EnvironmentIssues)
 	readJSON(filepath.Join(es.dir, "role_affinities.json"), &es.RoleAffinities)
 	readJSON(filepath.Join(es.dir, "decision_precedents.json"), &es.DecisionPrecedents)
@@ -660,6 +671,20 @@ func (es *ExperienceStore) PersistAll(ctx context.Context) error {
 		archivedSkillsCopy[k] = &cp
 	}
 
+	// 6b. GeneratedTerms (map[string]*GeneratedTerm)
+	generatedTermsCopy := make(map[string]*GeneratedTerm, len(es.GeneratedTerms))
+	for k, v := range es.GeneratedTerms {
+		cp := *v
+		generatedTermsCopy[k] = &cp
+	}
+
+	// 6c. ArchivedTerms (map[string]*GeneratedTerm)
+	archivedTermsCopy := make(map[string]*GeneratedTerm, len(es.ArchivedTerms))
+	for k, v := range es.ArchivedTerms {
+		cp := *v
+		archivedTermsCopy[k] = &cp
+	}
+
 	// 7. EnvironmentIssues (map[string]*EnvironmentIssue)
 	environmentIssuesCopy := make(map[string]*EnvironmentIssue, len(es.EnvironmentIssues))
 	for k, v := range es.EnvironmentIssues {
@@ -727,6 +752,8 @@ func (es *ExperienceStore) PersistAll(ctx context.Context) error {
 	routingMatrixData, _ := json.MarshalIndent(routingMatrixCopy, "", "  ")
 	generatedSkillsData, _ := json.MarshalIndent(generatedSkillsCopy, "", "  ")
 	archivedSkillsData, _ := json.MarshalIndent(archivedSkillsCopy, "", "  ")
+	generatedTermsData, _ := json.MarshalIndent(generatedTermsCopy, "", "  ")
+	archivedTermsData, _ := json.MarshalIndent(archivedTermsCopy, "", "  ")
 	environmentIssuesData, _ := json.MarshalIndent(environmentIssuesCopy, "", "  ")
 	roleAffinitiesData, _ := json.MarshalIndent(roleAffinitiesCopy, "", "  ")
 	decisionPrecedentsData, _ := json.MarshalIndent(decisionPrecedentsCopy, "", "  ")
@@ -742,6 +769,8 @@ func (es *ExperienceStore) PersistAll(ctx context.Context) error {
 	writeBytes(filepath.Join(es.dir, "routing_matrix.json"), routingMatrixData)
 	writeBytes(filepath.Join(es.dir, "generated_skills.json"), generatedSkillsData)
 	writeBytes(filepath.Join(es.dir, "archived_skills.json"), archivedSkillsData)
+	writeBytes(filepath.Join(es.dir, "generated_terms.json"), generatedTermsData)
+	writeBytes(filepath.Join(es.dir, "archived_terms.json"), archivedTermsData)
 	writeBytes(filepath.Join(es.dir, "environment_issues.json"), environmentIssuesData)
 	writeBytes(filepath.Join(es.dir, "role_affinities.json"), roleAffinitiesData)
 	writeBytes(filepath.Join(es.dir, "decision_precedents.json"), decisionPrecedentsData)
@@ -821,6 +850,12 @@ func (es *ExperienceStore) persistSnapshotsToBackend(
 	for _, gs := range generatedSkills {
 		if err := es.backend.SaveGeneratedSkill(ctx, gs); err != nil {
 			log.Printf("WARN: persistToBackend: SaveGeneratedSkill: %v", err)
+			return
+		}
+	}
+	for _, gt := range es.GeneratedTerms {
+		if err := es.backend.SaveGeneratedTerm(ctx, gt); err != nil {
+			log.Printf("WARN: persistToBackend: SaveGeneratedTerm: %v", err)
 			return
 		}
 	}

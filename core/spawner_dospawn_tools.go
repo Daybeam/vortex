@@ -35,6 +35,7 @@ func (s *Spawner) executeSpawnToolTurn(ctx context.Context, req *SpawnRequest, r
 		toolFailCount: st.toolFailCount, resultStreak: st.resultStreak, resultLastHash: st.resultLastHash,
 		needsVerification: needsVerification, turnAttachments: turnAttachments,
 		statesVisited: st.statesVisited, previousState: st.previousState,
+		mcpUsed: make(map[string]struct{}),
 	}
 	s.processToolCalls(ctx, req, resp, st.bindings, turnDecisionID, turnCtx, tcState)
 	st.trace = tcState.trace
@@ -44,6 +45,9 @@ func (s *Spawner) executeSpawnToolTurn(ctx context.Context, req *SpawnRequest, r
 	st.resultLastHash = tcState.resultLastHash
 	st.statesVisited = tcState.statesVisited
 	st.previousState = tcState.previousState
+	for mcpID := range tcState.mcpUsed {
+		st.mcpUsed[mcpID] = struct{}{}
+	}
 	toolResults = tcState.toolResults
 	turnAttachments = tcState.turnAttachments
 	needsVerification = tcState.needsVerification

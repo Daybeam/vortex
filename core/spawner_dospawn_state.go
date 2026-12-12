@@ -44,6 +44,7 @@ type spawnLoopState struct {
 	userBlocks          []schemas.ContentBlock
 	bindings            []config.MCPBinding
 	vdaAttachments      []schemas.Attachment
+	mcpUsed             map[string]struct{}
 }
 
 func newSpawnLoopState(s *Spawner, userBlocks []schemas.ContentBlock) *spawnLoopState {
@@ -60,5 +61,6 @@ func newSpawnLoopState(s *Spawner, userBlocks []schemas.ContentBlock) *spawnLoop
 		fsOnlyStreakLimit:    s.registry.System.FeatureFlags.FSOnlyStreakLimit,
 		calledTools:          make(map[string]bool),
 		userBlocks:           userBlocks,
+		mcpUsed:              make(map[string]struct{}),
 	}
 }

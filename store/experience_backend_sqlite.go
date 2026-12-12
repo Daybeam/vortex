@@ -264,6 +264,18 @@ func (b *SQLiteExperienceBackend) SaveGeneratedSkill(ctx context.Context, gs *Ge
 	return err
 }
 
+func (b *SQLiteExperienceBackend) SaveGeneratedTerm(ctx context.Context, gt *GeneratedTerm) error {
+	_, err := b.db.ExecContext(ctx, `
+		INSERT INTO generated_terms (id, parent_id, usage_count, is_verified, embedding, alias_of)
+		VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			usage_count=excluded.usage_count,
+			is_verified=excluded.is_verified,
+			alias_of=excluded.alias_of
+	`, gt.ID, gt.ParentID, gt.UsageCount, gt.IsVerified, float32ToBytes(gt.Embedding), gt.AliasOf)
+	return err
+}
+
 func (b *SQLiteExperienceBackend) SaveDecisionOutcome(ctx context.Context, do *DecisionOutcome) error {
 	var conf sql.NullFloat64
 	if do.FinalConfidence != nil {

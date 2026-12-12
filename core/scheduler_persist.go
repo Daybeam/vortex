@@ -60,21 +60,34 @@ func (s *DirectedEngine) loadGraphs() {
 					// E3: steps with SideEffect=true are blocked with a decision
 					// gate instead of silently re-running, to prevent duplicate
 					// external effects (API calls, DB writes, etc.).
+					// F2: when a fence_loss marker exists, the reason is
+					// fence_loss_side_effect instead of zombie_reset_side_effect,
+					// giving the decider accurate context about why the step is
+					// being replayed (the previous holder lost the fence, not a
+					// crash recovery).
 					// Decisions are created and appended to PendingDecisions
 					// IN-LINE (under the lock) so that run() — which starts via
 					// startGraphExecutor below — sees pendingDecs > 0 and does
 					// not fire detectUpstreamInsufficient. addDecision cannot be
 					// called here because it acquires s.Mu internally.
+					fenceLoss := s.hasFenceLossMarker(graph.TaskID)
+					if fenceLoss {
+						s.removeFenceLossMarker(graph.TaskID)
+					}
 					for _, step := range graph.Steps {
 						if step.Status == schemas.StepRunning {
 							if step.SideEffect {
 								step.Status = schemas.StepBlocked
 								sideEffectSteps = append(sideEffectSteps, step)
+								reason := "zombie_reset_side_effect"
+								if fenceLoss {
+									reason = "fence_loss_side_effect"
+								}
 								graph.PendingDecisions = append(graph.PendingDecisions, &schemas.Decision{
 									ID:      schemas.NewDecisionID(),
 									StepID:  step.ID,
 									Type:    schemas.DecisionSideEffectReplay,
-									Context: map[string]any{"reason": "zombie_reset_side_effect"},
+									Context: map[string]any{"reason": reason},
 									Options: []string{"retry", "skip", "mark_complete"},
 									Created: time.Now(),
 								})
@@ -203,6 +216,39 @@ func (s *DirectedEngine) detectReadDeps(graph *schemas.TaskGraph, stepID string,
 	return s.walker.DetectReadDeps(graph, stepID, trace, snap)
 }
 
+// saveTaskFenced persists task state with a fence condition when FenceStore is
+// available, falling back to plain SaveTask otherwise. Returns true on success
+// (or fallback), false when the fence condition rejected the write — meaning
+// another engine claimed the fence between holdsFence and this call. When false,
+// the caller must NOT write the manifest and should trigger recordFenceLoss.
+func (s *DirectedEngine) saveTaskFenced(taskID, status string, graphJSON []byte) bool {
+	if fs := s.fenceStore(); fs != nil {
+		expectedSeq := int64(0)
+		if cur, ok := s.fences.Load(taskID); ok {
+			if mine, isFence := cur.(graphFence); isFence && mine.Owner == s.fenceOwner {
+				expectedSeq = mine.Seq
+			}
+		}
+		ok, err := fs.SaveTaskFenced(s.lifecycleCtx, taskID, status, graphJSON, s.fenceOwner, expectedSeq)
+		if err != nil {
+			log.Printf("WARN: saveTaskFenced: failed for %s: %v", taskID, err)
+			return true // treat as success on error (same as existing SaveTask behavior)
+		}
+		if !ok {
+			s.recordFenceLoss(taskID)
+			return false
+		}
+		return true
+	}
+	if tr := s.taskRegistry(); tr != nil {
+		if err := tr.SaveTask(s.lifecycleCtx, taskID, status, graphJSON); err != nil {
+			log.Printf("WARN: saveTaskFenced: failed for %s: %v", taskID, err)
+			return false
+		}
+	}
+	return true
+}
+
 func (s *DirectedEngine) persistGraph(graph *schemas.TaskGraph) {
 	// Q2-2 (register O33): compare-before-write. A graph this process no longer
 	// holds means another engine adopted the same outputs/<taskID>, so manifest,
@@ -281,9 +327,8 @@ func (s *DirectedEngine) persistGraph(graph *schemas.TaskGraph) {
 				log.Printf("WARN: persistGraph: refusing to publish terminal manifest for task %s without ledger state", graph.TaskID)
 				return
 			}
-			if err := registry.SaveTask(s.lifecycleCtx, graph.TaskID, statusStr, statusData); err != nil {
-				log.Printf("WARN: persistTaskState: failed to save terminal state for %s: %v", graph.TaskID, err)
-				return
+			if !s.saveTaskFenced(graph.TaskID, statusStr, statusData) {
+				return // fence lost or ledger write failed
 			}
 		}
 	}
@@ -308,9 +353,7 @@ func (s *DirectedEngine) persistGraph(graph *schemas.TaskGraph) {
 		}
 	}
 	if tr := s.taskRegistry(); !terminal && tr != nil && len(statusData) > 0 {
-		if serr := tr.SaveTask(s.lifecycleCtx, graph.TaskID, statusStr, statusData); serr != nil {
-			log.Printf("WARN: persistTaskState: failed to save task state for %s: %v", graph.TaskID, serr)
-		}
+		s.saveTaskFenced(graph.TaskID, statusStr, statusData)
 	}
 }
 

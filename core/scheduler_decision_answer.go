@@ -334,6 +334,9 @@ func (s *DirectedEngine) applyDecisionChoiceLocked(
 				"replacement_steps": len(data.ReplacementSteps),
 				"deprecated":        data.DeprecatedStepID,
 			})
+		case "mark_complete":
+			step.Status = schemas.StepOK
+			step.LastError = ""
 		default:
 			switch {
 			case strings.HasPrefix(choice, "retry_with_skill:"):
@@ -363,6 +366,12 @@ func (s *DirectedEngine) applyDecisionChoiceLocked(
 				step.Status = schemas.StepPending
 				step.RetryCount = 0
 			default:
+				if dec.Kind != schemas.DecisionKindChoice && dec.Kind != "" && payload != "" {
+					step.AdditionalPromptContext = payload
+					step.Status = schemas.StepPending
+					step.RetryCount = 0
+					break
+				}
 				return fmt.Errorf("unknown choice %q", choice)
 			}
 		}

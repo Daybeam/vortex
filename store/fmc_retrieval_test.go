@@ -2,30 +2,58 @@ package store
 
 import (
 	"context"
+	"sort"
 	"testing"
 )
 
 // ── RRF Fusion Unit Tests ──────────────────────────────────────────────────
 
-func TestRRFFuse_EmptyInput(t *testing.T) {
-	out := rrfFuse(nil)
+// fineRankFromScores converts fine scores to a rank vector (rank 0 = best).
+// Helper for constructing the fine arm in two-arm rrfFuseArms tests.
+func fineRankFromScores(scores []float64) []int {
+	n := len(scores)
+	order := make([]int, n)
+	for i := range order {
+		order[i] = i
+	}
+	sort.Slice(order, func(i, j int) bool {
+		return scores[order[i]] > scores[order[j]]
+	})
+	rank := make([]int, n)
+	for r, idx := range order {
+		rank[idx] = r
+	}
+	return rank
+}
+
+// coarseRankFromN builds a coarse rank vector [0,1,2,...,n-1].
+func coarseRankFromN(n int) []int {
+	r := make([]int, n)
+	for i := range r {
+		r[i] = i
+	}
+	return r
+}
+
+func TestRRFFuseArms_EmptyInput(t *testing.T) {
+	out := rrfFuseArms(nil)
 	if len(out) != 0 {
 		t.Fatalf("expected empty output, got %v", out)
 	}
 }
 
-func TestRRFFuse_SingleElement(t *testing.T) {
-	out := rrfFuse([]float64{5.0})
+func TestRRFFuseArms_SingleElement(t *testing.T) {
+	out := rrfFuseArms([][]int{{0}, {0}})
 	if len(out) != 1 || out[0] != 0 {
 		t.Fatalf("expected [0], got %v", out)
 	}
 }
 
-func TestRRFFuse_PreservesOrderWhenScoresMatchCoarse(t *testing.T) {
+func TestRRFFuseArms_PreservesOrderWhenScoresMatchCoarse(t *testing.T) {
 	// Fine scores in descending order = same as coarse order (0,1,2,...).
 	// RRF should preserve the original order.
 	scores := []float64{10.0, 8.0, 6.0, 4.0}
-	out := rrfFuse(scores)
+	out := rrfFuseArms([][]int{coarseRankFromN(4), fineRankFromScores(scores)})
 
 	expected := []int{0, 1, 2, 3}
 	for i := range out {
@@ -35,7 +63,7 @@ func TestRRFFuse_PreservesOrderWhenScoresMatchCoarse(t *testing.T) {
 	}
 }
 
-func TestRRFFuse_ReordersWhenScoresDisagree(t *testing.T) {
+func TestRRFFuseArms_ReordersWhenScoresDisagree(t *testing.T) {
 	// Coarse order: [0, 1, 2, 3] (by slice position)
 	// Fine scores:   [1, 9, 5, 7] → fine order by score desc: [1, 3, 2, 0]
 	//
@@ -48,7 +76,7 @@ func TestRRFFuse_ReordersWhenScoresDisagree(t *testing.T) {
 	// Expected fused order: [1, 0, 2, 3] or [1, 0, 3, 2]
 	// (docs 2 and 3 have equal RRF scores, so their relative order is stable)
 	scores := []float64{1.0, 9.0, 5.0, 7.0}
-	out := rrfFuse(scores)
+	out := rrfFuseArms([][]int{coarseRankFromN(4), fineRankFromScores(scores)})
 
 	if len(out) != 4 {
 		t.Fatalf("expected 4 elements, got %d", len(out))
@@ -63,7 +91,7 @@ func TestRRFFuse_ReordersWhenScoresDisagree(t *testing.T) {
 	}
 }
 
-func TestRRFFuse_FineRankDominates(t *testing.T) {
+func TestRRFFuseArms_FineRankDominates(t *testing.T) {
 	// Extreme case: coarse rank strongly disagrees with fine rank.
 	// Coarse order: [0, 1, 2] (doc 0 is "best" in coarse)
 	// Fine scores:   [0, 0, 10] (doc 2 is "best" in fine)
@@ -77,7 +105,7 @@ func TestRRFFuse_FineRankDominates(t *testing.T) {
 	// With k=60, coarse and fine contribute roughly equally.
 	// The key property: RRF doesn't let either ranking dominate.
 	scores := []float64{0.0, 0.0, 10.0}
-	out := rrfFuse(scores)
+	out := rrfFuseArms([][]int{coarseRankFromN(3), fineRankFromScores(scores)})
 
 	if len(out) != 3 {
 		t.Fatalf("expected 3 elements, got %d", len(out))
@@ -92,11 +120,11 @@ func TestRRFFuse_FineRankDominates(t *testing.T) {
 	}
 }
 
-func TestRRFFuse_AllEqualScores(t *testing.T) {
+func TestRRFFuseArms_AllEqualScores(t *testing.T) {
 	// When all fine scores are equal, fine rank is arbitrary (stable sort
 	// preserves original order). RRF should still produce a valid permutation.
 	scores := []float64{5.0, 5.0, 5.0, 5.0}
-	out := rrfFuse(scores)
+	out := rrfFuseArms([][]int{coarseRankFromN(4), fineRankFromScores(scores)})
 
 	if len(out) != 4 {
 		t.Fatalf("expected 4 elements, got %d", len(out))
@@ -107,6 +135,32 @@ func TestRRFFuse_AllEqualScores(t *testing.T) {
 			t.Fatalf("invalid or duplicate index %d in output %v", idx, out)
 		}
 		seen[idx] = true
+	}
+}
+
+func TestRRFFuseArms_ThreeArms(t *testing.T) {
+	// Three-arm fusion: coarse + fine + domain rank.
+	// Coarse: [0, 1, 2, 3]
+	// Fine:   scores [1, 9, 5, 7] → fineRank [3, 0, 2, 1]
+	// Domain: [1, 0, 3, 2] (domain rank disagrees with both)
+	//
+	// RRF scores (k=60):
+	//   doc 0: 1/(60+0) + 1/(60+3) + 1/(60+1) = 0.01667 + 0.01587 + 0.01639 = 0.04894
+	//   doc 1: 1/(60+1) + 1/(60+0) + 1/(60+0) = 0.01639 + 0.01667 + 0.01667 = 0.04973 ← highest
+	//   doc 2: 1/(60+2) + 1/(60+2) + 1/(60+3) = 0.01613 + 0.01613 + 0.01587 = 0.04813
+	//   doc 3: 1/(60+3) + 1/(60+1) + 1/(60+2) = 0.01587 + 0.01639 + 0.01613 = 0.04839
+	//
+	// Expected fused order: [1, 0, 3, 2]
+	coarse := coarseRankFromN(4)
+	fine := fineRankFromScores([]float64{1.0, 9.0, 5.0, 7.0})
+	domain := []int{1, 0, 3, 2}
+	out := rrfFuseArms([][]int{coarse, fine, domain})
+
+	if len(out) != 4 {
+		t.Fatalf("expected 4 elements, got %d", len(out))
+	}
+	if out[0] != 1 {
+		t.Fatalf("expected doc 1 first (highest 3-arm RRF), got doc %d. full: %v", out[0], out)
 	}
 }
 

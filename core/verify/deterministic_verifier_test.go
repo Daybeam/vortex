@@ -98,7 +98,7 @@ func TestRunDeterministicChecks_AllPass(t *testing.T) {
 	checks := []schemas.DeterministicCheck{
 		{Type: "file_exists", Params: map[string]any{"path": "result.json"}},
 	}
-	passed, msg, failType := RunDeterministicChecks(context.Background(), dir, checks)
+	passed, msg, failType := RunDeterministicChecks(context.Background(), dir, checks, nil)
 	if !passed {
 		t.Errorf("expected all checks to pass, got msg=%q failType=%q", msg, failType)
 	}
@@ -110,7 +110,7 @@ func TestRunDeterministicChecks_FirstFailsShortCircuits(t *testing.T) {
 		{Type: "file_exists", Params: map[string]any{"path": "missing.txt"}},
 		{Type: "file_exists", Params: map[string]any{"path": "also_missing.txt"}},
 	}
-	passed, msg, failType := RunDeterministicChecks(context.Background(), dir, checks)
+	passed, msg, failType := RunDeterministicChecks(context.Background(), dir, checks, nil)
 	if passed {
 		t.Error("expected fail")
 	}
@@ -126,15 +126,102 @@ func TestRunDeterministicChecks_UnknownTypeSkipped(t *testing.T) {
 	checks := []schemas.DeterministicCheck{
 		{Type: "unknown_verifier", Params: map[string]any{}},
 	}
-	passed, _, _ := RunDeterministicChecks(context.Background(), t.TempDir(), checks)
+	passed, _, _ := RunDeterministicChecks(context.Background(), t.TempDir(), checks, nil)
 	if !passed {
 		t.Error("unknown verifier types should be skipped, not fail")
 	}
 }
 
 func TestRunDeterministicChecks_EmptyListPasses(t *testing.T) {
-	passed, _, _ := RunDeterministicChecks(context.Background(), t.TempDir(), nil)
+	passed, _, _ := RunDeterministicChecks(context.Background(), t.TempDir(), nil, nil)
 	if !passed {
 		t.Error("empty check list should pass")
+	}
+}
+
+func TestCommandPassVerifier_EnvInjection(t *testing.T) {
+	v := &CommandPassVerifier{}
+	dir := t.TempDir()
+
+	var cmd string
+	if runtime.GOOS == "windows" {
+		cmd = "echo hello"
+	} else {
+		cmd = "true"
+	}
+
+	taskCtx := &TaskCheckContext{
+		Charter: &schemas.TaskCharter{
+			Goals:    []string{"api.target.com", "*.target.com"},
+			NonGoals: []string{"example.com.evil.com"},
+		},
+	}
+	ctx := WithTaskCheckContext(context.Background(), taskCtx)
+	passed, msg, err := v.Verify(ctx, dir, map[string]any{
+		"command": cmd,
+		"env":     map[string]any{"TARGET_HOST": "{{target_host}}"},
+	})
+	if err != nil || !passed {
+		t.Errorf("expected pass with env injection, got passed=%v msg=%q err=%v", passed, msg, err)
+	}
+}
+
+func TestCommandPassVerifier_EnvTemplateSubstitution(t *testing.T) {
+	taskCtx := &TaskCheckContext{
+		Charter: &schemas.TaskCharter{
+			Goals:    []string{"api.target.com", "*.target.com"},
+			NonGoals: []string{"example.com.evil.com"},
+		},
+	}
+	got := resolveTemplate("{{charter_goals}}", taskCtx)
+	want := "api.target.com\n*.target.com"
+	if got != want {
+		t.Errorf("charter_goals: got %q, want %q", got, want)
+	}
+
+	got = resolveTemplate("{{charter_non_goals}}", taskCtx)
+	want = "example.com.evil.com"
+	if got != want {
+		t.Errorf("charter_non_goals: got %q, want %q", got, want)
+	}
+
+	got = resolveTemplate("{{target_host}}", taskCtx)
+	want = "api.target.com"
+	if got != want {
+		t.Errorf("target_host: got %q, want %q", got, want)
+	}
+}
+
+func TestCommandPassVerifier_EnvNilTaskCtx(t *testing.T) {
+	got := resolveTemplate("{{charter_goals}}", nil)
+	if got != "" {
+		t.Errorf("nil taskCtx should resolve to empty, got %q", got)
+	}
+
+	got = resolveTemplate("{{target_host}}", &TaskCheckContext{})
+	if got != "" {
+		t.Errorf("nil Charter should resolve to empty, got %q", got)
+	}
+}
+
+func TestCommandPassVerifier_EnvSanitization(t *testing.T) {
+	err := sanitizeEnvValue("clean value")
+	if err != nil {
+		t.Errorf("clean value should pass: %v", err)
+	}
+
+	err = sanitizeEnvValue("value with\nnewline")
+	if err == nil {
+		t.Error("newline in env value should be rejected")
+	}
+
+	err = sanitizeEnvValue("value with\rreturn")
+	if err == nil {
+		t.Error("carriage return in env value should be rejected")
+	}
+
+	err = sanitizeEnvValue("value with\x00null")
+	if err == nil {
+		t.Error("null byte in env value should be rejected")
 	}
 }

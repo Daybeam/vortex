@@ -94,16 +94,11 @@ type SubagentOutput struct {
 	ConfirmationRequired *ConfirmationContext `json:"confirmation_required,omitempty"`
 	Capability           string               `json:"capability"`
 	SkillIDs             []string             `json:"skill_ids"`
+	MCPUsed              []string             `json:"mcp_used,omitempty"`
+	Domain               string               `json:"domain,omitempty"`
 	TokenUsed            int                  `json:"token_used"`
 
 	Usage *Usage `json:"usage,omitempty"`
-}
-
-// ConfirmationEffect describes one side-effect of the operation.
-type ConfirmationEffect struct {
-	Kind      string `json:"kind"`           // delete|create|modify|send|grant
-	Target    string `json:"target"`         // JSONPath into $.arguments
-	CountFrom string `json:"count_from,omitempty"` // JSONPath into $.preview
 }
 
 // ConfirmationContext carries the information needed to render a confirmation
@@ -120,6 +115,13 @@ type ConfirmationContext struct {
 	Reversible bool                       `json:"reversible,omitempty"`
 	Arguments  map[string]any             `json:"arguments"`
 	Preview    *ConfirmationPreviewResult `json:"preview,omitempty"`
+}
+
+// ConfirmationEffect describes one side-effect of the operation.
+type ConfirmationEffect struct {
+	Kind      string `json:"kind"`
+	Target    string `json:"target"`
+	CountFrom string `json:"count_from,omitempty"`
 }
 
 // ConfirmationPreviewResult holds the output of a dry-run/preview tool call

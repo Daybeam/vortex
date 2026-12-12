@@ -373,7 +373,7 @@ func (s *DirectedEngine) verifyExitCriteria(ctx context.Context, graph *schemas.
 			}
 		}
 		workdir := s.taskRelativePath(graph.TaskID, ".")
-		passed, msg, failTypeStr := verify.RunDeterministicChecks(ctx, workdir, step.DeterministicChecks)
+		passed, msg, failTypeStr := verify.RunDeterministicChecks(ctx, workdir, step.DeterministicChecks, &verify.TaskCheckContext{Charter: graph.Charter})
 		if !passed {
 			failType := schemas.FailureLogicError
 			if failTypeStr == "schema_violation" {

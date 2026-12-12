@@ -86,6 +86,23 @@ type SkillAffinity struct {
 	IsSeed          bool      `json:"is_seed"`
 }
 
+// GeneratedTerm is a domain label in the agent-maintained terminology tree
+// (design §9). It mirrors GeneratedSkill's lifecycle shape but with a
+// different promotion criterion (separability, not success rate) and a
+// different merge grouping key (ParentID, not Capability).
+//
+// The terminology tree enables dynamic domain label normalization: when a
+// new label arrives, the mint gate (§9.2.1) checks exact → prefix → alias
+// before creating a new root, preventing label drift.
+type GeneratedTerm struct {
+	ID         string    `json:"id"`                   // normalized term, e.g. "finance/a-share"
+	ParentID   string    `json:"parent_id,omitempty"`  // empty = root; non-empty = child
+	UsageCount int       `json:"usage_count"`          // how many items carry this term
+	IsVerified bool      `json:"is_verified"`          // promoted from seed/probe to verified
+	Embedding  []float32 `json:"embedding,omitempty"`  // semantic vector for alias detection
+	AliasOf    string    `json:"alias_of,omitempty"`   // non-empty = this term is an alias of AliasOf
+}
+
 type GeneratedSkill struct {
 	ID          string    `json:"id"`
 	Description string    `json:"description"`
@@ -188,9 +205,9 @@ type FamilyStats struct {
 	VerifiedSampleCount int       `json:"verified_sample_count,omitempty"`
 	// ConsecutiveFailures tracks how many times in a row tasks in this
 	// family have failed with attributable causes. When >= 3, the family
-	// is temporarily excluded from the policy decision surface (沉降出
-	// 决策面). A single success resets it to 0. Memory-only: not
-	// persisted, resets to 0 on process restart.
+	// is temporarily excluded from the policy decision surface (sedimented
+	// out of the decision surface). A single success resets it to 0.
+	// Memory-only: not persisted, resets to 0 on process restart.
 	// Spec: docs/completed/2026-11-27/MEMORY_TWO_TIER_KEY.md §5 (P2 auto-eviction)
 	ConsecutiveFailures int `json:"-"`
 }

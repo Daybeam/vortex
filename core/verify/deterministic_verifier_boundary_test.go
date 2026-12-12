@@ -58,7 +58,7 @@ func TestRunDeterministicChecks_ConfinesPathsToTaskDir(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			passed, msg, _ := RunDeterministicChecks(context.Background(), taskDir, []schemas.DeterministicCheck{tt.check})
+			passed, msg, _ := RunDeterministicChecks(context.Background(), taskDir, []schemas.DeterministicCheck{tt.check}, nil)
 			if passed != tt.pass {
 				t.Fatalf("passed=%v, want %v: %s", passed, tt.pass, msg)
 			}
@@ -86,7 +86,7 @@ func TestRunDeterministicChecks_RejectsSymlinkEscape(t *testing.T) {
 	}
 	passed, _, _ := RunDeterministicChecks(context.Background(), taskDir, []schemas.DeterministicCheck{{
 		Type: "file_exists", Params: map[string]any{"path": "link.txt"},
-	}})
+	}}, nil)
 	if passed {
 		t.Fatal("symlink escape satisfied file_exists")
 	}

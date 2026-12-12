@@ -34,7 +34,9 @@ func (a *ConstraintAdapter) Resolve(provider string, schema map[string]any) (str
 		// Gemini uses response_mime_type: "application/json" and response_schema
 		return "response_schema", schema
 	default:
-		return "", nil
+		return "response_format", map[string]any{
+			"type": "json_object",
+		}
 	}
 }
 
