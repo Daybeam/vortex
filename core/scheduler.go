@@ -1,7 +1,6 @@
 package core
 
 import (
-	"github.com/daybeam/vortex/core/sieve"
 	"context"
 	"fmt"
 	"log"
@@ -13,8 +12,10 @@ import (
 
 	"github.com/daybeam/vortex/config"
 	"github.com/daybeam/vortex/core/cost"
+	"github.com/daybeam/vortex/core/grant"
 	"github.com/daybeam/vortex/core/jit"
 	"github.com/daybeam/vortex/core/obs"
+	"github.com/daybeam/vortex/core/sieve"
 	"github.com/daybeam/vortex/pkg/bootmetrics"
 	"github.com/daybeam/vortex/pkg/interfaces"
 	"github.com/daybeam/vortex/pkg/registry"
@@ -210,9 +211,23 @@ type DirectedEngine struct {
 	// Nil-safe: set by main*.go after construction.
 	// See docs/plan/STEP_PLAN_MODE_DESIGN.md §13.7.
 	costTracker *cost.CostTracker
+
+	// grantRegistry is the shared GrantRegistry for mount approvals.
+	// Nil-safe: initialized in NewDirectedEngine.
+	grantRegistry grant.Registry
+
+	// inputWaiters (P2-3) maps an MRTR decision ID to the tool goroutine
+	// blocked on its answer. SubmitDecisionWithPayload hands the answer to
+	// the channel instead of re-running the whole step.
+	inputWaiters map[string]chan inputAnswer
+	inputMu      sync.Mutex
 }
 
 const defaultMaxHashCacheEntries = 10000
+
+func (s *DirectedEngine) GrantRegistry() grant.Registry {
+	return s.grantRegistry
+}
 
 type NotificationRecord struct {
 	TaskID    string    `json:"task_id"`
@@ -265,6 +280,8 @@ func NewDirectedEngine(
 		decSem:              make(chan struct{}, 5), // audit NEW-P1: bound concurrent decision-resolution goroutines
 		staleTaskSnapshots:  make(map[string]*staleTaskState),
 		recentDecisions:     make(map[string]map[string]time.Time),
+		grantRegistry:       grant.NewRegistry(),
+		inputWaiters:        make(map[string]chan inputAnswer),
 	}
 	s.spawner.SignalField = sf
 
