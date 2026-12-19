@@ -39,6 +39,37 @@ func (h *ChatHarness) ToolDefinitions() []schemas.ToolDefinition {
 		}
 	}
 	tools = append(tools, schemas.ToolDefinition{
+		Name:        "say",
+		Description: "Speak text aloud as the AI streamer. Use this when you want to address the audience " +
+			"with spoken words. The text will be converted to speech and played through the audio output. " +
+			"Keep utterances short and natural — one sentence or phrase per call.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"text": map[string]any{
+					"type":        "string",
+					"description": "The text to speak aloud. Should be a natural spoken phrase, not markdown or code.",
+				},
+				"speed": map[string]any{
+					"type":        "string",
+					"description": "Speech speed: slow, normal (default), or fast.",
+					"enum":        []string{"slow", "normal", "fast"},
+				},
+				"emotion": map[string]any{
+					"type":        "string",
+					"description": "Emotional tone: neutral (default), happy, sad, or excited.",
+					"enum":        []string{"neutral", "happy", "sad", "excited"},
+				},
+				"interruptible": map[string]any{
+					"type":        "boolean",
+					"description": "Whether this speech can be interrupted by a newer one. Default true. " +
+						"Set false for critical announcements that must play in full.",
+				},
+			},
+			"required": []string{"text"},
+		},
+	})
+	tools = append(tools, schemas.ToolDefinition{
 		Name: "delegate_to_orchestrator",
 		Description: "Delegate a complex, multi-step task to the orchestrator (role-based subagent execution). " +
 			"USE THIS when the request spans several files/sources/sub-questions, needs several independent " +
@@ -112,6 +143,25 @@ func (h *ChatHarness) ToolDefinitions() []schemas.ToolDefinition {
 			},
 		},
 	})
+	if h.SystemStatusProvider != nil {
+		tools = append(tools, schemas.ToolDefinition{
+			Name: "orchestrator_system_status",
+			Description: "Query live system state: running tasks, schedules, roles, MCPs, skills, or engine health. " +
+				"Returns a JSON summary. Read-only — no mutations.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"topic": map[string]any{
+						"type": "string",
+						"description": "Which aspect of the system to query: \"tasks\" (running/queued/recent), " +
+							"\"schedules\" (active schedules with next-run), \"roles\" (role definitions), " +
+							"\"mcps\" (MCP servers with status), \"skills\" (skill definitions), \"health\" (engine health).",
+						"enum": []string{"tasks", "schedules", "roles", "mcps", "skills", "health"},
+					},
+				},
+			},
+		})
+	}
 	if h.ScheduleExec != nil {
 		tools = append(tools, scheduleToolDefs()...)
 	}
@@ -128,6 +178,15 @@ func (h *ChatHarness) ToolDefinitions() []schemas.ToolDefinition {
 		kept := tools[:0]
 		for _, t := range tools {
 			if !postDelegWorkTools[t.Name] {
+				kept = append(kept, t)
+			}
+		}
+		tools = kept
+	}
+	if h.UserTier == "public" {
+		kept := tools[:0]
+		for _, t := range tools {
+			if publicSafeTools[t.Name] {
 				kept = append(kept, t)
 			}
 		}

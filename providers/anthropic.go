@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/daybeam/vortex/config"
 	"github.com/daybeam/vortex/pkg/observability"
@@ -26,6 +27,12 @@ type AnthropicProvider struct {
 }
 
 func (p *AnthropicProvider) Name() string { return p.name }
+
+func init() {
+	RegisterProviderFactory("anthropic", func(cfg *config.ProviderConfig, _ config.ExternalRuntimes) (Provider, error) {
+		return &AnthropicProvider{cfg: cfg, name: cfg.Provider, client: SharedHTTPClient(120 * time.Second)}, nil
+	})
+}
 
 func (p *AnthropicProvider) StreamComplete(ctx context.Context, req CompleteRequest, onChunk func(string) error) (*ProviderResponse, error) {
 	baseURL := p.cfg.BaseURL

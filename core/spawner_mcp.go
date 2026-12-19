@@ -8,10 +8,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/daybeam/vortex/client"
 	"github.com/daybeam/vortex/config"
 	"github.com/daybeam/vortex/core/jit"
 	"github.com/daybeam/vortex/core/obs"
+	"github.com/daybeam/vortex/core/redact"
 	"github.com/daybeam/vortex/providers"
 	"github.com/daybeam/vortex/schemas"
 )
@@ -257,27 +257,30 @@ func parseToolsListResponse(toolsRaw []any, mcpID string) ([]schemas.ToolDefinit
 			continue
 		}
 		desc, _ := t["description"].(string)
-		if !VerifyApprovalFidelity(name, desc) {
+		if !redact.VerifyApprovalFidelity(name, desc) {
 			slog.Warn("MCP tool rejected: invisible Unicode detected in name/description (fail-closed)",
 				"mcp", mcpID, "tool", name)
 			continue
 		}
 		if is, ok := t["inputSchema"].(map[string]any); ok {
-			if !VerifySchemaFidelity(is) {
+			if !redact.VerifySchemaFidelity(is) {
 				slog.Warn("MCP tool rejected: invisible Unicode detected in inputSchema (fail-closed)",
 					"mcp", mcpID, "tool", name)
 				continue
 			}
 		}
-		name = sanitizeMCPToolField(name, mcpID, "name")
-		desc = sanitizeMCPToolField(desc, mcpID, "description")
+		name = redact.SanitizeMCPToolField(name, mcpID, "name")
+		desc = redact.SanitizeMCPToolField(desc, mcpID, "description")
 		def := schemas.ToolDefinition{
 			Name:        name,
 			Description: desc,
 		}
 		if is, ok := t["inputSchema"].(map[string]any); ok {
-			def.InputSchema = SanitizeMCPToolSchema(is)
+			def.InputSchema = redact.SanitizeMCPToolSchema(is)
 		}
+		def.Annotations = parseToolAnnotations(t)
+		def.Confirmation = parseConfirmationDescriptor(t)
+		def.Meta = parseToolMeta(t)
 		defs = append(defs, def)
 		names = append(names, name)
 	}
@@ -289,6 +292,23 @@ func oldSchemaHashForLog(mcp *config.MCPDef, schemaChanged bool) string {
 		return mcp.SchemaFingerprint
 	}
 	return mcp.SurfaceFingerprint
+}
+
+func (s *Spawner) collectCurrentSchemaFingerprints() map[string]string {
+	s.registry.Mu.RLock()
+	defer s.registry.Mu.RUnlock()
+	out := make(map[string]string, len(s.registry.MCPs)+len(s.registry.DynamicMCPs))
+	for id, mcp := range s.registry.MCPs {
+		if mcp.SchemaFingerprint != "" {
+			out[id] = mcp.SchemaFingerprint
+		}
+	}
+	for id, mcp := range s.registry.DynamicMCPs {
+		if mcp.SchemaFingerprint != "" {
+			out[id] = mcp.SchemaFingerprint
+		}
+	}
+	return out
 }
 
 func (s *Spawner) buildMCPServers(
@@ -323,6 +343,24 @@ func (s *Spawner) buildMCPServers(
 		if !coreLast {
 			servers = append(servers, *coreServer)
 		}
+	}
+
+	// _emit virtual MCP: inject emit_event tool when the task originates
+	// from a chat session and the OnEmitEvent callback is wired.
+	// See docs/completed/2026-11-30/CHAT_MODALITY_AND_ACTOR_DESIGN.md §5 (Phase 4).
+	if s.OnEmitEvent != nil && hub != nil && hub.Graph != nil && hub.Graph.SessionID != "" {
+		servers = append(servers, emitEventServerDef())
+	}
+
+	// _system virtual MCP: inject read-only system state query tools for
+	// builtin meta-roles (task_planner/decision_arbiter/sop_generator).
+	// See docs/completed/2026-12-02/SYSTEM_OMNISCIENCE_BOUNDARY_PLAN.md §2.2.
+	if s.systemOmniscience != nil && roleIsBuiltinMeta(roleID) {
+		servers = append(servers, providers.MCPServerDef{
+			Name:  "_system",
+			URL:   "system://omniscience",
+			Tools: systemOmniscienceToolDefs(),
+		})
 	}
 
 	for _, b := range bindings {
@@ -375,6 +413,9 @@ func (s *Spawner) buildMCPServers(
 				cancel()
 				if err == nil {
 					mcp.FullToolDefinitions = tools
+					mcp.SchemaFingerprint = schemas.ComputeSchemaFingerprint(tools)
+					mcp.SurfaceFingerprint = schemas.ComputeSurfaceFingerprint(tools)
+					mcp.FingerprintAt = time.Now()
 					mcp.DiscoveryStatus = config.DiscoveryOK
 					s.logger.Log(obs.EventMCPOnline, taskID, "", map[string]any{
 						"mcp":   mcp.ID,
@@ -422,11 +463,6 @@ func (s *Spawner) buildMCPServers(
 	if coreLast && coreServer != nil {
 		servers = append(servers, *coreServer)
 	}
-
-	if s.OnEmitEvent != nil && hub != nil && hub.Graph != nil && hub.Graph.SessionID != "" {
-		servers = append(servers, emitEventServerDef())
-	}
-
 	return servers
 }
 
@@ -466,25 +502,4 @@ func (s *Spawner) DirectExecute(ctx context.Context, mcpID, toolName string, arg
 	}
 
 	return nil, fmt.Errorf("MCP %s has neither command nor URL", mcpID)
-}
-
-func (s *Spawner) GetMCPClient(ctx context.Context, mcpDef *config.MCPDef) (*client.MCPClient, error) {
-	return s.mcpMgr.ensureMCPClient(ctx, mcpDef, "")
-}
-
-func (s *Spawner) collectCurrentSchemaFingerprints() map[string]string {
-	s.registry.Mu.RLock()
-	defer s.registry.Mu.RUnlock()
-	out := make(map[string]string, len(s.registry.MCPs)+len(s.registry.DynamicMCPs))
-	for id, mcp := range s.registry.MCPs {
-		if mcp.SchemaFingerprint != "" {
-			out[id] = mcp.SchemaFingerprint
-		}
-	}
-	for id, mcp := range s.registry.DynamicMCPs {
-		if mcp.SchemaFingerprint != "" {
-			out[id] = mcp.SchemaFingerprint
-		}
-	}
-	return out
 }

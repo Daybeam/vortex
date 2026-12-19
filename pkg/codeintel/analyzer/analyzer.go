@@ -25,6 +25,7 @@ type GoAnalyzer struct {
 	fset     *token.FileSet
 	packages map[string]*analyzedPkg // pkgPath -> analyzed package
 	overlay  map[string]string       // file -> override content (for virtual edits)
+	graph    *callGraph              // object-keyed edge table (built after Index)
 }
 
 type analyzedPkg struct {
@@ -64,8 +65,9 @@ func (a *GoAnalyzer) Index() error {
 
 	a.fset = token.NewFileSet()
 	a.packages = make(map[string]*analyzedPkg)
+	a.graph = nil // reset; rebuilt after indexing completes
 
-	return filepath.WalkDir(a.rootDir, func(path string, d os.DirEntry, err error) error {
+	err := filepath.WalkDir(a.rootDir, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
@@ -77,6 +79,13 @@ func (a *GoAnalyzer) Index() error {
 		}
 		return nil
 	})
+
+	// Build the call graph from the freshly indexed packages.
+	// Must be under write lock (already held). If indexing produced no
+	// packages, buildCallGraph produces an empty graph — not nil.
+	a.buildCallGraph()
+
+	return err
 }
 
 func (a *GoAnalyzer) indexDir(dir string) error {
@@ -245,13 +254,14 @@ func (a *GoAnalyzer) FindReferences(name string, defFile string) []t.Reference {
 }
 
 // GetCallees returns all functions called by the given function.
+// Uses the call graph edge table for O(edges) lookup instead of O(files×symbols)
+// AST traversal. Deduplication uses object identity (types.Object pointer).
 func (a *GoAnalyzer) GetCallees(funcName string, file string) []t.Symbol {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 
-	var results []t.Symbol
-	seen := make(map[string]bool)
-
+	// Find the target (caller) object — use file suffix to disambiguate
+	var target types.Object
 	for _, pkg := range a.packages {
 		for _, f := range pkg.files {
 			ast.Inspect(f, func(n ast.Node) bool {
@@ -263,43 +273,11 @@ func (a *GoAnalyzer) GetCallees(funcName string, file string) []t.Symbol {
 				if file != "" && !strings.HasSuffix(fpos.Filename, file) {
 					return true
 				}
-				// Found the function, walk its body for calls
-				ast.Inspect(fd.Body, func(inner ast.Node) bool {
-					call, ok := inner.(*ast.CallExpr)
-					if !ok {
-						return true
-					}
-					calleeName := exprName(call.Fun)
-					if calleeName == "" || seen[calleeName] {
-						return true
-					}
-					seen[calleeName] = true
-					// Look up the callee symbol
-					syms := a.findSymbolByExpr(call.Fun, pkg)
-					results = append(results, syms...)
-					return true
-				})
+				target = pkg.info.Defs[fd.Name]
 				return false
 			})
-		}
-	}
-	return results
-}
-
-// GetCallers returns all functions that call the given function.
-func (a *GoAnalyzer) GetCallers(funcName string) []t.Symbol {
-	a.mu.RLock()
-	defer a.mu.RUnlock()
-
-	// Find the target object first
-	var target types.Object
-	for _, pkg := range a.packages {
-		for ident, obj := range pkg.info.Defs {
-			if obj != nil && ident.Name == funcName {
-				if _, ok := obj.(*types.Func); ok {
-					target = obj
-					break
-				}
+			if target != nil {
+				break
 			}
 		}
 		if target != nil {
@@ -307,54 +285,69 @@ func (a *GoAnalyzer) GetCallers(funcName string) []t.Symbol {
 		}
 	}
 
-	if target == nil {
+	if target == nil || a.graph == nil {
 		return nil
 	}
 
-	var callers []t.Symbol
-	seen := make(map[string]bool)
+	// Query the forward edge table
+	edges := a.graph.out[target]
+	var callees []t.Symbol
+	seen := make(map[types.Object]bool)
+	for _, edge := range edges {
+		if seen[edge.Callee] {
+			continue
+		}
+		seen[edge.Callee] = true
+		if sym, ok := a.objectToSymbol(edge.Callee, nil); ok {
+			callees = append(callees, sym)
+		}
+	}
+	return callees
+}
 
+// GetCallers returns all functions that call the given function.
+// defFile optionally disambiguates among same-named symbols across packages
+// (suffix match, same pattern as FindReferences).
+func (a *GoAnalyzer) GetCallers(funcName string, defFile string) []t.Symbol {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+
+	// Find the target object — use defFile suffix to disambiguate when provided
+	var target types.Object
 	for _, pkg := range a.packages {
-		for _, f := range pkg.files {
-			ast.Inspect(f, func(n ast.Node) bool {
-				fd, ok := n.(*ast.FuncDecl)
-				if !ok {
-					return true
-				}
-				// Check if this function calls our target
-				callsTarget := false
-				ast.Inspect(fd.Body, func(inner ast.Node) bool {
-					call, ok := inner.(*ast.CallExpr)
-					if !ok {
-						return true
-					}
-					if ident, ok := call.Fun.(*ast.Ident); ok {
-						if obj := pkg.info.Uses[ident]; obj == target {
-							callsTarget = true
-						}
-					}
-					if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
-						if obj := pkg.info.Uses[sel.Sel]; obj == target {
-							callsTarget = true
-						}
-					}
-					return true
-				})
+		for ident, obj := range pkg.info.Defs {
+			if obj == nil || ident.Name != funcName {
+				continue
+			}
+			if _, ok := obj.(*types.Func); !ok {
+				continue
+			}
+			pos := a.fset.Position(obj.Pos())
+			if defFile == "" || strings.HasSuffix(pos.Filename, defFile) {
+				target = obj
+				break
+			}
+		}
+		if target != nil {
+			break
+		}
+	}
 
-				if callsTarget {
-					obj := pkg.info.Defs[fd.Name]
-					if obj != nil {
-						key := obj.Pkg().Path() + "." + obj.Name()
-						if !seen[key] {
-							seen[key] = true
-							if sym, ok := a.objectToSymbol(obj, pkg); ok {
-								callers = append(callers, sym)
-							}
-						}
-					}
-				}
-				return true
-			})
+	if target == nil || a.graph == nil {
+		return nil
+	}
+
+	// Query the reverse edge table — O(edges) instead of O(files×symbols)
+	edges := a.graph.in[target]
+	var callers []t.Symbol
+	seen := make(map[types.Object]bool)
+	for _, edge := range edges {
+		if seen[edge.Caller] {
+			continue
+		}
+		seen[edge.Caller] = true
+		if sym, ok := a.objectToSymbol(edge.Caller, nil); ok {
+			callers = append(callers, sym)
 		}
 	}
 	return callers
@@ -507,7 +500,7 @@ func (a *GoAnalyzer) SymbolView(name string, file string) (*t.SymbolView, error)
 
 	view := &t.SymbolView{
 		Symbol:     sym,
-		Callers:    a.GetCallers(name),
+		Callers:    a.GetCallers(name, file),
 		Callees:    a.GetCallees(name, file),
 		References: a.FindReferences(name, file),
 	}
@@ -522,35 +515,92 @@ func (a *GoAnalyzer) SymbolView(name string, file string) (*t.SymbolView, error)
 	return view, nil
 }
 
-// ImpactAnalysis computes the blast radius of changing a symbol.
-func (a *GoAnalyzer) ImpactAnalysis(symbolName string, file string) (*t.ImpactResult, error) {
-	syms := a.FindSymbol(symbolName)
-	if len(syms) == 0 {
-		return nil, fmt.Errorf("symbol %q not found", symbolName)
+// Impact performs budget-aware BFS impact analysis with configurable direction.
+// It replaces the legacy 2-level hardcoded BFS with a graph-based traversal
+// that respects MaxDepth/MaxNodes budgets and reports truncation.
+func (a *GoAnalyzer) Impact(q t.ImpactQuery) (*t.ImpactResult, error) {
+	a.mu.RLock()
+
+	if a.graph == nil {
+		a.mu.RUnlock()
+		return nil, fmt.Errorf("not indexed")
 	}
 
-	directCallers := a.GetCallers(symbolName)
-
-	// BFS for indirect callers (2 levels deep to avoid explosion)
-	indirectSeen := make(map[string]bool)
-	for _, dc := range directCallers {
-		indirectSeen[dc.Package+"."+dc.Name] = true
+	target := a.findTargetObject(q.Symbol, q.File)
+	if target == nil {
+		a.mu.RUnlock()
+		return nil, fmt.Errorf("symbol %q not found", q.Symbol)
 	}
-	var indirect []t.Symbol
-	for _, dc := range directCallers {
-		secondLevel := a.GetCallers(dc.Name)
-		for _, sl := range secondLevel {
-			key := sl.Package + "." + sl.Name
-			if !indirectSeen[key] {
-				indirectSeen[key] = true
-				indirect = append(indirect, sl)
+
+	// Apply budget defaults
+	maxDepth := q.Budget.MaxDepth
+	if maxDepth <= 0 {
+		maxDepth = 6
+	}
+	maxNodes := q.Budget.MaxNodes
+	if maxNodes <= 0 {
+		maxNodes = 200
+	}
+
+	direction := q.Direction
+	if direction == "" {
+		direction = "upstream"
+	}
+
+	// BFS traversal
+	var visited map[types.Object]int
+	var truncated bool
+	var depthReached int
+
+	if direction == "both" {
+		upVisited, upTrunc, upDepth := a.graph.bfs(target, "upstream", maxDepth, maxNodes)
+		downVisited, downTrunc, downDepth := a.graph.bfs(target, "downstream", maxDepth, maxNodes)
+		// Merge: downstream nodes use negative hop to distinguish direction
+		visited = upVisited
+		for obj, hop := range downVisited {
+			if obj != target {
+				if _, exists := visited[obj]; !exists {
+					visited[obj] = -hop
+				}
 			}
 		}
+		truncated = upTrunc || downTrunc
+		depthReached = upDepth
+		if downDepth > depthReached {
+			depthReached = downDepth
+		}
+	} else {
+		visited, truncated, depthReached = a.graph.bfs(target, direction, maxDepth, maxNodes)
+	}
+
+	// Build direct/indirect lists and compute severity
+	var direct, indirect []t.Symbol
+	severity := 0.0
+	for obj, hop := range visited {
+		if obj == target {
+			continue
+		}
+		sym, ok := a.objectToSymbol(obj, nil)
+		if !ok {
+			continue
+		}
+		absHop := hop
+		if absHop < 0 {
+			absHop = -absHop
+		}
+		if absHop == 1 {
+			direct = append(direct, sym)
+		} else {
+			indirect = append(indirect, sym)
+		}
+		// severity: fan_in(node) / hop (1-hop weight=1, 2-hop=0.5, ...)
+		fanIn := len(a.graph.in[obj])
+		severity += float64(fanIn) / float64(absHop)
 	}
 
 	// Collect affected files
 	fileSet := make(map[string]bool)
-	for _, s := range directCallers {
+	for _, s := range direct {
 		fileSet[s.File] = true
 	}
 	for _, s := range indirect {
@@ -561,34 +611,191 @@ func (a *GoAnalyzer) ImpactAnalysis(symbolName string, file string) (*t.ImpactRe
 		affectedFiles = append(affectedFiles, f)
 	}
 
-	// Risk assessment
-	total := len(directCallers) + len(indirect)
+	// Risk level based on severity (not raw count)
 	risk := "low"
 	switch {
-	case total > 20:
+	case severity > 20:
 		risk = "critical"
-	case total > 10:
+	case severity > 10:
 		risk = "high"
-	case total > 3:
+	case severity > 3:
 		risk = "medium"
 	}
 
-	var implementors []t.Symbol
-	if len(syms) > 0 && syms[0].Kind == t.KindInterface {
-		implementors = a.GetImplementors(symbolName)
-		if len(implementors) > 5 {
-			risk = "critical"
+	// Check if target is interface (for implementors lookup after unlock)
+	targetSym, _ := a.objectToSymbol(target, nil)
+	isInterface := targetSym.Kind == t.KindInterface
+	unresolved := a.graph.unresolved
+
+	a.mu.RUnlock()
+
+	result := &t.ImpactResult{
+		TargetSymbol:    q.Symbol,
+		DirectCallers:   direct,
+		IndirectCallers: indirect,
+		AffectedFiles:   affectedFiles,
+		RiskLevel:       risk,
+		Truncated:       truncated,
+		Direction:       direction,
+		DepthReached:    depthReached,
+		RiskBasis: fmt.Sprintf(
+			"direct=%d indirect=%d max_depth=%d severity=%.1f",
+			len(direct), len(indirect), depthReached, severity,
+		),
+		UnresolvedCalls: unresolved,
+	}
+
+	// Interface implementors (outside lock — GetImplementors acquires its own)
+	if isInterface {
+		result.Implementors = a.GetImplementors(q.Symbol)
+		if len(result.Implementors) > 5 {
+			result.RiskLevel = "critical"
 		}
 	}
 
-	return &t.ImpactResult{
-		TargetSymbol:    symbolName,
-		DirectCallers:   directCallers,
-		IndirectCallers: indirect,
-		Implementors:    implementors,
-		AffectedFiles:   affectedFiles,
-		RiskLevel:       risk,
-	}, nil
+	return result, nil
+}
+
+// ImpactAnalysis is a legacy compatibility wrapper for Impact.
+// It performs upstream-only analysis with default budget.
+func (a *GoAnalyzer) ImpactAnalysis(symbolName string, file string) (*t.ImpactResult, error) {
+	return a.Impact(t.ImpactQuery{
+		Symbol: symbolName,
+		File:   file,
+	})
+}
+
+// findTargetObject finds a types.Object by name, optionally disambiguated by file suffix.
+// Must be called under read lock.
+func (a *GoAnalyzer) findTargetObject(name, file string) types.Object {
+	for _, pkg := range a.packages {
+		for ident, obj := range pkg.info.Defs {
+			if obj == nil || ident.Name != name {
+				continue
+			}
+			pos := a.fset.Position(obj.Pos())
+			if file == "" || strings.HasSuffix(pos.Filename, file) {
+				return obj
+			}
+		}
+	}
+	return nil
+}
+
+// Trace finds the shortest call path from one symbol to another.
+// Returns three states: found (path exists), not found (no path),
+// truncated (search exceeded MaxDepth, path may exist).
+func (a *GoAnalyzer) Trace(q t.TraceQuery) (*t.TraceResult, error) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+
+	if a.graph == nil {
+		return nil, fmt.Errorf("not indexed")
+	}
+
+	from := a.findTargetObject(q.From, q.FromFile)
+	if from == nil {
+		return nil, fmt.Errorf("symbol %q not found", q.From)
+	}
+	to := a.findTargetObject(q.To, q.ToFile)
+	if to == nil {
+		return nil, fmt.Errorf("symbol %q not found", q.To)
+	}
+
+	// Same symbol — trivial path
+	if from == to {
+		sym, _ := a.objectToSymbol(from, nil)
+		return &t.TraceResult{
+			From:  q.From,
+			To:    q.To,
+			Found: true,
+			Path: []t.TraceStep{{
+				Symbol: sym.Name,
+				File:   sym.File,
+				Kind:   "start",
+			}},
+		}, nil
+	}
+
+	maxDepth := q.MaxDepth
+	if maxDepth <= 0 {
+		maxDepth = 6
+	}
+
+	// BFS from From (downstream) to find To
+	visited := map[types.Object]int{from: 0}
+	predecessor := map[types.Object]types.Object{}
+	predEdge := map[types.Object]GraphEdge{}
+	currentLevel := []types.Object{from}
+	depthReached := 0
+	found := false
+
+	for depth := 1; depth <= maxDepth && len(currentLevel) > 0 && !found; depth++ {
+		var nextLevel []types.Object
+		for _, node := range currentLevel {
+			for _, edge := range a.graph.out[node] {
+				neighbor := edge.Callee
+				if _, seen := visited[neighbor]; !seen {
+					visited[neighbor] = depth
+					predecessor[neighbor] = node
+					predEdge[neighbor] = edge
+					nextLevel = append(nextLevel, neighbor)
+					if neighbor == to {
+						found = true
+						depthReached = depth
+						break
+					}
+				}
+			}
+			if found {
+				break
+			}
+		}
+		if !found {
+			currentLevel = nextLevel
+			if len(currentLevel) > 0 {
+				depthReached = depth
+			}
+		}
+	}
+
+	result := &t.TraceResult{
+		From: q.From,
+		To:   q.To,
+	}
+
+	if found {
+		result.Found = true
+		// Reconstruct path from To back to From
+		var path []t.TraceStep
+		current := to
+		for current != from {
+			edge := predEdge[current]
+			sym, ok := a.objectToSymbol(current, nil)
+			if ok {
+				path = append([]t.TraceStep{{
+					Symbol: sym.Name,
+					File:   edge.File,
+					Kind:   "call",
+				}}, path...)
+			}
+			current = predecessor[current]
+		}
+		// Add From as the first step
+		fromSym, _ := a.objectToSymbol(from, nil)
+		if fromSym.Name != "" {
+			path = append([]t.TraceStep{{
+				Symbol: fromSym.Name,
+				File:   fromSym.File,
+				Kind:   "start",
+			}}, path...)
+		}
+		result.Path = path
+	} else if depthReached >= maxDepth {
+		result.Truncated = true
+	}
+
+	return result, nil
 }
 
 // SearchCode performs a text search across all indexed Go files.
@@ -674,8 +881,10 @@ func (a *GoAnalyzer) objectToSymbol(obj types.Object, pkg *analyzedPkg) (t.Symbo
 		return t.Symbol{}, false
 	}
 
-	// Attach doc comment
-	sym.DocComment = a.findDocComment(obj, pkg)
+	// Attach doc comment (skip when pkg is nil — graph query path has no pkg context)
+	if pkg != nil {
+		sym.DocComment = a.findDocComment(obj, pkg)
+	}
 	return sym, true
 }
 
@@ -741,4 +950,17 @@ func exprName(expr ast.Expr) string {
 		return exprName(e.X) + "." + e.Sel.Name
 	}
 	return ""
+}
+
+// callCalleeObject extracts the types.Object for the callee in a CallExpr,
+// using info.Uses for object-identity resolution. Returns nil for
+// function values, closures, and other non-statically-resolvable calls.
+func callCalleeObject(call *ast.CallExpr, pkg *analyzedPkg) types.Object {
+	switch fun := call.Fun.(type) {
+	case *ast.Ident:
+		return pkg.info.Uses[fun]
+	case *ast.SelectorExpr:
+		return pkg.info.Uses[fun.Sel]
+	}
+	return nil
 }

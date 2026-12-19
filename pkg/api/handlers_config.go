@@ -279,6 +279,32 @@ func (h *APIHandler) UpdateSOPHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 // UpdateSystemHandler handles /api/config/update-system (POST).
+// systemFieldSpec describes a single updatable system config field.
+// Adding a new field only requires appending to systemFieldSpecs — no
+// changes to UpdateSystemHandler itself.
+type systemFieldSpec struct {
+	JSONKey   string
+	PatchPath string
+	Validate  func(json.RawMessage) error // optional; called before generating PatchOp
+}
+
+// systemFieldSpecs is the registry of all updatable system config fields.
+// Each entry maps a JSON request key to its JSON Patch path, with an
+// optional validator for fields that need pre-write checks (e.g. api_keys).
+var systemFieldSpecs = []systemFieldSpec{
+	{"confidence_threshold", "/system/confidence_threshold", nil},
+	{"max_decision_outcomes", "/system/max_decision_outcomes", nil},
+	{"max_context_keep", "/system/max_context_keep", nil},
+	{"default_jit_ttl", "/system/default_jit_ttl", nil},
+	{"swarm_fallback_delay", "/system/swarm_fallback_delay", nil},
+	{"bookmarks", "/system/bookmarks", nil},
+	{"external_interceptors", "/system/external_interceptors", nil},
+	{"swarm_mode_enabled", "/swarm_mode_enabled", nil},
+	{"delegation_mode", "/system/delegation_mode", nil},
+	{"require_plan_review", "/require_plan_review", nil},
+	{"api_keys", "/system/api_keys", validateNamedAPIKeysRaw},
+}
+
 func (h *APIHandler) UpdateSystemHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -291,69 +317,31 @@ func (h *APIHandler) UpdateSystemHandler(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	var req struct {
-		ConfidenceThreshold  float64               `json:"confidence_threshold"`
-		MaxDecisionOutcomes  int                   `json:"max_decision_outcomes"`
-		MaxContextKeep       int                   `json:"max_context_keep"`
-		DefaultJITTTL        int                   `json:"default_jit_ttl"`
-		SwarmModeEnabled     bool                  `json:"swarm_mode_enabled"`
-		SwarmFallbackDelay   int                   `json:"swarm_fallback_delay"`
-		Bookmarks            []string              `json:"bookmarks"`
-		ExternalInterceptors []config.PluginConfig `json:"external_interceptors"`
-		DelegationMode       bool                  `json:"delegation_mode"`
-		RequirePlanReview    bool                  `json:"require_plan_review"`
-		APIKeys              []config.NamedAPIKey  `json:"api_keys"`
-	}
-
-	if err := json.Unmarshal(body, &req); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-
-	// Unmarshalling into the struct above leaves every key that the caller
-	// omitted at its zero value, so ops have to be keyed off the set of fields
-	// actually present in the body. Regression (2026-08-21 on the MCP side,
-	// still live here until now): patching unconditionally let a one-field POST
-	// zero out every other production setting.
+	// Parse the body as a raw key→JSON map so we can distinguish fields the
+	// caller actually sent from zero-valued defaults. This is the same
+	// present-detection logic as before, just without the intermediate struct.
 	var present map[string]json.RawMessage
 	if err := json.Unmarshal(body, &present); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 
-	// O24-3 follow-up: named keys now have a supported write path (they were
-	// hand-edit-only, and edits outside CommitOps are neither attributable nor
-	// durable). This route sits on adminMux in the web edition, so public-tier
-	// keys cannot reach it there; the desktop edition has one mux and treats
-	// every accepted key as the operator (O24-2, pre-existing).
-	_, writesKeys := present["api_keys"]
-	if writesKeys {
-		if err := validateNamedAPIKeys(req.APIKeys); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-	}
-
 	var ops []config.PatchOp
-	addField := func(key, path string, val any) {
-		if _, ok := present[key]; !ok {
-			return
+	for _, spec := range systemFieldSpecs {
+		raw, ok := present[spec.JSONKey]
+		if !ok {
+			continue
 		}
-		b, _ := json.Marshal(val)
-		ops = append(ops, config.PatchOp{Op: config.OpReplace, Path: path, Value: json.RawMessage(b)})
+		if spec.Validate != nil {
+			if err := spec.Validate(raw); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+		}
+		ops = append(ops, config.PatchOp{Op: config.OpReplace, Path: spec.PatchPath, Value: raw})
 	}
 
-	addField("confidence_threshold", "/system/confidence_threshold", req.ConfidenceThreshold)
-	addField("max_decision_outcomes", "/system/max_decision_outcomes", req.MaxDecisionOutcomes)
-	addField("max_context_keep", "/system/max_context_keep", req.MaxContextKeep)
-	addField("default_jit_ttl", "/system/default_jit_ttl", req.DefaultJITTTL)
-	addField("swarm_fallback_delay", "/system/swarm_fallback_delay", req.SwarmFallbackDelay)
-	addField("bookmarks", "/system/bookmarks", req.Bookmarks)
-	addField("external_interceptors", "/system/external_interceptors", req.ExternalInterceptors)
-	addField("swarm_mode_enabled", "/swarm_mode_enabled", req.SwarmModeEnabled)
-	addField("delegation_mode", "/system/delegation_mode", req.DelegationMode)
-	addField("require_plan_review", "/require_plan_review", req.RequirePlanReview)
-	addField("api_keys", "/system/api_keys", req.APIKeys)
+	_, writesKeys := present["api_keys"]
 
 	if len(ops) > 0 {
 		if err := h.App.Registry.CommitOps(ops, "api_user", ""); err != nil {
@@ -401,6 +389,16 @@ func validateNamedAPIKeys(keys []config.NamedAPIKey) error {
 		seen[k.Key] = true
 	}
 	return nil
+}
+
+// validateNamedAPIKeysRaw unmarshals raw JSON into []NamedAPIKey and delegates
+// to validateNamedAPIKeys. Used as the Validate callback in systemFieldSpecs.
+func validateNamedAPIKeysRaw(raw json.RawMessage) error {
+	var keys []config.NamedAPIKey
+	if err := json.Unmarshal(raw, &keys); err != nil {
+		return err
+	}
+	return validateNamedAPIKeys(keys)
 }
 
 // MCPsHandler handles GET /api/mcps — list all MCPs (static + dynamic).

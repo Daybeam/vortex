@@ -199,7 +199,12 @@ type ChatHarness struct {
 	// When non-nil, each indexed turn is processed by the core.SegmentManager
 	// for topic segmentation (STAY/SEAL decisions). See CONTEXT_ARCHIVE_TOPIC_SEGMENTATION_DESIGN.md §3.1.
 	Segments       *core.SegmentManager
-	SkillQuickPath func(query string) *QuickPathMatch // verified-skill quick path hook
+	SkillQuickPath func(query string) *QuickPathMatch
+
+	SystemStatusProvider func(topic string) string
+	AudioSink            *AudioSink
+	UserTier             string
+	SpeechModeEnabled    bool
 }
 
 // buildTurnContext returns the per-turn retrieval block, or "".
@@ -208,20 +213,6 @@ type ChatHarness struct {
 // prompt so that the prefix (system + history) stays byte-identical between
 // turns and the provider can reuse its KV cache. Retrieval is keyed on the
 // latest user message, so it can only ever be tail-stable, never prefix-stable.
-// SetProjectResolver injects the taskID→projectID resolver.
-// Nil-safe: when nil, ProjectOf returns "default".
-func (h *ChatHarness) SetProjectResolver(r func(taskID string) string) {
-	h.projectResolver = r
-}
-
-// ProjectOf returns the project space identifier for the given task.
-// Returns "default" when no resolver is wired.
-func (h *ChatHarness) ProjectOf(taskID string) string {
-	if h.projectResolver == nil {
-		return "default"
-	}
-	return h.projectResolver(taskID)
-}
 
 func (h *ChatHarness) buildTurnContext(query, taskID string) string {
 	if h.Archive == nil || strings.TrimSpace(query) == "" {

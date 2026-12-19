@@ -11,6 +11,7 @@ import (
 
 	"github.com/daybeam/vortex/config"
 	"github.com/daybeam/vortex/pkg/env"
+	"github.com/daybeam/vortex/pkg/pluginverify"
 )
 
 // ExternalScriptProvider executes scripts as sub-processes. Python and JS are
@@ -69,6 +70,21 @@ func NewExternalScriptProvider(cfg *config.ProviderConfig, scriptPath string, ru
 		exePath:    exePath,
 		extraArgs:  extraArgs,
 	}, nil
+}
+
+func init() {
+	RegisterProviderFactory("external", func(cfg *config.ProviderConfig, runtimes config.ExternalRuntimes) (Provider, error) {
+		scriptPath, _ := cfg.Extra["script_path"].(string)
+		if scriptPath == "" {
+			return nil, fmt.Errorf("external provider requires extra.script_path")
+		}
+		if hash, _ := cfg.Extra["sha256"].(string); hash != "" {
+			if err := pluginverify.VerifyScriptIntegrity(scriptPath, hash); err != nil {
+				return nil, fmt.Errorf("external provider: %w", err)
+			}
+		}
+		return NewExternalScriptProvider(cfg, scriptPath, runtimes)
+	})
 }
 
 func (p *ExternalScriptProvider) Name() string {

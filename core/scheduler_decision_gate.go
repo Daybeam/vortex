@@ -98,9 +98,33 @@ func (s *DirectedEngine) addDecision(
 	ctx map[string]any,
 	options []string,
 ) {
+	s.addDecisionInternal(graph, step, dtype, ctx, options, true)
+}
+
+// addInputDecision creates an MRTR input decision WITHOUT auto-resolution:
+// the step goroutine is synchronously waiting for the answer, so a decider
+// racing the human would consume the decision out from under that waiter.
+func (s *DirectedEngine) addInputDecision(
+	graph *schemas.TaskGraph,
+	step *schemas.Step,
+	dtype schemas.DecisionType,
+	ctx map[string]any,
+	options []string,
+) *schemas.Decision {
+	return s.addDecisionInternal(graph, step, dtype, ctx, options, false)
+}
+
+func (s *DirectedEngine) addDecisionInternal(
+	graph *schemas.TaskGraph,
+	step *schemas.Step,
+	dtype schemas.DecisionType,
+	ctx map[string]any,
+	options []string,
+	autoResolve bool,
+) *schemas.Decision {
 	// audit L8 (2026-11-05): nil guard — step is required (dereferenced below).
 	if graph == nil || step == nil {
-		return
+		return nil
 	}
 	// Inject available models for dynamic escalation (MADMDE)
 	if ctx == nil {
@@ -214,7 +238,7 @@ func (s *DirectedEngine) addDecision(
 	// lose the cancellation/failure. TestDelegationMode_CancelTask relies on this.
 	if isTerminalStatus(graph.Status) {
 		s.Mu.Unlock()
-		return
+		return nil
 	}
 	if dtype != schemas.DecisionHumanApprovalRequired {
 		if failureClass, _ := ctx["failure_class"].(string); failureClass != "" {
@@ -246,8 +270,12 @@ func (s *DirectedEngine) addDecision(
 
 	// E5 fix (2026-10-02): NonInteractive auto-resolution. The full strategy
 	// and risk-tier rationale lives on maybeAutoResolveNonInteractive, which
-	// this call defers to.
-	s.maybeAutoResolveNonInteractive(graph, step, dec, dtype, ctx, options)
+	// this call defers to. MRTR input decisions deliberately skip it: a
+	// synchronous tool goroutine is waiting on this exact decision ID.
+	if autoResolve {
+		s.maybeAutoResolveNonInteractive(graph, step, dec, dtype, ctx, options)
+	}
+	return dec
 }
 
 // publishDecisionEvent emits the DecisionRequired log + event with the D7
@@ -613,11 +641,11 @@ Do not include any text outside the JSON object.`,
 		dtype, ctx, strings.Join(options, ", "), string(schemaJSON))
 
 	res, err := s.spawner.Spawn(s.lifecycleCtx, &SpawnRequest{
-		TaskID:      taskID,
-		StepID:      stepID + "_decider_struct",
-		RoleID:      roleID,
-		Task:        prompt,
-		RoutingMode: schemas.RoutingModeLegacy,
+		TaskID:           taskID,
+		StepID:           stepID + "_decider_struct",
+		RoleID:           roleID,
+		Task:             prompt,
+		RoutingMode:      schemas.RoutingModeLegacy,
 		SubmitterIsAdmin: submitterIsAdmin,
 		OwnerID:          ownerID,
 	})
@@ -806,6 +834,9 @@ func (s *DirectedEngine) askSystemOneForDecision(
 var publicTierOptions = map[string]bool{
 	"skip": true, "abort": true, "retry": true, "refine_and_retry": true,
 	"fulfill": true, "resume_more_turns": true, "replan": true, "create_role": true,
+	// P2-3 MRTR input answers are not escalation: a public-tier task may
+	// supply its own form/URL answer or cancel the input request.
+	"submit": true, "accept": true, "cancel": true,
 }
 
 // PublicTierAllowsChoice reports whether the public tier may submit the given

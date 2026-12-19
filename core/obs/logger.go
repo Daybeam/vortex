@@ -54,6 +54,25 @@ const (
 	// made the 2026-10-26 AppWorld wedge take hours instead of minutes.
 	// ADDED (2026-10-26).
 	EventMountPolicyRejected     EventType = "mount_policy_rejected"
+	// EventCoreToolRefused is emitted when a core tool call is refused at
+	// dispatch by the Role.CoreTools policy (spawner_tool_exec.go). The
+	// refusal is an AUTHORIZATION outcome, not a tool-selection failure:
+	// the model named a real tool that exists but the role is not permitted
+	// to use it. Without this event the denial is only a
+	// orchestrator.calls.core_tool_refused metric and invisible in the audit
+	// stream — so "authorization held" cannot be counted separately from
+	// "model picked a tool it does not have" (the audit split skilder,
+	// arXiv 2609.28693, uses for its zero-violation claim; same rationale as
+	// EventMountPolicyRejected above: the wire error is role-generic, the
+	// event carries the specifics). ADDED (2026-12-13).
+	EventCoreToolRefused EventType = "core_tool_refused"
+	// EventSubsystemTierDenied is emitted when the volatile-promoter tier
+	// gate (promoter.go) refuses a subsystem action for a public-tier
+	// caller. Same audit-split rationale as EventCoreToolRefused: the error
+	// goes back to the model as a tool result, but the denial must also be
+	// countable in the audit stream as an authorization outcome.
+	// ADDED (2026-12-13).
+	EventSubsystemTierDenied EventType = "subsystem_tier_denied"
 	EventTaskCompleted           EventType = "task_completed"
 	EventTaskFailed              EventType = "task_failed"
 	EventTaskSuspended           EventType = "task_suspended"

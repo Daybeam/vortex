@@ -102,6 +102,29 @@ func (r *chatRun) executeToolCall(i int, calls []schemas.ToolCall) toolCallOutco
 		r.appendLastToolSteers(&result)
 	}
 
+	if tc.Name == "say" && derr == nil {
+		text, _ := tc.Arguments["text"].(string)
+		interruptible := true
+		if v, ok := tc.Arguments["interruptible"].(bool); ok {
+			interruptible = v
+		}
+		meta := map[string]any{
+			"text":          text,
+			"interruptible": interruptible,
+		}
+		if s, ok := tc.Arguments["speed"].(string); ok && s != "" {
+			meta["speed"] = s
+		}
+		if e, ok := tc.Arguments["emotion"].(string); ok && e != "" {
+			meta["emotion"] = e
+		}
+		ev := ChatEvent{Type: EvSpeech, Data: text, Meta: meta}
+		r.emit(ev)
+		if h.AudioSink != nil {
+			h.AudioSink.Render(r.ctx, ev)
+		}
+	}
+
 	r.emit(ChatEvent{Type: "tool_result", Data: result, Meta: map[string]any{"tool": tc.Name}})
 	r.messages = append(r.messages, ChatMessage{Role: "tool", Content: fmt.Sprintf("[tool %s result]\n%s", tc.Name, result)})
 	return toolCallOutcome{rule: rule, toolsOK: toolsOK}

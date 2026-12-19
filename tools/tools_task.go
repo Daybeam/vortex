@@ -96,7 +96,7 @@ func validateTierChoice(tier, choice, output string) error {
 	if core.PublicTierAllowsChoice(choice) {
 		return nil
 	}
-	return fmt.Errorf("choice %q requires admin tier (public tier allows skip|abort|retry|refine_and_retry|fulfill|resume_more_turns|replan|create_role)", choice)
+	return fmt.Errorf("choice %q requires admin tier (public tier allows skip|abort|retry|refine_and_retry|fulfill|resume_more_turns|replan|create_role|submit|accept|cancel)", choice)
 }
 
 // delegationTierError reports whether the caller's tier may use delegation

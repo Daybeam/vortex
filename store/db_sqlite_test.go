@@ -16,6 +16,14 @@ import (
 // pooled connections racing each other; with the fix, every write should
 // either succeed or wait, never fail with SQLITE_BUSY.
 func TestInitDB_ConcurrentWritesDoNotHitSQLiteBusy(t *testing.T) {
+	// WAL concurrency is only testable on a coherent local filesystem.
+	// On a cross-VM mount InitDB degrades to journal_mode=DELETE, where
+	// concurrent writers genuinely serialize and CAN hit SQLITE_BUSY —
+	// that is expected, not a regression. Skip the WAL assertion there.
+	if onCrossVMFilesystem(filepath.Join(t.TempDir(), "concurrency_test.db")) {
+		t.Skip("cross-VM fs: WAL disabled by design; concurrency serializes")
+	}
+
 	dbPath := filepath.Join(t.TempDir(), "concurrency_test.db")
 	db, err := InitDB(dbPath)
 	if err != nil {
@@ -180,6 +188,78 @@ func TestInitDB_BackfillsColumnsOnLegacyDB(t *testing.T) {
 	}
 
 	// Re-running on the repaired file must not fail with "duplicate column name".
+	again, err := InitDB(dbPath)
+	if err != nil {
+		t.Fatalf("second InitDB must be idempotent, got: %v", err)
+	}
+	again.Close()
+}
+
+// TestInitDB_BackfillsOwnerIDOnLegacyChatOutbox reproduces the same class of
+// bug as F13 (TestInitDB_BackfillsColumnsOnLegacyDB) but for chat_outbox:
+// the table was created 2026-11-07 without owner_id, which was added
+// 2026-11-26. A DB from that window has chat_outbox but no owner_id column,
+// so runMigrations' CREATE INDEX idx_chat_outbox_owner_pending fails with
+// "no such column: owner_id", aborting the entire migration and degrading
+// the runtime to memory-only task state.
+func TestInitDB_BackfillsOwnerIDOnLegacyChatOutbox(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy_outbox.db")
+
+	legacy, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open legacy db: %v", err)
+	}
+	for _, ddl := range []string{
+		`CREATE TABLE chat_outbox (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			session_id TEXT NOT NULL DEFAULT '',
+			kind TEXT NOT NULL,
+			dedupe_key TEXT NOT NULL UNIQUE,
+			text TEXT NOT NULL,
+			meta_json TEXT NOT NULL DEFAULT '',
+			created_at DATETIME,
+			status TEXT NOT NULL DEFAULT 'pending',
+			claim_holder TEXT NOT NULL DEFAULT '',
+			claim_expires_at INTEGER NOT NULL DEFAULT 0,
+			delivered_at DATETIME,
+			attempts INTEGER NOT NULL DEFAULT 0,
+			last_error TEXT NOT NULL DEFAULT '')`,
+		`INSERT INTO chat_outbox (session_id, kind, dedupe_key, text)
+		 VALUES ('s1', 'schedule_inbox', 'dk1', 'payload')`,
+	} {
+		if _, err := legacy.Exec(ddl); err != nil {
+			legacy.Close()
+			t.Fatalf("seed legacy schema: %v", err)
+		}
+	}
+	if err := legacy.Close(); err != nil {
+		t.Fatalf("close legacy db: %v", err)
+	}
+
+	db, err := InitDB(dbPath)
+	if err != nil {
+		t.Fatalf("InitDB must repair a legacy chat_outbox DB, got: %v", err)
+	}
+	defer db.Close()
+
+	var idx string
+	if err := db.QueryRow(`SELECT name FROM sqlite_master WHERE type='index' AND name='idx_chat_outbox_owner_pending'`).Scan(&idx); err != nil {
+		t.Errorf("idx_chat_outbox_owner_pending missing (the index that aborted migration): %v", err)
+	}
+
+	var ownerID string
+	if err := db.QueryRow(`SELECT owner_id FROM chat_outbox WHERE dedupe_key='dk1'`).Scan(&ownerID); err != nil {
+		t.Fatalf("owner_id column unusable on pre-existing row: %v", err)
+	}
+	if ownerID != "" {
+		t.Errorf("backfill default owner_id = %q, want empty string", ownerID)
+	}
+
+	if _, err := db.Exec(`INSERT INTO chat_outbox (session_id, kind, dedupe_key, text, owner_id)
+		VALUES ('s2', 'schedule_inbox', 'dk2', 'payload2', 'alice')`); err != nil {
+		t.Errorf("insert using backfilled owner_id failed: %v", err)
+	}
+
 	again, err := InitDB(dbPath)
 	if err != nil {
 		t.Fatalf("second InitDB must be idempotent, got: %v", err)

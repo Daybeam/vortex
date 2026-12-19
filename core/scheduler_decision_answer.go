@@ -67,6 +67,44 @@ func (s *DirectedEngine) SubmitDecisionWithPayload(taskID, decisionID, choice, p
 		return fmt.Errorf("step %q not found", dec.StepID)
 	}
 
+	// P2-3: an MRTR input decision is not a parked step. The tool goroutine is
+	// synchronously waiting on this decision ID; hand it the answer and let it
+	// retry the original tools/call with inputResponses.
+	if ch, ok := s.takeInputWaiter(dec.ID); ok {
+		if choice != "submit" && choice != "accept" && choice != "cancel" {
+			return fmt.Errorf("unknown input choice %q", choice)
+		}
+		if choice != "cancel" && payload != "" {
+			if secretFields := decisionSecretFields(dec.ResponseSchema); len(secretFields) > 0 {
+				return fmt.Errorf(
+					"decision %q declares credential field(s) %s: credentials are not accepted through input payloads; use the write-only credential channel (v1.5 red line)",
+					dec.ID, strings.Join(secretFields, ", "),
+				)
+			}
+		}
+		filtered := graph.PendingDecisions[:0]
+		for _, pending := range graph.PendingDecisions {
+			if pending.ID != decisionID {
+				filtered = append(filtered, pending)
+			}
+		}
+		graph.PendingDecisions = filtered
+		s.Mu.Unlock()
+		unlocked = true
+		s.persistGraph(graph)
+		if s.auditLogger != nil {
+			s.auditLogger.Log("submitInput", taskID, dec.StepID, decisionID, string(dec.Type), choice, dec.Options)
+		}
+		s.logger.Log(obs.EventDecisionSubmitted, taskID, dec.StepID, map[string]any{
+			"decision_id": decisionID,
+			"choice":      choice,
+			"input":       true,
+		})
+		ch <- inputAnswer{choice: choice, payload: payload}
+		s.Broadcast()
+		return nil
+	}
+
 	// ── create_role (RESTORED 2026-10-18) ──────────────────────────────
 	//
 	// Handled BEFORE the generic choice switch because it needs the LLM,
@@ -112,12 +150,7 @@ func (s *DirectedEngine) SubmitDecisionWithPayload(taskID, decisionID, choice, p
 		graph.ConsecutiveSkips = 0
 	}
 
-	// Remove decision from pending BEFORE the terminal-failure check below:
-	// finalizeForcedFailureLocked refuses to run while PendingDecisions is
-	// non-empty, so the abort decision must be cleared first. Without this
-	// ordering, abort sets GraphFailed but finalization is skipped, leaving
-	// CompletedAt unset, manifest stale at "running", and the decision
-	// re-answerable on a second call (O25 / F9-E8 regression 2026-11-29).
+	// Remove decision from pending
 	filtered := graph.PendingDecisions[:0]
 	for _, d := range graph.PendingDecisions {
 		if d.ID != decisionID {
@@ -126,19 +159,18 @@ func (s *DirectedEngine) SubmitDecisionWithPayload(taskID, decisionID, choice, p
 	}
 	graph.PendingDecisions = filtered
 
-	if graph.Status == schemas.GraphFailed {
-		s.finalizeForcedFailureLocked(graph)
-		unlocked = true
-		s.logger.Log(obs.EventDecisionSubmitted, taskID, dec.StepID, map[string]any{
-			"decision_id": decisionID,
-			"choice":      choice,
-		})
-		s.Broadcast()
-		return nil
-	}
-
 	// Resume if no more pending decisions
 	if len(graph.PendingDecisions) == 0 {
+		if graph.Status == schemas.GraphFailed {
+			s.finalizeForcedFailureLocked(graph)
+			unlocked = true
+			s.logger.Log(obs.EventDecisionSubmitted, taskID, dec.StepID, map[string]any{
+				"decision_id": decisionID,
+				"choice":      choice,
+			})
+			s.Broadcast()
+			return nil
+		}
 		if s.finalizeSmartRoutedAfterDecision(graph, taskID, dec.StepID, &unlocked) {
 			return nil
 		}
@@ -191,7 +223,7 @@ func (s *DirectedEngine) applyDecisionChoiceLocked(
 			// fresh without previous-output injection or cycle-breaker
 			// feedback bleeding in. Also clear deps that may have been
 			// left in delta-backtrack mode by the cycle breaker.
-			// See docs/plan/DELTA_BACKTRACK_DESIGN.md §change 3.
+			// See docs/completed/2026-10-17/DELTA_BACKTRACK_DESIGN.md §change 3.
 			step.PreviousOutputSummary = ""
 			step.AdditionalPromptContext = ""
 			if step.Metadata != nil {
@@ -256,6 +288,14 @@ func (s *DirectedEngine) applyDecisionChoiceLocked(
 		case "reject":
 			step.Status = schemas.StepFailed
 			step.LastError = "human_rejected"
+			// Feedback loop (2026-11-21): a human rejection is the
+			// purest Feedback signal the system gets — audit it and deposit
+			// it as an anti-pattern so the next run does not repeat the
+			// refused pattern. See core/human_rejection_deposit.go and
+			// docs/completed/2026-11-24/PROACTIVE_AGENT_ALIGNMENT_PLAN.md §A. Runs before the
+			// status mutation above would matter to it: deposit only reads
+			// dec.Context + step identity, never step.Status.
+			s.depositHumanRejection(taskID, step, dec)
 		case "confirm_abort":
 			// Cost governance (ADDED 2026-09-14): user confirmed Main Agent's
 			// autonomous abort request. Cancel the task graph.
@@ -334,6 +374,10 @@ func (s *DirectedEngine) applyDecisionChoiceLocked(
 				"replacement_steps": len(data.ReplacementSteps),
 				"deprecated":        data.DeprecatedStepID,
 			})
+		// E3 (WEAK_NETWORK_RESUME_PLAN): mark a side-effect step as completed
+		// without re-running it. Used when the decider confirms the external
+		// side effect already happened successfully (e.g. remote API call
+		// completed before the crash, just the local response was lost).
 		case "mark_complete":
 			step.Status = schemas.StepOK
 			step.LastError = ""
@@ -366,7 +410,21 @@ func (s *DirectedEngine) applyDecisionChoiceLocked(
 				step.Status = schemas.StepPending
 				step.RetryCount = 0
 			default:
+				// Non-choice kinds (form/free_text/edit): accept any choice
+				// with a payload rather than rejecting with "unknown choice".
+				// The payload carries the structured response; write it to
+				// AdditionalPromptContext so the step receives it on re-run.
+				// See docs/plan/mcp-interaction-boundary-revision.md §6 v1.3.
 				if dec.Kind != schemas.DecisionKindChoice && dec.Kind != "" && payload != "" {
+					// v1.5 red line (Part 3 §6.2): credentials never travel
+					// through a form payload. Fail before the value can reach
+					// the persisted decision, SSE, prompt, or provider body.
+					if secretFields := decisionSecretFields(dec.ResponseSchema); len(secretFields) > 0 {
+						return fmt.Errorf(
+							"decision %q declares credential field(s) %s: credentials are not accepted through form payloads; use the write-only credential channel (v1.5 red line)",
+							dec.ID, strings.Join(secretFields, ", "),
+						)
+					}
 					step.AdditionalPromptContext = payload
 					step.Status = schemas.StepPending
 					step.RetryCount = 0

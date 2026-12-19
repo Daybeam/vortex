@@ -103,10 +103,13 @@ func AllTools() []ToolDef {
 		},
 		{
 			Name:        "impact_analysis",
-			Description: "[High-Risk: Blast Radius Analysis] Compute the impact scope of modifying a symbol. Returns direct and indirect callers. Before modifying any exported symbol, you **MUST** run this analysis first. If the risk level is high or critical, proceed cautiously and inform the user.",
+			Description: "[High-Risk: Blast Radius Analysis] Compute the impact scope of modifying a symbol. Returns direct and indirect callers with depth/budget control. Before modifying any exported symbol, you **MUST** run this analysis first. If the risk level is high or critical, proceed cautiously and inform the user.",
 			InputSchema: schema([]string{"symbol_name"},
 				"symbol_name", str("Symbol to analyze"),
 				"file", str("Optional: narrow scope to a specific file"),
+				"direction", str("Optional: upstream|downstream|both (default upstream)"),
+				"depth", intProp("Optional: max BFS depth (default 6)"),
+				"include_tests", boolProp("Optional: include test files (default false)"),
 			),
 		},
 		{
@@ -166,6 +169,17 @@ func AllTools() []ToolDef {
 				"depth", intProp("Search depth (default 3)"),
 			),
 		},
+		{
+			Name:        "trace",
+			Description: "[Call Path] Find the shortest call path between two symbols. Returns the path with edge types. Three states: found (path exists), not found (no path), truncated (search exceeded max depth).",
+			InputSchema: schema([]string{"from", "to"},
+				"from", str("Starting symbol name"),
+				"to", str("Target symbol name"),
+				"from_file", str("Optional: disambiguate same-named symbols"),
+				"to_file", str("Optional: disambiguate same-named symbols"),
+				"max_depth", intProp("Optional: max BFS depth (default 6)"),
+			),
+		},
 	}
 }
 
@@ -200,7 +214,7 @@ func (h *Handler) Dispatch(name string, args map[string]interface{}) ToolResult 
 	case "find_references":
 		return h.findReferences(str("name"), str("file"))
 	case "get_callers":
-		return h.getCallers(str("function_name"))
+		return h.getCallers(str("function_name"), str("file"))
 	case "get_callees":
 		return h.getCallees(str("function_name"), str("file"))
 	case "get_implementors":
@@ -208,7 +222,13 @@ func (h *Handler) Dispatch(name string, args map[string]interface{}) ToolResult 
 	case "symbol_view":
 		return h.symbolView(str("name"), str("file"))
 	case "impact_analysis":
-		return h.impactAnalysis(str("symbol_name"), str("file"))
+		depth := 0
+		if v, ok := args["depth"]; ok {
+			if f, ok := v.(float64); ok {
+				depth = int(f)
+			}
+		}
+		return h.impactAnalysis(str("symbol_name"), str("file"), str("direction"), depth, boolean("include_tests"))
 	case "list_symbols":
 		return h.listSymbols(str("filter"))
 	case "get_diagnostics":
@@ -237,6 +257,14 @@ func (h *Handler) Dispatch(name string, args map[string]interface{}) ToolResult 
 			}
 		}
 		return h.listProjectStructure(depth)
+	case "trace":
+		maxDepth := 0
+		if v, ok := args["max_depth"]; ok {
+			if f, ok := v.(float64); ok {
+				maxDepth = int(f)
+			}
+		}
+		return h.trace(str("from"), str("to"), str("from_file"), str("to_file"), maxDepth)
 	default:
 		return failf("unknown tool: %s", name)
 	}
@@ -272,11 +300,11 @@ func (h *Handler) findReferences(name, file string) ToolResult {
 	return okResult(map[string]interface{}{"symbol": name, "count": len(refs), "references": nilSafe(refs)})
 }
 
-func (h *Handler) getCallers(funcName string) ToolResult {
+func (h *Handler) getCallers(funcName, defFile string) ToolResult {
 	if h.analyzer == nil {
 		return fail("not indexed")
 	}
-	callers := h.analyzer.GetCallers(funcName)
+	callers := h.analyzer.GetCallers(funcName, defFile)
 	return okResult(map[string]interface{}{"function": funcName, "caller_count": len(callers), "callers": nilSafe(callers)})
 }
 
@@ -307,11 +335,20 @@ func (h *Handler) symbolView(name, file string) ToolResult {
 	return okResult(view)
 }
 
-func (h *Handler) impactAnalysis(symbolName, file string) ToolResult {
+func (h *Handler) impactAnalysis(symbolName, file, direction string, depth int, includeTests bool) ToolResult {
 	if h.analyzer == nil {
 		return fail("not indexed")
 	}
-	result, err := h.analyzer.ImpactAnalysis(symbolName, file)
+	q := t.ImpactQuery{
+		Symbol:    symbolName,
+		File:      file,
+		Direction: direction,
+		Budget: t.Budget{
+			MaxDepth:     depth,
+			IncludeTests: includeTests,
+		},
+	}
+	result, err := h.analyzer.Impact(q)
 	if err != nil {
 		return failf("%v", err)
 	}
@@ -428,6 +465,24 @@ func (h *Handler) sessionStatus(sessionID string) ToolResult {
 
 func readFileBytesImpl(file string) ([]byte, error) {
 	return os.ReadFile(file)
+}
+
+func (h *Handler) trace(from, to, fromFile, toFile string, maxDepth int) ToolResult {
+	if h.analyzer == nil {
+		return fail("not indexed")
+	}
+	q := t.TraceQuery{
+		From:     from,
+		To:       to,
+		FromFile: fromFile,
+		ToFile:   toFile,
+		MaxDepth: maxDepth,
+	}
+	result, err := h.analyzer.Trace(q)
+	if err != nil {
+		return failf("%v", err)
+	}
+	return okResult(result)
 }
 
 func nilSafe[S ~[]E, E any](s S) S {

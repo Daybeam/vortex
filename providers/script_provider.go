@@ -17,6 +17,7 @@ import (
 
 	"github.com/daybeam/vortex/config"
 	"github.com/daybeam/vortex/pkg/interfaces"
+	"github.com/daybeam/vortex/pkg/pluginverify"
 	"github.com/daybeam/vortex/pkg/safelimits"
 	lua "github.com/yuin/gopher-lua"
 )
@@ -50,6 +51,21 @@ func NewScriptProvider(cfg *config.ProviderConfig, scriptPath string) (*ScriptPr
 		return nil, fmt.Errorf("load script %s: %w", scriptPath, err)
 	}
 	return sp, nil
+}
+
+func init() {
+	RegisterProviderFactory("script", func(cfg *config.ProviderConfig, _ config.ExternalRuntimes) (Provider, error) {
+		scriptPath, _ := cfg.Extra["script_path"].(string)
+		if scriptPath == "" {
+			return nil, fmt.Errorf("script provider requires extra.script_path")
+		}
+		if hash, _ := cfg.Extra["sha256"].(string); hash != "" {
+			if err := pluginverify.VerifyScriptIntegrity(scriptPath, hash); err != nil {
+				return nil, fmt.Errorf("script provider: %w", err)
+			}
+		}
+		return NewScriptProvider(cfg, scriptPath)
+	})
 }
 
 // Name returns the provider name defined in the Lua script.
