@@ -69,6 +69,7 @@ func InitDB(dbPath string) (*sql.DB, error) {
 	_, _ = db.Exec(`ALTER TABLE generated_skills ADD COLUMN avg_latency_ms REAL DEFAULT 0`)
 	_, _ = db.Exec(`ALTER TABLE generated_skills ADD COLUMN metabolic_roi REAL DEFAULT 1.0`)
 	_, _ = db.Exec(`ALTER TABLE generated_skills ADD COLUMN skill_status TEXT DEFAULT 'active'`)
+	_, _ = db.Exec(`ALTER TABLE chat_outbox ADD COLUMN owner_id TEXT NOT NULL DEFAULT ''`)
 
 	// Run schema migrations
 	if err := runMigrations(db); err != nil {

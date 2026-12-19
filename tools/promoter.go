@@ -114,6 +114,15 @@ func (p *Promoter) Record(subsystem, action string, act Action) {
 		// Runtime tier enforcement
 		effectiveTier := EffectiveTier(ctx, p.app)
 		if effectiveTier == TierPublic && !isActionAllowed(subsystem, action, effectiveTier) {
+			// Audit split (skilder 2609.28693): authorization denial, not a
+			// selection failure — countable independently in the audit stream.
+			if p.app != nil && p.app.Logger != nil {
+				p.app.Logger.Log(obs.EventSubsystemTierDenied, "", "", map[string]any{
+					"subsystem": subsystem,
+					"action":    action,
+					"tier":      effectiveTier,
+				})
+			}
 			return mcp.NewToolResultError(fmt.Sprintf(
 				"permission denied: volatile promoted action %q in subsystem %q requires Tier2 (Admin) privileges",
 				action, subsystem)), nil
