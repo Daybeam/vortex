@@ -2,6 +2,7 @@ package core
 
 import (
 	"fmt"
+	"log/slog"
 	"strings"
 
 	"github.com/google/uuid"
@@ -13,8 +14,9 @@ import (
 // DirectedEngine.  It is the bridge between the high-level "group_id" concept
 // and the low-level []StepInput DAG that Submit() understands.
 type GroupDispatcher struct {
-	engine   *DirectedEngine
-	registry *config.Registry
+	engine         *DirectedEngine
+	registry       *config.Registry
+	sessionRoleIDs map[string]bool // set during DispatchGroup so roleExists can see session roles
 }
 
 // NewGroupDispatcher constructs a GroupDispatcher wired to the given engine and registry.
@@ -50,7 +52,15 @@ func (gd *GroupDispatcher) DispatchGroup(
 		return "", fmt.Errorf("role group %q has no members", groupID)
 	}
 
+	// Build session role ID set so roleExists can see session-scoped roles
+	// that are not in the global registry.
+	gd.sessionRoleIDs = make(map[string]bool, len(sessionRoles))
+	for _, r := range sessionRoles {
+		gd.sessionRoleIDs[r.ID] = true
+	}
+
 	inputs, err := gd.expandGroup(group, task, contextRefs)
+	gd.sessionRoleIDs = nil
 	if err != nil {
 		return "", fmt.Errorf("expanding group %q: %w", groupID, err)
 	}
@@ -92,6 +102,9 @@ func (gd *GroupDispatcher) expandGroup(
 // ─── Policy implementations ───────────────────────────────────────────────
 
 // expandSequential wires steps so that step[i] depends on step[i-1].
+// Members with a dangling role_id are skipped (4.2); their successors
+// re-link to the last valid predecessor. Optional members get a skip
+// FailurePolicy so the chain continues on their failure (4.1).
 func (gd *GroupDispatcher) expandSequential(
 	group *config.RoleGroup,
 	task string,
@@ -101,26 +114,23 @@ func (gd *GroupDispatcher) expandSequential(
 	var prevID string
 
 	for i, m := range group.Members {
-		stepID := groupStepID(group.ID, i)
-		stepTask := resolveTemplate(m.TaskTemplate, task)
-
-		inp := schemas.StepInput{
-			ID:               stepID,
-			RoleID:           m.RoleID,
-			Task:             stepTask,
-			ContextRefs:      cloneContextRefs(contextRefs),
-			ProviderOverride: m.ProviderOverride,
-			GroupID:          group.ID,
+		inp := gd.memberStepInput(group, i, m, task, contextRefs)
+		if inp == nil {
+			continue // dangling role_id — skip, keep prevID unchanged
 		}
 		if prevID != "" {
 			inp.DependsOn = []string{prevID}
 		}
-		prevID = stepID
-		inputs = append(inputs, inp)
+		prevID = inp.ID
+		inputs = append(inputs, *inp)
+	}
+
+	if len(inputs) == 0 {
+		return nil, fmt.Errorf("role group %q has no valid members after skipping dangling role_ids", group.ID)
 	}
 
 	// Optional aggregator step (only useful when there is more than one member)
-	if group.AggregatorRoleID != "" && len(group.Members) > 1 {
+	if group.AggregatorRoleID != "" && len(inputs) > 1 {
 		aggID := group.ID + "_agg_" + shortID()
 		inputs = append(inputs, schemas.StepInput{
 			ID:          aggID,
@@ -135,6 +145,9 @@ func (gd *GroupDispatcher) expandSequential(
 }
 
 // expandParallel wires all member steps without dependencies (fully concurrent).
+// Members with a dangling role_id are skipped (4.2); the aggregator's
+// dependency list only includes valid members. Optional members get a skip
+// FailurePolicy (4.1).
 func (gd *GroupDispatcher) expandParallel(
 	group *config.RoleGroup,
 	task string,
@@ -144,19 +157,19 @@ func (gd *GroupDispatcher) expandParallel(
 	inputs := make([]schemas.StepInput, 0, len(group.Members)+1)
 
 	for i, m := range group.Members {
-		stepID := groupStepID(group.ID, i)
-		memberIDs = append(memberIDs, stepID)
-		inputs = append(inputs, schemas.StepInput{
-			ID:               stepID,
-			RoleID:           m.RoleID,
-			Task:             resolveTemplate(m.TaskTemplate, task),
-			ContextRefs:      cloneContextRefs(contextRefs),
-			ProviderOverride: m.ProviderOverride,
-			GroupID:          group.ID,
-		})
+		inp := gd.memberStepInput(group, i, m, task, contextRefs)
+		if inp == nil {
+			continue
+		}
+		memberIDs = append(memberIDs, inp.ID)
+		inputs = append(inputs, *inp)
 	}
 
-	// Optional aggregator that depends on ALL parallel steps
+	if len(inputs) == 0 {
+		return nil, fmt.Errorf("role group %q has no valid members after skipping dangling role_ids", group.ID)
+	}
+
+	// Optional aggregator that depends on ALL valid parallel steps
 	if group.AggregatorRoleID != "" {
 		aggID := group.ID + "_agg_" + shortID()
 		inputs = append(inputs, schemas.StepInput{
@@ -172,7 +185,9 @@ func (gd *GroupDispatcher) expandParallel(
 }
 
 // expandVoting runs all members in parallel and appends a weighted-voting
-// aggregator that picks the highest-confidence answer.
+// aggregator that picks the highest-confidence answer. Members with a
+// dangling role_id are skipped (4.2); optional members get a skip
+// FailurePolicy (4.1).
 func (gd *GroupDispatcher) expandVoting(
 	group *config.RoleGroup,
 	task string,
@@ -185,32 +200,30 @@ func (gd *GroupDispatcher) expandVoting(
 	var weightDesc strings.Builder
 
 	for i, m := range group.Members {
-		stepID := groupStepID(group.ID, i)
-		memberIDs = append(memberIDs, stepID)
+		inp := gd.memberStepInput(group, i, m, task, contextRefs)
+		if inp == nil {
+			continue
+		}
+		memberIDs = append(memberIDs, inp.ID)
 
 		w := m.Weight
 		if w == 0 {
 			w = 1.0
 		}
-		weightDesc.WriteString(fmt.Sprintf("- step %s (role: %s, weight: %.2f)\n", stepID, m.RoleID, w))
+		weightDesc.WriteString(fmt.Sprintf("- step %s (role: %s, weight: %.2f)\n", inp.ID, m.RoleID, w))
 
-		inputs = append(inputs, schemas.StepInput{
-			ID:               stepID,
-			RoleID:           m.RoleID,
-			Task:             resolveTemplate(m.TaskTemplate, task),
-			ContextRefs:      cloneContextRefs(contextRefs),
-			ProviderOverride: m.ProviderOverride,
-			GroupID:          group.ID,
-		})
+		inputs = append(inputs, *inp)
+	}
+
+	if len(inputs) == 0 {
+		return nil, fmt.Errorf("role group %q has no valid members after skipping dangling role_ids", group.ID)
 	}
 
 	// The aggregator's role: choose or synthesise best answer using weights
 	aggregatorRoleID := group.AggregatorRoleID
 	if aggregatorRoleID == "" {
-		// Fallback: use the first member's role to aggregate
-		if len(group.Members) > 0 {
-			aggregatorRoleID = group.Members[0].RoleID
-		}
+		// Fallback: use the first valid member's role to aggregate
+		aggregatorRoleID = inputs[0].RoleID
 	}
 	aggID := group.ID + "_vote_" + shortID()
 	inputs = append(inputs, schemas.StepInput{
@@ -228,7 +241,9 @@ func (gd *GroupDispatcher) expandVoting(
 }
 
 // expandChainOfThought runs members sequentially and automatically threads
-// each step's output ref into the next step's ContextRefs.
+// each step's output ref into the next step's ContextRefs. Members with a
+// dangling role_id are skipped (4.2); optional members get a skip
+// FailurePolicy (4.1).
 func (gd *GroupDispatcher) expandChainOfThought(
 	group *config.RoleGroup,
 	task string,
@@ -238,10 +253,13 @@ func (gd *GroupDispatcher) expandChainOfThought(
 	var prevID string
 
 	for i, m := range group.Members {
-		stepID := groupStepID(group.ID, i)
+		inp := gd.memberStepInput(group, i, m, task, contextRefs)
+		if inp == nil {
+			continue
+		}
 
 		// Build step task: append chain instruction after the first step
-		stepTask := resolveTemplate(m.TaskTemplate, task)
+		stepTask := inp.Task
 		if prevID != "" {
 			stepTask = fmt.Sprintf(
 				"%s\n\n[Chain context: build upon the output of step %s; its result is available in context_refs[\"prev_step_output\"]]",
@@ -255,20 +273,19 @@ func (gd *GroupDispatcher) expandChainOfThought(
 			refs["prev_step_output"] = prevID
 		}
 
-		inputs = append(inputs, schemas.StepInput{
-			ID:               stepID,
-			RoleID:           m.RoleID,
-			Task:             stepTask,
-			DependsOn:        dependsOnSlice(prevID),
-			ContextRefs:      refs,
-			ProviderOverride: m.ProviderOverride,
-			GroupID:          group.ID,
-		})
-		prevID = stepID
+		inp.Task = stepTask
+		inp.DependsOn = dependsOnSlice(prevID)
+		inp.ContextRefs = refs
+		prevID = inp.ID
+		inputs = append(inputs, *inp)
+	}
+
+	if len(inputs) == 0 {
+		return nil, fmt.Errorf("role group %q has no valid members after skipping dangling role_ids", group.ID)
 	}
 
 	// Optional aggregator
-	if group.AggregatorRoleID != "" && len(group.Members) > 1 {
+	if group.AggregatorRoleID != "" && len(inputs) > 1 {
 		aggID := group.ID + "_agg_" + shortID()
 		refs := cloneContextRefs(contextRefs)
 		refs["chain_output"] = prevID
@@ -284,9 +301,11 @@ func (gd *GroupDispatcher) expandChainOfThought(
 	return inputs, nil
 }
 
-// expandSOP delegates to an existing registered SOP by building a single
-// synthetic step with the SOP hint injected — the scheduler's SOP hint
-// injection in tools/tools.go will pick it up automatically.
+// expandSOP builds StepInputs from a registered SOP's steps, preserving
+// each step's ID, role, dependencies, skills, MCPs and exit criteria.
+// The scheduler receives a fully expanded DAG — there is no synthetic
+// step or SOP hint injection (the earlier "single synthetic step" design
+// was replaced by step-by-step expansion with DependsOn wiring).
 func (gd *GroupDispatcher) expandSOP(
 	group *config.RoleGroup,
 	task string,
@@ -301,7 +320,16 @@ func (gd *GroupDispatcher) expandSOP(
 	gd.registry.Mu.RUnlock()
 
 	if sop == nil {
-		return nil, fmt.Errorf("sop_ref %q not found in registry", group.SOPRef)
+		// Graceful degradation: if the SOP is missing but the group has
+		// members, fall back to sequential expansion so the group is
+		// still usable. If there are no members either, the group has
+		// no content to execute — that is a hard error.
+		slog.Warn("group sop_ref not found, falling back to members",
+			"group", group.ID, "sop_ref", group.SOPRef)
+		if len(group.Members) > 0 {
+			return gd.expandSequential(group, task, contextRefs)
+		}
+		return nil, fmt.Errorf("sop_ref %q not found in registry and group %q has no members", group.SOPRef, group.ID)
 	}
 
 	// Build StepInputs from the SOP's steps
@@ -314,6 +342,7 @@ func (gd *GroupDispatcher) expandSOP(
 		inp := schemas.StepInput{
 			ID:               s.ID,
 			RoleID:           s.Role,
+			SOPRef:           group.SOPRef, // 4.5: stamp SOP ref so pinBaseline records the version
 			Task:             stepTask,
 			DependsOn:        s.DependsOn,
 			AdditionalSkills: s.Skills,
@@ -333,6 +362,57 @@ func (gd *GroupDispatcher) expandSOP(
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────
+
+// roleExists checks if a role_id is registered in the registry.
+// Nil-safe: if the registry is not wired (e.g. unit tests that only
+// verify expansion structure), returns true so members are not skipped.
+func (gd *GroupDispatcher) roleExists(roleID string) bool {
+	if roleID == "" {
+		return false
+	}
+	if gd.registry == nil {
+		return true
+	}
+	if gd.sessionRoleIDs != nil && gd.sessionRoleIDs[roleID] {
+		return true
+	}
+	gd.registry.Mu.RLock()
+	_, ok := gd.registry.Roles[roleID]
+	gd.registry.Mu.RUnlock()
+	return ok
+}
+
+// optionalFailurePolicy returns a FailurePolicy that skips the step on
+// failure, used for GroupMember.Optional == true.
+var optionalFailurePolicy = &schemas.FailurePolicy{OnFailure: "skip"}
+
+// memberStepInput builds a StepInput for a group member, applying:
+// - 4.1 optional: if m.Optional, set FailurePolicy=skip so the group
+//   continues when this member's step fails.
+// - 4.2 dangling role: if m.RoleID is not in the registry, log a warning
+//   and return nil to signal "skip this member".
+func (gd *GroupDispatcher) memberStepInput(
+	group *config.RoleGroup, idx int, m config.GroupMember,
+	task string, contextRefs map[string]string,
+) *schemas.StepInput {
+	if !gd.roleExists(m.RoleID) {
+		slog.Warn("group member role_id not found, skipping member",
+			"group", group.ID, "role_id", m.RoleID, "member_index", idx)
+		return nil
+	}
+	inp := schemas.StepInput{
+		ID:               groupStepID(group.ID, idx),
+		RoleID:           m.RoleID,
+		Task:             resolveTemplate(m.TaskTemplate, task),
+		ContextRefs:      cloneContextRefs(contextRefs),
+		ProviderOverride: m.ProviderOverride,
+		GroupID:          group.ID,
+	}
+	if m.Optional {
+		inp.FailurePolicy = optionalFailurePolicy
+	}
+	return &inp
+}
 
 func groupStepID(groupID string, idx int) string {
 	return fmt.Sprintf("%s_m%d_%s", groupID, idx, shortID())

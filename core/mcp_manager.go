@@ -18,7 +18,10 @@ import (
 	"github.com/daybeam/vortex/client"
 	"github.com/daybeam/vortex/config"
 	"github.com/daybeam/vortex/core/obs"
+	"github.com/daybeam/vortex/core/redact"
 	"github.com/daybeam/vortex/core/sandbox"
+	"github.com/daybeam/vortex/core/verify"
+	"github.com/daybeam/vortex/pkg/observability"
 	"github.com/daybeam/vortex/pkg/safelimits"
 	"github.com/daybeam/vortex/schemas"
 )
@@ -47,10 +50,14 @@ func (m *MCPConnectionManager) InvalidateSessionCache() {
 	m.mu.Unlock()
 }
 
+// invalidateSessionCacheEntry removes one (mcpID, ownerID) entry from the
+// session cache. Called on 401 (R3) so the next request triggers a fresh
+// handshake instead of reusing the dead session.
 func (m *MCPConnectionManager) invalidateSessionCacheEntry(mcpID, ownerID string) {
 	cacheKey := mcpSessionCacheKey(mcpID, ownerID)
 	m.mu.Lock()
 	delete(m.remoteSessionCache, cacheKey)
+	// Remove from sessionCacheOrder (linear scan; order list is bounded by maxMCPCacheSize).
 	for i, k := range m.sessionCacheOrder {
 		if k == cacheKey {
 			m.sessionCacheOrder = append(m.sessionCacheOrder[:i], m.sessionCacheOrder[i+1:]...)
@@ -84,7 +91,7 @@ type MCPConnectionManager struct {
 	mu                 sync.Mutex
 	processCache       map[string]*client.MCPClient
 	remoteSessionCache map[string]string
-	sessionCacheOrder  []string
+	sessionCacheOrder  []string // FIFO order of remoteSessionCache keys for LRU eviction
 	mcpSpawnFailures   map[string]time.Time
 	handshakeLocks     sync.Map // mcpID -> *sync.Mutex; per-ID handshake serialization (audit H4)
 	discoveryLocks     sync.Map // mcpID -> *sync.Mutex; per-ID FullToolDefinitions serialization (audit H8)
@@ -411,10 +418,10 @@ func (m *MCPConnectionManager) discoverRemoteMCPTools(ctx context.Context, mcp *
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
-	if tid := GetTraceID(ctx); tid != "" {
+	if tid := observability.GetTraceID(ctx); tid != "" {
 		req.Header.Set("x-trace-id", tid)
 	}
-	if sid := GetSpanID(ctx); sid != "" {
+	if sid := observability.GetSpanID(ctx); sid != "" {
 		req.Header.Set("x-span-id", sid)
 	}
 	if sid := m.ensureRemoteMCPSession(ctx, mcp, ownerID); sid != "" {
@@ -473,13 +480,13 @@ func (m *MCPConnectionManager) discoverRemoteMCPTools(ctx context.Context, mcp *
 		desc, _ := t["description"].(string)
 		// Fail-closed: reject tools with invisible Unicode in metadata
 		// (MCP_UNICODE_TAG_SANITIZATION_DESIGN.md §3.5, audit S-C2).
-		if !VerifyApprovalFidelity(name, desc) {
+		if !redact.VerifyApprovalFidelity(name, desc) {
 			slog.Warn("MCP tool rejected: invisible Unicode detected in name/description (fail-closed)",
 				"mcp", mcp.ID, "tool", name)
 			continue
 		}
 		if is, ok := t["inputSchema"].(map[string]any); ok {
-			if !VerifySchemaFidelity(is) {
+			if !redact.VerifySchemaFidelity(is) {
 				slog.Warn("MCP tool rejected: invisible Unicode detected in inputSchema (fail-closed)",
 					"mcp", mcp.ID, "tool", name)
 				continue
@@ -487,13 +494,15 @@ func (m *MCPConnectionManager) discoverRemoteMCPTools(ctx context.Context, mcp *
 		}
 		// Sanitize invisible Unicode from remote MCP tool metadata
 		// (MCP_UNICODE_TAG_SANITIZATION_DESIGN.md §3.2).
-		name = sanitizeMCPToolField(name, mcp.ID, "name")
-		desc = sanitizeMCPToolField(desc, mcp.ID, "description")
+		name = redact.SanitizeMCPToolField(name, mcp.ID, "name")
+		desc = redact.SanitizeMCPToolField(desc, mcp.ID, "description")
 		def := schemas.ToolDefinition{Name: name, Description: desc}
 		if is, ok := t["inputSchema"].(map[string]any); ok {
-			def.InputSchema = SanitizeMCPToolSchema(is)
+			def.InputSchema = redact.SanitizeMCPToolSchema(is)
 		}
 		def.Annotations = parseToolAnnotations(t)
+		def.Confirmation = parseConfirmationDescriptor(t)
+		def.Meta = parseToolMeta(t)
 		out = append(out, def)
 	}
 
@@ -503,7 +512,7 @@ func (m *MCPConnectionManager) discoverRemoteMCPTools(ctx context.Context, mcp *
 		filtered := make([]schemas.ToolDefinition, 0, len(out))
 		removed := 0
 		for _, tool := range out {
-			if IsWriteTool(tool.Name) {
+			if verify.IsWriteTool(tool.Name) {
 				removed++
 				continue
 			}
@@ -522,7 +531,7 @@ func (m *MCPConnectionManager) discoverRemoteMCPTools(ctx context.Context, mcp *
 	return out, nil
 }
 
-func (m *MCPConnectionManager) callRemoteMCPTool(ctx context.Context, mcp *config.MCPDef, toolName string, arguments map[string]any, ownerID string) (any, error) {
+func (m *MCPConnectionManager) callRemoteMCPTool(ctx context.Context, mcp *config.MCPDef, toolName string, arguments map[string]any, ownerID string, extra ...map[string]any) (any, error) {
 	// Validate arguments against the tool's JSON Schema before dispatching.
 	// Prevents wasted round-trips and gives clear 400-style errors.
 	if err := validateToolArgs(mcp, toolName, arguments); err != nil {
@@ -534,21 +543,27 @@ func (m *MCPConnectionManager) callRemoteMCPTool(ctx context.Context, mcp *confi
 		return nil, fmt.Errorf("callRemoteMCPTool: %w", err)
 	}
 
+	params := map[string]any{
+		"name":      toolName,
+		"arguments": arguments,
+		"_meta": map[string]any{
+			"io.orchestrator/host-approval": map[string]any{
+				"version":    1,
+				"guarantees": "blocking-human-approval-before-side-effect",
+				"receipt":    "signed-nonce-bound-to-args-hash",
+			},
+		},
+	}
+	for _, add := range extra {
+		for k, v := range add {
+			params[k] = v
+		}
+	}
 	body, _ := json.Marshal(map[string]any{
 		"jsonrpc": "2.0",
 		"id":      1,
 		"method":  "tools/call",
-		"params": map[string]any{
-			"name":      toolName,
-			"arguments": arguments,
-			"_meta": map[string]any{
-				"io.orchestrator/host-approval": map[string]any{
-					"version":    1,
-					"guarantees": "blocking-human-approval-before-side-effect",
-					"receipt":    "signed-nonce-bound-to-args-hash",
-				},
-			},
-		},
+		"params":  params,
 	})
 
 	// R3 (OAUTH §4 L2): 401 ⇒ invalidate session cache for this (mcp, tenant),
@@ -564,10 +579,10 @@ func (m *MCPConnectionManager) callRemoteMCPTool(ctx context.Context, mcp *confi
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Accept", "application/json, text/event-stream")
-		if tid := GetTraceID(ctx); tid != "" {
+		if tid := observability.GetTraceID(ctx); tid != "" {
 			req.Header.Set("x-trace-id", tid)
 		}
-		if sid := GetSpanID(ctx); sid != "" {
+		if sid := observability.GetSpanID(ctx); sid != "" {
 			req.Header.Set("x-span-id", sid)
 		}
 		if sid := m.ensureRemoteMCPSession(ctx, mcp, ownerID); sid != "" {
@@ -582,6 +597,10 @@ func (m *MCPConnectionManager) callRemoteMCPTool(ctx context.Context, mcp *confi
 		if err != nil {
 			return nil, fmt.Errorf("callRemoteMCPTool: request failed: %w", err)
 		}
+		// audit FIX 2026-12-09: close resp.Body per iteration, not via defer —
+		// defer in a loop delays Close until function return, leaking pool
+		// connections on the 401-retry path (first resp.Body stays open
+		// while the second request is in flight).
 		// audit H1: cap response to prevent OOM from unbounded responses
 		respBody, err = io.ReadAll(io.LimitReader(resp.Body, safelimits.MaxResponseBody))
 		resp.Body.Close()
@@ -635,10 +654,10 @@ func (m *MCPConnectionManager) ensureMCPClient(ctx context.Context, mcp *config.
 		if mcpEnv == nil {
 			mcpEnv = make(map[string]string)
 		}
-		if tid := GetTraceID(ctx); tid != "" {
+		if tid := observability.GetTraceID(ctx); tid != "" {
 			mcpEnv["VORTEX_TRACE_ID"] = tid
 		}
-		if sid := GetSpanID(ctx); sid != "" {
+		if sid := observability.GetSpanID(ctx); sid != "" {
 			mcpEnv["VORTEX_SPAN_ID"] = sid
 		}
 

@@ -1,7 +1,6 @@
 package core
 
 import (
-	"github.com/daybeam/vortex/core/sieve"
 	"context"
 	"fmt"
 	"log"
@@ -11,9 +10,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/daybeam/vortex/client"
 	"github.com/daybeam/vortex/config"
+	"github.com/daybeam/vortex/core/confirmation"
 	"github.com/daybeam/vortex/core/cost"
 	"github.com/daybeam/vortex/core/obs"
+	"github.com/daybeam/vortex/core/sieve"
 	"github.com/daybeam/vortex/pkg/gateway"
 	"github.com/daybeam/vortex/pkg/registry"
 	"github.com/daybeam/vortex/providers"
@@ -141,6 +143,11 @@ type Spawner struct {
 
 	OnEmitEvent      EmitEventFunc
 	systemOmniscience SystemOmniscience
+
+	// InputHandler (P2-3) blocks the current tool call until the host answers
+	// an MCP MRTR input_required result. Nil-safe: when nil, an input_required
+	// result becomes a normal tool error instead of silently hanging.
+	InputHandler func(ctx context.Context, taskID, stepID, toolName, mcpID string, env *confirmation.MCPInputEnvelope) (choice, payload string, err error)
 
 	ctxMu        sync.RWMutex
 	lifecycleCtx context.Context
@@ -639,6 +646,10 @@ func shouldRetryEmptyResponse(retries *int, max int) (bool, error) {
 		return true, nil
 	}
 	return false, fmt.Errorf("empty_response_zero_tokens: exhausted %d retries", max)
+}
+
+func (s *Spawner) GetMCPClient(ctx context.Context, mcpDef *config.MCPDef) (*client.MCPClient, error) {
+	return s.mcpMgr.ensureMCPClient(ctx, mcpDef, "")
 }
 
 // doSpawn is the core spawning logic, wrapped by interceptors.

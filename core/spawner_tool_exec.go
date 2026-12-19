@@ -1,6 +1,7 @@
 package core
 
 import (
+	"github.com/daybeam/vortex/core/obs"
 	"github.com/daybeam/vortex/core/sieve"
 	"context"
 	"fmt"
@@ -341,6 +342,10 @@ func (s *Spawner) processToolCalls(
 		// be cosmetic.
 		if CoreToolNames[call.Name] && !s.coreToolPolicyFor(req.RoleID).allows(call.Name) {
 			observability.GetGlobalMetrics().Inc("orchestrator.calls.core_tool_refused", 1)
+			s.logger.Log(obs.EventCoreToolRefused, req.TaskID, req.StepID, map[string]any{
+				"tool": call.Name,
+				"role": req.RoleID,
+			})
 			state.toolResults = append(state.toolResults, fmt.Sprintf(
 				"[%s] Refused: role %q is not permitted to use built-in tools in this step. "+
 					"Use the role's own MCP tools, or state that the step cannot be completed "+
