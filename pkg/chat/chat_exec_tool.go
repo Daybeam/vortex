@@ -71,6 +71,13 @@ func (h *ChatHarness) delegateReceipt(id string) string {
 }
 
 func (h *ChatHarness) execTool(ctx context.Context, name string, args map[string]any, taskID string) (string, error) {
+	if name == "say" {
+		text, ok := args["text"].(string)
+		if !ok || text == "" {
+			return "", fmt.Errorf("say: missing or empty 'text' argument")
+		}
+		return "spoken: " + text, nil
+	}
 	if name == "delegate_to_orchestrator" {
 		if h.Delegate == nil {
 			return "", fmt.Errorf("delegate is not available")
@@ -153,6 +160,16 @@ func (h *ChatHarness) execTool(ctx context.Context, name string, args map[string
 		}
 		topic, _ := args["topic"].(string)
 		return h.HelpProvider(topic), nil
+	}
+	if name == "orchestrator_system_status" {
+		if h.SystemStatusProvider == nil {
+			return "", fmt.Errorf("orchestrator_system_status: system status is not wired in this deployment")
+		}
+		topic, _ := args["topic"].(string)
+		if topic == "" {
+			topic = "tasks"
+		}
+		return h.SystemStatusProvider(topic), nil
 	}
 	if name == "search_archive" {
 		query, _ := args["query"].(string)
