@@ -60,6 +60,7 @@ var harnessCloneCarried = []string{
 	"MaxTurns", "WakeReserve", "WakeReserveRatio", "MaxOutputTokens", "SessionRoot", "Sieve", "Memory", "Attachments",
 	"ReadinessGateSoft", "Segments", "DelegateStatus", "MaxContextWindow",
 	"SkillQuickPath",
+	"AudioSink", "SpeechModeEnabled", "SystemStatusProvider", "UserTier",
 	// Unexported — reflection cannot set a sentinel on it, so
 	// TestCloneHarnessForRequest_CarriesEveryField skips it by way of IsZero.
 	// The copy is made through SetProjectResolver(src.ProjectOf); this entry

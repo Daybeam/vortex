@@ -55,6 +55,10 @@ func cloneHarnessForRequest(src *chat.ChatHarness) *chat.ChatHarness {
 		Segments:          src.Segments,
 		MaxContextWindow:  src.MaxContextWindow,
 		SkillQuickPath:    src.SkillQuickPath,
+		AudioSink:            src.AudioSink,
+		SpeechModeEnabled:    src.SpeechModeEnabled,
+		SystemStatusProvider: src.SystemStatusProvider,
+		UserTier:             src.UserTier,
 	}
 	// projectResolver is unexported, so it cannot be copied field-by-field from
 	// this package. Forwarding through the base harness's public ProjectOf

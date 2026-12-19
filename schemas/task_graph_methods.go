@@ -339,12 +339,14 @@ func (g *TaskGraph) ToStatusDictView(view string) map[string]any {
 		}
 
 		decisions[i] = map[string]any{
-			"id":      d.ID,
-			"step_id": d.StepID,
-			"type":    d.Type,
-			"context": safeCtx,
-			"options": d.Options,
-			"created": d.Created.Format(time.RFC3339),
+			"id":              d.ID,
+			"step_id":         d.StepID,
+			"type":            d.Type,
+			"kind":            d.Kind,
+			"context":         safeCtx,
+			"options":         d.Options,
+			"response_schema": d.ResponseSchema,
+			"created":         d.Created.Format(time.RFC3339),
 		}
 	}
 

@@ -87,10 +87,16 @@ func (r *Registry) loadWithFallback() error {
 	r.Mu.Lock()
 	err := r.loadWithFallbackLocked()
 	callbacks := r.reloadCallbacks // snapshot under lock
+	changedMCPs := r.changedMCPIDs
+	r.changedMCPIDs = nil
+	mcpCallback := r.onMCPChanged
 	r.Mu.Unlock()
 	if err == nil {
 		for _, cb := range callbacks {
 			cb()
+		}
+		if mcpCallback != nil && len(changedMCPs) > 0 {
+			mcpCallback(changedMCPs)
 		}
 	}
 	return err
@@ -401,6 +407,7 @@ func (r *Registry) loadLocked() error {
 			existing.SchemaFingerprint != m.SchemaFingerprint {
 			log.Printf("[EventMCPToolsChanged] mcp=%s old_hash=%s new_hash=%s — MCP schema changed on config reload",
 				m.ID, existing.SchemaFingerprint, m.SchemaFingerprint)
+			r.changedMCPIDs = append(r.changedMCPIDs, m.ID)
 		}
 		r.MCPs[m.ID] = &m
 		keepMCPs[m.ID] = true
@@ -486,6 +493,23 @@ func (r *Registry) loadLocked() error {
 		keepRoleGroups[g.ID] = true
 	}
 	pruneStale(r.RoleGroups, keepRoleGroups)
+
+	// Warn on dangling references in role groups (graceful degradation:
+	// warn at load time so operators know before dispatch fails).
+	for _, g := range r.RoleGroups {
+		if g.SOPRef != "" {
+			if _, ok := r.SOPs[g.SOPRef]; !ok {
+				log.Printf("[role-groups] WARNING: group %q sop_ref %q not found in registry", g.ID, g.SOPRef)
+			}
+		}
+		for _, m := range g.Members {
+			if m.RoleID != "" {
+				if _, ok := r.Roles[m.RoleID]; !ok {
+					log.Printf("[role-groups] WARNING: group %q member role_id %q not found in registry", g.ID, m.RoleID)
+				}
+			}
+		}
+	}
 
 	// Invalidate env API key cache so ResolveAPIKey re-reads os.Getenv.
 	// This picks up .env changes when StartWatcher triggers a reload.
