@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"time"
 
 	"github.com/daybeam/vortex/config"
 )
@@ -18,6 +19,12 @@ type OllamaProvider struct {
 }
 
 func (p *OllamaProvider) Name() string { return p.name }
+
+func init() {
+	RegisterProviderFactory("ollama", func(cfg *config.ProviderConfig, _ config.ExternalRuntimes) (Provider, error) {
+		return &OllamaProvider{cfg: cfg, name: cfg.Provider, client: SharedHTTPClient(300 * time.Second)}, nil
+	})
+}
 
 func (p *OllamaProvider) StreamComplete(ctx context.Context, req CompleteRequest, onChunk func(string) error) (*ProviderResponse, error) {
 	resp, err := p.Complete(ctx, req)

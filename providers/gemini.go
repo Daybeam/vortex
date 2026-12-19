@@ -28,6 +28,15 @@ type GeminiProvider struct {
 
 func (p *GeminiProvider) Name() string { return p.name }
 
+func init() {
+	geminiFactory := func(cfg *config.ProviderConfig, _ config.ExternalRuntimes) (Provider, error) {
+		return &GeminiProvider{cfg: cfg, name: cfg.Provider, client: SharedHTTPClient(120 * time.Second)}, nil
+	}
+	for _, proto := range []string{"gemini", "gemma"} {
+		RegisterProviderFactory(proto, geminiFactory)
+	}
+}
+
 // ListModels calls the Gemini GET /v1beta/models endpoint.
 // Implements interfaces.ModelLister.
 func (p *GeminiProvider) ListModels(ctx context.Context) ([]interfaces.ModelInfo, error) {

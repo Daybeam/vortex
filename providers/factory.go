@@ -7,7 +7,6 @@ import (
 
 	"github.com/daybeam/vortex/config"
 	"github.com/daybeam/vortex/pkg/interfaces"
-	"github.com/daybeam/vortex/pkg/pluginverify"
 	"github.com/daybeam/vortex/pkg/ratelimit"
 )
 
@@ -20,6 +19,22 @@ var (
 	// config loading. Per-provider FallbackChain always takes precedence.
 	globalFallback []config.ProviderConfig
 )
+
+// ProviderFactory builds a Provider from a ProviderConfig and runtime env.
+// Each protocol registers its factory via RegisterProviderFactory in init().
+type ProviderFactory func(cfg *config.ProviderConfig, runtimes config.ExternalRuntimes) (Provider, error)
+
+// providerFactories is the global registry of provider factories, keyed by
+// protocol name. Adding a new provider protocol only requires a new file with
+// an init() registration — no changes to factory.go.
+var providerFactories = map[string]ProviderFactory{}
+
+// RegisterProviderFactory adds a provider factory to the global registry.
+// Called from each provider package's init(). Multiple protocol names can
+// share the same factory by calling Register for each name.
+func RegisterProviderFactory(protocol string, factory ProviderFactory) {
+	providerFactories[protocol] = factory
+}
 
 // SetGlobalFallback sets the system-wide fallback provider chain. Providers
 // without an explicit FallbackChain will use this as their fallback instead.
@@ -161,50 +176,13 @@ func newProvider(cfg *config.ProviderConfig, runtimes config.ExternalRuntimes) (
 	if proto == "" {
 		proto = cfg.Provider
 	}
-	brand := cfg.Provider
 
-	switch proto {
-	case "anthropic":
-		return &AnthropicProvider{cfg: cfg, name: brand, client: SharedHTTPClient(120 * time.Second)}, nil
-	case "openai", "deepseek", "sensenova", "sentimes", "together", "groq":
-		return &OpenAIProvider{cfg: cfg, name: brand, client: SharedHTTPClient(300 * time.Second)}, nil
-	case "gemini", "gemma":
-		return &GeminiProvider{cfg: cfg, name: brand, client: SharedHTTPClient(120 * time.Second)}, nil
-	case "ollama":
-		return &OllamaProvider{cfg: cfg, name: brand, client: SharedHTTPClient(300 * time.Second)}, nil
-	case "script":
-		scriptPath, _ := cfg.Extra["script_path"].(string)
-		if scriptPath == "" {
-			return nil, fmt.Errorf("script provider requires extra.script_path")
-		}
-		// Verify script integrity if sha256 hash is declared (Change 2/3).
-		if hash, _ := cfg.Extra["sha256"].(string); hash != "" {
-			if err := pluginverify.VerifyScriptIntegrity(scriptPath, hash); err != nil {
-				return nil, fmt.Errorf("script provider: %w", err)
-			}
-		}
-		return NewScriptProvider(cfg, scriptPath)
-	case "external":
-		scriptPath, _ := cfg.Extra["script_path"].(string)
-		if scriptPath == "" {
-			return nil, fmt.Errorf("external provider requires extra.script_path")
-		}
-		// Verify script integrity if sha256 hash is declared (Change 2/3).
-		if hash, _ := cfg.Extra["sha256"].(string); hash != "" {
-			if err := pluginverify.VerifyScriptIntegrity(scriptPath, hash); err != nil {
-				return nil, fmt.Errorf("external provider: %w", err)
-			}
-		}
-		return NewExternalScriptProvider(cfg, scriptPath, runtimes)
- 	case "swarm":
-		return nil, fmt.Errorf("swarm provider not available in open core")
-	case "systemone":
-		return NewSystemOneProvider(cfg), nil
-	case "host":
-		return &HostProvider{name: brand}, nil
-	default:
-		return &OpenAIProvider{cfg: cfg, name: brand, client: SharedHTTPClient(300 * time.Second)}, nil
+	factory, ok := providerFactories[proto]
+	if !ok {
+		// Default: treat unknown protocols as OpenAI-compatible
+		factory = providerFactories["openai"]
 	}
+	return factory(cfg, runtimes)
 }
 
 // unwrapScriptProvider walks the provider wrapper chain (RateLimitedProvider →

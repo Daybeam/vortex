@@ -64,6 +64,12 @@ func NewSystemOneProvider(cfg *config.ProviderConfig) *SystemOneProvider {
 	}
 }
 
+func init() {
+	RegisterProviderFactory("systemone", func(cfg *config.ProviderConfig, _ config.ExternalRuntimes) (Provider, error) {
+		return NewSystemOneProvider(cfg), nil
+	})
+}
+
 func (p *SystemOneProvider) Name() string { return p.name }
 
 // ── /v1/systemone wire types (§0.4.1) ─────────────────────────────────────
