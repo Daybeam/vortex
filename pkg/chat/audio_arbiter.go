@@ -101,6 +101,7 @@ func (a *AudioArbiter) Play(ctx context.Context, data []byte, format string, pri
 	a.mu.Lock()
 	a.current = nil
 	a.playing = false
+	needUnlock := true
 	for len(a.queue) > 0 {
 		next := a.queue[0]
 		a.queue = a.queue[1:]
@@ -110,6 +111,7 @@ func (a *AudioArbiter) Play(ctx context.Context, data []byte, format string, pri
 		}
 		a.playing = true
 		a.current = next
+		needUnlock = false
 		a.mu.Unlock()
 		go func() {
 			playCtx, playCancel := context.WithTimeout(context.Background(), 5*time.Minute)
@@ -120,7 +122,7 @@ func (a *AudioArbiter) Play(ctx context.Context, data []byte, format string, pri
 		}()
 		break
 	}
-	if !a.playing {
+	if needUnlock {
 		a.mu.Unlock()
 	}
 
