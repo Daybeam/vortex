@@ -23,8 +23,7 @@ func TestCaSKG_TransitionRecording(t *testing.T) {
 	bus.Publish(obs.NewAgentEvent("task-success", "s2", string(obs.EventStepCompleted), map[string]any{"skill": "SkillB"}))
 	bus.Publish(obs.NewAgentEvent("task-success", "", string(obs.EventTaskCompleted), nil))
 
-	// Wait for async processing
-	time.Sleep(100 * time.Millisecond)
+	// EventBus.Publish is synchronous, so handlers have already run.
 
 	boost := manager.GetCausalBoost("SkillA", "SkillB")
 	// Since TotalCount < 3, should be 1.0 (cold start)
@@ -39,7 +38,7 @@ func TestCaSKG_TransitionRecording(t *testing.T) {
 		bus.Publish(obs.NewAgentEvent(tid, "s2", string(obs.EventStepCompleted), map[string]any{"skill": "SkillB"}))
 		bus.Publish(obs.NewAgentEvent(tid, "", string(obs.EventTaskCompleted), nil))
 	}
-	time.Sleep(200 * time.Millisecond)
+	// EventBus.Publish is synchronous — handlers have already run.
 
 	boost = manager.GetCausalBoost("SkillA", "SkillB")
 	if boost <= 1.0 {
@@ -53,7 +52,7 @@ func TestCaSKG_TransitionRecording(t *testing.T) {
 		bus.Publish(obs.NewAgentEvent(tid, "s2", string(obs.EventStepCompleted), map[string]any{"skill": "SkillC"}))
 		bus.Publish(obs.NewAgentEvent(tid, "", string(obs.EventTaskFailed), nil))
 	}
-	time.Sleep(200 * time.Millisecond)
+	// EventBus.Publish is synchronous — handlers have already run.
 
 	boost = manager.GetCausalBoost("SkillA", "SkillC")
 	if boost >= 1.0 {
@@ -83,7 +82,7 @@ func TestCaSKG_Save_AutoCreatesDir(t *testing.T) {
 	bus.Publish(obs.NewAgentEvent("t1", "s1", string(obs.EventStepCompleted), map[string]any{"skill": "SkillA"}))
 	bus.Publish(obs.NewAgentEvent("t1", "s2", string(obs.EventStepCompleted), map[string]any{"skill": "SkillB"}))
 	bus.Publish(obs.NewAgentEvent("t1", "", string(obs.EventTaskCompleted), nil))
-	time.Sleep(100 * time.Millisecond)
+	// EventBus.Publish is synchronous — handlers have already run.
 
 	// Save() should auto-create the directory and succeed.
 	if err := manager.Save(); err != nil {

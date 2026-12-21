@@ -51,7 +51,7 @@ type DiscoveredItem struct {
 	Description string `json:"description,omitempty"`
 
 	// Skill-specific fields (populated when Kind == DiscoveryKindSkill).
-	Capability     string                              `json:"capability,omitempty"`
+	Capability      string                                `json:"capability,omitempty"`
 	Implementations map[string]config.SkillImplementation `json:"implementations,omitempty"`
 
 	// MCP-specific fields (populated when Kind == DiscoveryKindMCP).
@@ -66,6 +66,10 @@ type DiscoveredItem struct {
 	// via FetchArchive). When non-empty, the skill is directory-based and
 	// carries scripts/assets/references. Empty for prompt-only skills.
 	SkillDir string `json:"skill_dir,omitempty"`
+
+	// Auth carries the structured CLI auth declaration parsed from a SKILL.md
+	// frontmatter `auth:` block (or a JSON skill file). Declaration only.
+	Auth *config.SkillAuth `json:"auth,omitempty"`
 
 	// SourceName identifies which DiscoverySource produced this item.
 	SourceName string `json:"source_name"`

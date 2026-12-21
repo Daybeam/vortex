@@ -6,6 +6,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/daybeam/vortex/store"
 )
 
 // Regression tests for H1: fire-and-forget goroutines tracked via WaitGroup.
@@ -30,21 +32,42 @@ func TestDirectedEngine_GoBackground_StopWaitsForGoroutine(t *testing.T) {
 
 	var completed int32
 	ready := make(chan struct{})
+	// release holds the work in flight until the test decides it may finish, so
+	// "Stop waits" is asserted against a goroutine that is definitely still
+	// running instead of one that sleeps "long enough" (100ms) to be noticed.
+	release := make(chan struct{})
 
 	s.goBackground(func() {
-		// Signal that the goroutine is running, then sleep long enough
-		// that Stop() would definitely return before us if the WaitGroup
-		// weren't being honored.
 		close(ready)
-		time.Sleep(100 * time.Millisecond)
+		<-release
 		atomic.StoreInt32(&completed, 1)
 	})
 
 	<-ready // ensure goroutine has started
-	s.Stop()
+	stopped := make(chan struct{})
+	go func() {
+		s.Stop()
+		close(stopped)
+	}()
+
+	// Stop must not return while tracked work is still in flight.
+	select {
+	case <-stopped:
+		close(release)
+		t.Fatal("Stop() returned while a goBackground goroutine was still running — bgWg.Wait() is not being called")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(release)
+
+	select {
+	case <-stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Stop() did not return after the goroutine completed — bgWg.Wait() is not honoured")
+	}
 
 	if atomic.LoadInt32(&completed) != 1 {
-		t.Fatal("Stop() returned before the goBackground goroutine completed — bgWg.Wait() is not being called or the goroutine was not tracked")
+		t.Fatal("Stop() returned before the goBackground goroutine completed")
 	}
 }
 
@@ -61,17 +84,37 @@ func TestDirectedEngine_GoBackground_MultipleGoroutinesAllDrained(t *testing.T) 
 	var completed int32
 	var ready sync.WaitGroup
 	ready.Add(n)
+	release := make(chan struct{})
 
 	for i := 0; i < n; i++ {
 		s.goBackground(func() {
 			ready.Done()
-			time.Sleep(50 * time.Millisecond)
+			<-release
 			atomic.AddInt32(&completed, 1)
 		})
 	}
 
 	ready.Wait() // all goroutines started
-	s.Stop()
+	stopped := make(chan struct{})
+	go func() {
+		s.Stop()
+		close(stopped)
+	}()
+
+	select {
+	case <-stopped:
+		close(release)
+		t.Fatal("Stop() returned while goBackground goroutines were still running")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(release)
+
+	select {
+	case <-stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Stop() did not return after all goroutines completed")
+	}
 
 	if got := atomic.LoadInt32(&completed); got != n {
 		t.Fatalf("expected all %d goroutines to complete before Stop() returned, got %d", n, got)
@@ -98,6 +141,57 @@ func TestDirectedEngine_Stop_NoTrackedGoroutines_NoBlock(t *testing.T) {
 		// good — Stop() returned immediately
 	case <-time.After(2 * time.Second):
 		t.Fatal("Stop() blocked for >2s with no tracked goroutines — bgWg.Wait() may be deadlocking")
+	}
+}
+
+type blockingExperienceStore struct {
+	store.IExperienceStore
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (s *blockingExperienceStore) WaitAsyncSaves() {
+	s.once.Do(func() { close(s.entered) })
+	<-s.release
+}
+
+// Regression for ENGINE_EVAL_VALIDATION_PLAN-2026-11-27.md Linux race cleanup
+// failure: ExperienceStore persistence is tracked by its own WaitAsyncSaves, not
+// the engine bgWg. Stop must drain it before callers remove storage directories.
+func TestDirectedEngine_StopWaitsForExperienceStoreAsyncSaves(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	es := &blockingExperienceStore{entered: make(chan struct{}), release: make(chan struct{})}
+	s := &DirectedEngine{lifecycleCtx: ctx, lifecycleCancel: cancel, expStore: es}
+
+	done := make(chan struct{})
+	go func() {
+		s.Stop()
+		close(done)
+	}()
+	defer func() {
+		select {
+		case <-es.release:
+		default:
+			close(es.release)
+		}
+	}()
+
+	select {
+	case <-es.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Stop returned without waiting for ExperienceStore async saves")
+	}
+	select {
+	case <-done:
+		t.Fatal("Stop returned while ExperienceStore async saves were still in flight")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(es.release)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Stop did not return after ExperienceStore async saves drained")
 	}
 }
 

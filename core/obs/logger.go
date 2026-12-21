@@ -45,6 +45,13 @@ const (
 	// a conservative default for a decision that would otherwise block forever.
 	// ADDED (2026-10-02, E5).
 	EventDecisionAutoResolved EventType = "decision_auto_resolved"
+	// EventDecisionAwaitingHuman is emitted when NonInteractive mode has NO safe
+	// automatic answer for a decision type (rewrite_dag needs a plan payload,
+	// input_required has a synchronous waiter) and therefore deliberately waits
+	// for a human. Without it the only symptom is a 24h stale timeout, which
+	// reads like a hang with no explanation.
+	// ADDED (2026-12-20, P2-2 Part 3 item 7).
+	EventDecisionAwaitingHuman EventType = "decision_awaiting_human"
 	// EventMountPolicyRejected is emitted when the submitter-tier mount gate
 	// refuses a role because one of its bound MCPs is not mountable at this
 	// tier. The public error message is deliberately vague (admin-hiding: the
@@ -53,7 +60,7 @@ const (
 	// cannot tell which MCP or which policy caused it. That ambiguity is what
 	// made the 2026-10-26 AppWorld wedge take hours instead of minutes.
 	// ADDED (2026-10-26).
-	EventMountPolicyRejected     EventType = "mount_policy_rejected"
+	EventMountPolicyRejected EventType = "mount_policy_rejected"
 	// EventCoreToolRefused is emitted when a core tool call is refused at
 	// dispatch by the Role.CoreTools policy (spawner_tool_exec.go). The
 	// refusal is an AUTHORIZATION outcome, not a tool-selection failure:
@@ -72,7 +79,7 @@ const (
 	// goes back to the model as a tool result, but the denial must also be
 	// countable in the audit stream as an authorization outcome.
 	// ADDED (2026-12-13).
-	EventSubsystemTierDenied EventType = "subsystem_tier_denied"
+	EventSubsystemTierDenied     EventType = "subsystem_tier_denied"
 	EventTaskCompleted           EventType = "task_completed"
 	EventTaskFailed              EventType = "task_failed"
 	EventTaskSuspended           EventType = "task_suspended"
@@ -89,9 +96,21 @@ const (
 	EventRateLimitWaitCompleted  EventType = "rate_limit_wait_completed"
 	EventRateLimitWaitFailed     EventType = "rate_limit_wait_failed"
 	EventToolCall                EventType = "tool_call"
-	EventToolPromoted            EventType = "tool_promoted"
-	EventHumanApprovalAttached   EventType = "human_approval_attached"
-	EventFallbackActivated       EventType = "fallback_activated"
+	// EventContextComposed is emitted once per PromptAssembler.Build with the
+	// composition receipt: which knowledge blocks (category, tier, token cost,
+	// content digest, source IDs) entered this step's system prompt, computed
+	// from the post-fold post-budget blocks. The receipt is an integrity /
+	// attribution record only — it does not prove the model attended to any
+	// block or that any answer is correct (CCR semantics absorbed from Knolo).
+	// Without it, Warm-tier retrieval identities (experience NodeIDs,
+	// precedent IDs) are lost inside Build and "was this feature's context
+	// actually injected" is unauditable after the fact — the exact gap the
+	// feature_validation trigger layer (orchestrator_signals_joinable=false)
+	// already flagged. ADDED (2026-12-20).
+	EventContextComposed       EventType = "context_composed"
+	EventToolPromoted          EventType = "tool_promoted"
+	EventHumanApprovalAttached EventType = "human_approval_attached"
+	EventFallbackActivated     EventType = "fallback_activated"
 	// Context-compression events (Iron Rule 51, 2026-10-27). These were string
 	// literals at the call site, which violated the "event names are a schema"
 	// rule (Iron Rule 29). The three legacy names keep their original PascalCase wire

@@ -33,6 +33,21 @@ func NewActiveContextAssembler(gs store.IExperienceStore, ec store.IEmbeddingCli
 	}
 }
 
+// WarmManifest records the identity of what the Warm tier actually injected
+// (CCR design, docs/plan/CONTEXT_COMPOSITION_RECEIPT.md §2.1). It is a pure
+// side-channel: Assemble's output string is unchanged.
+type WarmManifest struct {
+	// ExperienceNodeIDs lists the NodeIDs (store/experience_graph.go) of the
+	// experience nodes whose text was written into the prompt.
+	ExperienceNodeIDs []string
+	// AntiPatternCount is the number of anti-pattern entries injected.
+	AntiPatternCount int
+	// EmbedModel is the embedding model used for the retrieval query (the
+	// second return of EmbedWithModel, previously discarded at :77). Drift
+	// anchor only — retrieval is not deterministic.
+	EmbedModel string
+}
+
 // Assemble builds the context string for a step execution.
 // Called by executeStep() before spawning the sub-agent.
 func (a *ActiveContextAssembler) Assemble(
@@ -43,6 +58,21 @@ func (a *ActiveContextAssembler) Assemble(
 	capability string, // Warm: for graph retrieval
 	roleID string, // Cold: for role cookbook lookup
 ) string {
+	s, _ := a.AssembleWithManifest(ctx, taskSpec, stepInput, latestError, capability, roleID)
+	return s
+}
+
+// AssembleWithManifest is Assemble plus the Warm-tier injection manifest.
+// The returned string is byte-identical to Assemble's.
+func (a *ActiveContextAssembler) AssembleWithManifest(
+	ctx context.Context, // L-2.1: propagated ctx for cancellation
+	taskSpec string, // Hot: current task description
+	stepInput string, // Hot: current step input
+	latestError string, // Hot: error from previous attempt (if retrying)
+	capability string, // Warm: for graph retrieval
+	roleID string, // Cold: for role cookbook lookup
+) (string, WarmManifest) {
+	var manifest WarmManifest
 	var sb strings.Builder
 
 	// === HOT CONTEXT (always injected) ===
@@ -73,10 +103,12 @@ func (a *ActiveContextAssembler) Assemble(
 		defer cancel()
 		var query []float32
 		if a.EmbedClient != nil {
-			// Compute embedding for the current state (input + error)
-			emb, _, err := a.EmbedClient.EmbedWithModel(ctx, stepInput+" "+latestError)
+			// Compute embedding for the current state (input + error).
+			// CCR §2.1: keep the model name as a drift anchor.
+			emb, embedModel, err := a.EmbedClient.EmbedWithModel(ctx, stepInput+" "+latestError)
 			if err == nil {
 				query = emb
+				manifest.EmbedModel = embedModel
 			}
 		}
 
@@ -84,6 +116,8 @@ func (a *ActiveContextAssembler) Assemble(
 		if len(nodes) > 0 {
 			sb.WriteString("\n\n" + MarkerLearnedExperience + "\n")
 			for _, n := range nodes {
+				// CCR §2.1: record the identity of every injected node.
+				manifest.ExperienceNodeIDs = append(manifest.ExperienceNodeIDs, n.NodeID)
 				if n.Outcome == "failure" {
 					if n.FailureMode != "" {
 						sb.WriteString(fmt.Sprintf("## Known Pitfall (Failure Mode: %s)\n", n.FailureMode))
@@ -105,6 +139,7 @@ func (a *ActiveContextAssembler) Assemble(
 
 		// === TIER 3: AntiPatterns (Protected Zone) ===
 		aps := a.Graph.QueryRelevantAntiPatterns(stepInput+" "+latestError, 3)
+		manifest.AntiPatternCount = len(aps)
 		if len(aps) > 0 {
 			sb.WriteString("\n\n" + MarkerHistoricalPitfall + "\n")
 			for _, p := range aps {
@@ -120,5 +155,5 @@ func (a *ActiveContextAssembler) Assemble(
 	// included here yet — they require ContextArchive or specialized lookup
 	// infrastructure planned for a future phase.
 
-	return sb.String()
+	return sb.String(), manifest
 }

@@ -52,7 +52,7 @@ func TestQueryDecisionPrecedents_ConfidenceWeightedRanking(t *testing.T) {
 	}
 
 	// Wait for async embedding goroutines
-	time.Sleep(200 * time.Millisecond)
+	es.WaitAsyncSaves()
 
 	results := es.QueryDecisionPrecedents(context.Background(), "test intent", 5)
 	if len(results) != 2 {
@@ -108,7 +108,7 @@ func TestQueryDecisionPrecedents_ConfidenceWeightedCrossRanking(t *testing.T) {
 		t.Fatalf("Upsert highSimZeroConf: %v", err)
 	}
 
-	time.Sleep(200 * time.Millisecond)
+	es.WaitAsyncSaves()
 
 	results := es.QueryDecisionPrecedents(context.Background(), "similar intent", 5)
 	if len(results) != 2 {

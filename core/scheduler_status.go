@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/daybeam/vortex/core/grant"
 	"github.com/daybeam/vortex/pkg/interfaces"
 	"github.com/daybeam/vortex/schemas"
 	"github.com/daybeam/vortex/store"
@@ -275,25 +276,40 @@ func (s *DirectedEngine) GetManifest(taskID string) (map[string]any, bool) {
 
 func (s *DirectedEngine) ListGraphs() []map[string]any {
 	now := time.Now()
+	// Phase 1: snapshot in-memory graphs under RLock (ToStatusDict and attach
+	// helpers iterate g.Steps / g.PendingDecisions, so they MUST stay under lock
+	// to avoid concurrent map iteration/write panics).
 	s.Mu.RLock()
 	seen := make(map[string]bool, len(s.graphs))
 	out := make([]map[string]any, 0, len(s.graphs))
+	type graphSnapshot struct {
+		id    string
+		graph *schemas.TaskGraph
+	}
+	memSnapshots := make([]graphSnapshot, 0, len(s.graphs))
 	for id, g := range s.graphs {
-		status := g.ToStatusDict()
-		// /tasks reads this list, not GetStatus, so the Q5-5 staleness signals
-		// have to be attached here as well or the task list stays silent.
-		s.attachDelegationWaitLocked(status, g, now)
-		s.attachStaleDecisionReportLocked(status, g, now)
+		memSnapshots = append(memSnapshots, graphSnapshot{id, g})
+	}
+	for _, snap := range memSnapshots {
+		status := snap.graph.ToStatusDict()
+		s.attachDelegationWaitLocked(status, snap.graph, now)
+		s.attachStaleDecisionReportLocked(status, snap.graph, now)
 		out = append(out, status)
-		seen[id] = true
+		seen[snap.id] = true
 	}
 	s.Mu.RUnlock()
 
-	// Also include persisted tasks from disk that aren't in memory (e.g. after restart).
+	// Phase 2: read persisted tasks from disk (no lock needed for file I/O).
 	entries, err := os.ReadDir(s.outputBase)
 	if err != nil {
 		return out
 	}
+	// Collect disk graphs that need attach0 attach helpers.
+	type diskGraph struct {
+		status map[string]any
+		graph  *schemas.TaskGraph
+	}
+	var diskGraphs []diskGraph
 	for _, entry := range entries {
 		if !entry.IsDir() || seen[entry.Name()] {
 			continue
@@ -304,24 +320,23 @@ func (s *DirectedEngine) ListGraphs() []map[string]any {
 		}
 		var g schemas.TaskGraph
 		if json.Unmarshal(data, &g) == nil {
-			// Fix: tasks not in s.graphs have no active goroutine. If the
-			// manifest says running/blocked, the task was interrupted by an
-			// engine restart and will never complete. Override to orphaned
-			// so the status reflects reality instead of showing "running"
-			// forever.
 			if g.Status == schemas.GraphRunning || g.Status == schemas.GraphBlocked {
 				g.Status = schemas.GraphOrphaned
 			}
 			status := g.ToStatusDict()
-			// A parked decision on an orphaned task is still answerable
-			// (getOrReloadGraphLocked revives the manifest), so it gets the same
-			// signals as the in-memory half.
-			s.Mu.RLock()
-			s.attachDelegationWaitLocked(status, &g, now)
-			s.attachStaleDecisionReportLocked(status, &g, now)
-			s.Mu.RUnlock()
-			out = append(out, status)
+			diskGraphs = append(diskGraphs, diskGraph{status, &g})
 		}
+	}
+
+	// Phase 3: single RLock for all attach operations on disk graphs.
+	if len(diskGraphs) > 0 {
+		s.Mu.RLock()
+		for _, dg := range diskGraphs {
+			s.attachDelegationWaitLocked(dg.status, dg.graph, now)
+			s.attachStaleDecisionReportLocked(dg.status, dg.graph, now)
+			out = append(out, dg.status)
+		}
+		s.Mu.RUnlock()
 	}
 	return out
 }
@@ -521,6 +536,17 @@ func (s *DirectedEngine) FulfillStep(taskID, decisionID, outputJSON string) erro
 	step.Status = schemas.StepOK
 	step.LastError = ""
 
+	// O56 resolve (2026-11-27, operator ruling "统计可以，限制不应该"): advance
+	// graph.TokensUsed with the host-reported usage so /tasks and
+	// get_task_status show the real spend against the budget — the actual
+	// spend happens in the host, so the engine-side number was understating
+	// it in delegation mode. This deliberately does NOT call DeductBudget:
+	// that would set BudgetPaused and make DecisionBudgetExhausted reachable
+	// on the fulfill path, whose offered choices are ["resume","abort"] and
+	// "resume" is not implemented (scheduler_decision_answer.go) — an honest
+	// host reporting a large spend must not be answered with a parked
+	// decision whose only working option is killing the task. Statistics in,
+	// gate out.
 	if output.Usage != nil && output.Usage.TotalTokens > 0 {
 		graph.TokensUsed += int64(output.Usage.TotalTokens)
 	}
@@ -528,7 +554,9 @@ func (s *DirectedEngine) FulfillStep(taskID, decisionID, outputJSON string) erro
 	// Clear the decision
 	graph.PendingDecisions = append(graph.PendingDecisions[:decIdx], graph.PendingDecisions[decIdx+1:]...)
 
-	// Resume graph if no other pending decisions
+	// Resume graph if no other pending decisions. Smart-routed fulfillment is
+	// finalized by the caller after handleStepSuccess has populated its output.
+	smartRouted := graph.IsSmartRouted
 	s.resumeGraphAfterDecisionLocked(graph, taskID)
 
 	s.Mu.Unlock()
@@ -553,6 +581,15 @@ func (s *DirectedEngine) FulfillStep(taskID, decisionID, outputJSON string) erro
 		},
 		Ref: fmt.Sprintf("%s:%s", taskID, stepID),
 	})
+
+	if smartRouted {
+		s.Mu.RLock()
+		conf := graph.ComputeConfidence()
+		resultSummary, outputFileList := snapshotOutputData(graph)
+		s.Mu.RUnlock()
+		s.completeTerminalFinalization(graph, schemas.GraphCompleted, conf, resultSummary, outputFileList)
+		return nil
+	}
 
 	s.persistGraph(graph)
 	// Wake the run() loop to check for newly-ready steps after decision resolution.
@@ -585,8 +622,9 @@ func (s *DirectedEngine) fulfillPlanDelegationLocked(graph *schemas.TaskGraph, d
 }
 
 // resumeGraphAfterDecisionLocked resumes a graph after a decision has been
-// resolved. If no other pending decisions remain, either completes a smart-
-// routed graph or creates a fresh done channel for non-smart-routed graphs.
+// resolved. A smart-routed graph is made terminal here so its executor exits,
+// but persistence, output snapshot and terminal event are deferred until the
+// fulfillment success pipeline has finished.
 // Caller MUST hold s.Mu.Lock().
 func (s *DirectedEngine) resumeGraphAfterDecisionLocked(graph *schemas.TaskGraph, taskID string) {
 	if len(graph.PendingDecisions) > 0 {
@@ -594,20 +632,13 @@ func (s *DirectedEngine) resumeGraphAfterDecisionLocked(graph *schemas.TaskGraph
 	}
 	if graph.IsSmartRouted {
 		graph.Status = schemas.GraphCompleted
-		if ch, ok := s.doneChans[taskID]; ok {
-			select {
-			case <-ch:
-			default:
-				close(ch)
-			}
-		}
-	} else {
-		// Graph is already GraphRunning (step-level blocking never set
-		// GraphBlocked). Create a fresh done channel so WaitTask callers
-		// can wait for the next terminal state, and Broadcast to wake
-		// the run() loop which is waiting for decision resolution.
-		s.doneChans[taskID] = make(chan struct{})
+		return
 	}
+	// Graph is already GraphRunning (step-level blocking never set
+	// GraphBlocked). Create a fresh done channel so WaitTask callers can
+	// wait for the next terminal state, and Broadcast to wake the run()
+	// loop which is waiting for decision resolution.
+	s.doneChans[taskID] = make(chan struct{})
 }
 
 // GetSignalState returns the raw ACAIS SignalField intensity map (layer →
@@ -688,6 +719,37 @@ func (s *DirectedEngine) applyApproveChoice(graph *schemas.TaskGraph, step *sche
 		channel, _ := dec.Context["_resolver_channel"].(string)
 		graph.ApproveMCPMounts(mounts, approverID, channel)
 		graph.ApproveSkillMounts(skills, approverID, channel)
+		// Double-write to GrantRegistry for TTL + revocation (Step 3 grant unification).
+		if s.grantRegistry != nil {
+			for _, mcpID := range mounts {
+				s.grantRegistry.Grant(context.Background(), grant.Grant{
+					Type:       grant.GrantTypeMount,
+					Subject:    mcpID,
+					Scope:      "mount",
+					ApproverID: approverID,
+					Channel:    channel,
+					AuditRef:   dec.ID,
+					TaskID:     graph.TaskID,
+				})
+			}
+			for _, skillID := range skills {
+				s.grantRegistry.Grant(context.Background(), grant.Grant{
+					Type:       grant.GrantTypeMount,
+					Subject:    skillID,
+					Scope:      "skill",
+					ApproverID: approverID,
+					Channel:    channel,
+					AuditRef:   dec.ID,
+					TaskID:     graph.TaskID,
+				})
+			}
+		}
+		step.Status = schemas.StepPending
+		step.RetryCount = 0
+		step.LastError = ""
+		return
+	}
+	if _, ok := dec.Context["confirmation"].(map[string]any); ok {
 		step.Status = schemas.StepPending
 		step.RetryCount = 0
 		step.LastError = ""

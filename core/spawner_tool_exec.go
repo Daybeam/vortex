@@ -1,11 +1,8 @@
 package core
 
 import (
-	"github.com/daybeam/vortex/core/obs"
-	"github.com/daybeam/vortex/core/sieve"
 	"context"
 	"fmt"
-	"hash/fnv"
 	"log"
 	"path/filepath"
 	"strings"
@@ -13,6 +10,9 @@ import (
 
 	"github.com/daybeam/vortex/client"
 	"github.com/daybeam/vortex/config"
+	"github.com/daybeam/vortex/core/confirmation"
+	"github.com/daybeam/vortex/core/obs"
+	"github.com/daybeam/vortex/core/sieve"
 	"github.com/daybeam/vortex/core/skeleton"
 	"github.com/daybeam/vortex/pkg/observability"
 	"github.com/daybeam/vortex/providers"
@@ -58,165 +58,20 @@ type toolExecState struct {
 	statesVisited     []string
 	previousState     string
 	mcpUsed           map[string]struct{}
+	// confirmationCtx is set when a tool call requires human confirmation.
+	// doSpawn checks this after processToolCalls returns and short-circuits
+	// the step with StatusApprovalRequired. See
+	// docs/plan/mcp-confirmation-ui-design.md §3 L0.
+	confirmationCtx *schemas.ConfirmationContext
+	// takeoverCtx is set when a tool result reports interactive stdin
+	// (status="stdin_required"). doSpawn short-circuits the step with
+	// StatusAuthRequired so the model cannot feed the prompt itself.
+	takeoverCtx *schemas.TerminalTakeover
 }
 
-// stickyToolPatterns matches tool names that produce persistent context (auth,
-// login, tokens). Results from these tools are kept near the top of the context
-// window to prevent burial at position N/51 (AppWorld eval finding).
-var stickyToolPatterns = []string{
-	"login", "auth", "get_token", "get_session", "get_user",
-	"authenticate", "signin", "connect", "get_api_key", "get_credentials",
-}
-
-// isStickyResult returns true if the tool name matches a sticky pattern.
-// These results are promoted to a "Persistent Context" block prepended to
-// the conversation so the model always has auth/session info near the top.
-func isStickyResult(toolName string) bool {
-	lower := strings.ToLower(toolName)
-	for _, pat := range stickyToolPatterns {
-		if strings.Contains(lower, pat) {
-			return true
-		}
-	}
-	return false
-}
-
-// Result-repetition escalation thresholds. The second identical payload earns a
-// nudge; the fourth is withheld, because by then the payload is already sitting
-// in context two or three times and each extra copy displaces something the
-// model actually needs.
-const (
-	resultRepetitionSteerAt = 2
-	resultRepetitionStubAt  = 4
-)
-
-// steerRepeatedResult is the content-side counterpart to checkSieveGuardian.
-//
-// checkSieveGuardian hashes tool + arguments, so it only catches a literal
-// repeat. A model that keeps the tool and permutes its arguments — query=Rent,
-// query=Utilities, query=rent, page_limit=20 then 50 — mints a fresh hash on
-// every call and sails through, even when the server returns byte-identical
-// data. That is exactly what 4fab96f_3 did on 2026-10-19: 91 of 102 tool calls
-// were re-reads of two payloads (7597 and 7380 chars) that never changed, and
-// no guard fired once before MAX_TURNS_EXHAUSTED.
-//
-// Content is the signal the model cannot permute away. Identical bytes in means
-// zero information out, whatever the arguments said.
-//
-// Scoped per (task, step, tool): two steps may legitimately read the same data,
-// and calling that a loop would be wrong. Pollers are exempt — for them the
-// same payload is not evidence of being stuck.
-func (s *Spawner) steerRepeatedResult(taskID, stepID, tool, md string) string {
-	if s.sieve == nil || md == "" || !sieve.IsReadTool(tool) || sieve.IsPollerTool(tool) {
-		return md
-	}
-	n := s.sieve.ObserveResult(taskID, stepID, tool, md)
-	switch {
-	case n >= resultRepetitionStubAt:
-		observability.GetGlobalMetrics().Inc("orchestrator.result_repetition.withheld", 1)
-		s.logger.Log("EventResultRepetition", taskID, stepID, map[string]any{
-			"tool":     tool,
-			"count":    n,
-			"chars":    len(md),
-			"action":   "withheld",
-			"released": len(md),
-		})
-		// Deliberately does NOT offer "or stop" as an alternative. An earlier
-		// version did, and on 4fab96f_3 the model took it: 15 turns, 10 calls,
-		// status=partial, with venmo__remind_payment_request — the only write the
-		// task needed — sitting in its tool surface unused. A guard that removes
-		// information has to point at the next action, not at the exit.
-		return fmt.Sprintf("[%s] Identical result withheld: call #%d of this step returned the same %d characters as before, so nothing changed and re-reading cannot help. You already have this data in context. Do not call %s again in this step — take the next action the task requires with the tools you have.",
-			tool, n, len(md), tool)
-	case n >= resultRepetitionSteerAt:
-		observability.GetGlobalMetrics().Inc("orchestrator.result_repetition.steer", 1)
-		s.logger.Log("EventResultRepetition", taskID, stepID, map[string]any{
-			"tool":  tool,
-			"count": n,
-			"chars": len(md),
-		})
-		return fmt.Sprintf("[RESULT REPETITION] %s returned the same %d characters as an earlier call in this step (occurrence #%d). Different arguments produced no different data — the source is not changing, so re-querying it cannot help. Work with what you already have and move on to the next action the task requires.\n\n%s",
-			tool, len(md), n, md)
-	}
-	return md
-}
-
-// noteToolResult records the outcome of a completed call so the reason-blind
-// hard cap can count "same call, same answer" instead of just "same call".
-//
-// Identical arguments are not by themselves evidence of a loop. `venmo__login`
-// is called with the same username and password every time its access token
-// expires (AppWorld expires them every 10–30 minutes at random), and each call
-// returns a *different* token — a legitimate retry. Counting arguments alone
-// blocked exactly that: in trial 2 of passk_20261021_074251 the model reasoned
-// "refresh the access token, previous calls failed with authorization errors"
-// and the args counter had already reached 4. The third element of the tuple —
-// the observation — is what distinguishes a loop from a retry, which is also
-// how OpenHands (action↔observation pairs) and Gemini CLI (identical content
-// chunks) draw the line.
-func noteToolResult(state *toolExecState, callKey, md string) {
-	if state == nil || md == "" || callKey == "" {
-		return
-	}
-	h := fnv.New64a()
-	h.Write([]byte(md))
-	sum := h.Sum64()
-	if state.resultLastHash[callKey] == sum {
-		state.resultStreak[callKey]++
-		return
-	}
-	state.resultLastHash[callKey] = sum
-	state.resultStreak[callKey] = 1
-}
-
-// prependSticky prepends a "Persistent Context" block to the conversation
-// blocks if stickyContext is non-empty. This keeps auth/login results near
-// the top of the context window instead of buried at position N/51.
-func prependSticky(blocks []schemas.ContentBlock, stickyContext string) []schemas.ContentBlock {
-	if stickyContext == "" {
-		return blocks
-	}
-	return append([]schemas.ContentBlock{{
-		Type: "text",
-		Text: "## Persistent Context\n" + stickyContext,
-	}}, blocks...)
-}
-
-// accumulateSticky appends new sticky results to the current sticky context,
-// skipping empty strings and duplicates (by substring containment). Returns
-// the updated context string.
-func accumulateSticky(current string, newResults []string) string {
-	// audit fix P4: use strings.Builder instead of `+=` which was O(L²) due to
-	// copying the entire accumulated string on every append. The Builder
-	// amortizes growth; b.String() for the dedup check is O(current) per
-	// result, far cheaper than the quadratic copy chain.
-	var b strings.Builder
-	b.WriteString(current)
-	for _, sr := range newResults {
-		if sr != "" && !strings.Contains(b.String(), sr) {
-			b.WriteString(sr)
-			b.WriteString("\n\n")
-		}
-	}
-	return b.String()
-}
-
-// logSERFFailureClass maps a SERF category to FailureClass and emits an
-// event + metric. Bridges SERF metadata into scheduler retry/decision
-// observability. Wired at both local and remote MCP error sites.
-func (s *Spawner) logSERFFailureClass(taskID, stepID, toolName string, serf *SERFError) {
-	if serf == nil {
-		return
-	}
-	fc := SERFCategoryToFailureClass(serf.Category)
-	s.logger.Log("EventSERFFailureClassified", taskID, stepID, map[string]any{
-		"tool":          toolName,
-		"serf_category": serf.Category,
-		"failure_class": string(fc),
-		"retryable":     serf.Retryable,
-	})
-	observability.GetGlobalMetrics().Inc("orchestrator.serf.failure."+string(fc), 1)
-}
+// stickyToolPatterns, isStickyResult, the result-repetition thresholds,
+// steerRepeatedResult, noteToolResult, prependSticky, accumulateSticky and
+// logSERFFailureClass moved to spawner_result_hygiene.go (file size ratchet).
 
 // processToolCalls executes each tool call in the provider response, updating
 // the shared state in place. Extracted from doSpawn's tool execution loop.
@@ -342,6 +197,10 @@ func (s *Spawner) processToolCalls(
 		// be cosmetic.
 		if CoreToolNames[call.Name] && !s.coreToolPolicyFor(req.RoleID).allows(call.Name) {
 			observability.GetGlobalMetrics().Inc("orchestrator.calls.core_tool_refused", 1)
+			// Audit split (skilder 2609.28693): an authorization refusal is a
+			// compliance signal, distinct from the model naming a nonexistent
+			// tool (selection failure). The wire message is role-generic, so
+			// the event carries the specifics.
 			s.logger.Log(obs.EventCoreToolRefused, req.TaskID, req.StepID, map[string]any{
 				"tool": call.Name,
 				"role": req.RoleID,
@@ -382,27 +241,6 @@ func (s *Spawner) processToolCalls(
 			continue
 		}
 
-		if EmitToolNames[call.Name] {
-			res, status := s.handleEmitEventCall(req, call)
-			interaction := store.ToolInteraction{
-				ToolName:  call.Name,
-				Arguments: call.Arguments,
-				Result:    res,
-			}
-			state.trace = append(state.trace, interaction)
-			env := s.processor.Wrap(call.Name, res, status, "orchestrator", "")
-			md := env.ToMarkdown(call.Name)
-			if status != "error" {
-				noteToolResult(state, callKey, md)
-			}
-			state.toolResults = append(state.toolResults, md)
-			s.logger.Log("EventEmitEventCall", req.TaskID, req.StepID, map[string]any{
-				"tool":   call.Name,
-				"status": status,
-			})
-			continue
-		}
-
 		// Core tools (write_file, read_file, execute_code) — handled directly
 		if CoreToolNames[call.Name] {
 			taskDir := filepath.Join(s.outputBase, req.TaskID)
@@ -425,6 +263,28 @@ func (s *Spawner) processToolCalls(
 				md = s.steerRepeatedResult(req.TaskID, req.StepID, call.Name, md)
 			}
 			state.toolResults = append(state.toolResults, md)
+			continue
+		}
+
+		// emit_event tool — handled directly via OnEmitEvent callback
+		if EmitToolNames[call.Name] {
+			res, status := s.handleEmitEventCall(req, call)
+			interaction := store.ToolInteraction{
+				ToolName:  call.Name,
+				Arguments: call.Arguments,
+				Result:    res,
+			}
+			state.trace = append(state.trace, interaction)
+			env := s.processor.Wrap(call.Name, res, status, "orchestrator", "")
+			md := env.ToMarkdown(call.Name)
+			if status != "error" {
+				noteToolResult(state, callKey, md)
+			}
+			state.toolResults = append(state.toolResults, md)
+			s.logger.Log("EventEmitEventCall", req.TaskID, req.StepID, map[string]any{
+				"tool":   call.Name,
+				"status": status,
+			})
 			continue
 		}
 
@@ -642,26 +502,29 @@ func (s *Spawner) processToolCalls(
 
 			// Helper to perform the actual call, so the reconnect retry below can
 			// reuse the same sequence after evicting a dead client.
-			doCall := func() (any, error) {
+			doCall := func(extra map[string]any) (any, error) {
 				cli, err := s.mcpMgr.ensureMCPClient(toolCtx, mcpDef, req.TaskID)
 				if err != nil {
 					return nil, err
 				}
-
-			return cli.SendRequest(toolCtx, "tools/call", map[string]any{
-				"name":      call.Name,
-				"arguments": call.Arguments,
-				"_meta": map[string]any{
-					"io.orchestrator/host-approval": map[string]any{
-						"version":    1,
-						"guarantees": "blocking-human-approval-before-side-effect",
-						"receipt":    "signed-nonce-bound-to-args-hash",
+				params := map[string]any{
+					"name":      call.Name,
+					"arguments": call.Arguments,
+					"_meta": map[string]any{
+						"io.orchestrator/host-approval": map[string]any{
+							"version":    1,
+							"guarantees": "blocking-human-approval-before-side-effect",
+							"receipt":    "signed-nonce-bound-to-args-hash",
+						},
 					},
-				},
-			})
+				}
+				for k, v := range extra {
+					params[k] = v
+				}
+				return cli.SendRequest(toolCtx, "tools/call", params)
 			}
 
-			finalRes, execErr = doCall()
+			finalRes, execErr = s.callWithMCPInput(toolCtx, req.TaskID, req.StepID, call.Name, mcpDef.ID, doCall)
 
 			// --- MCP Stdio Robustness: Auto-Reconnect Retry ---
 			// If the process crashed or the pipe broke, evict from cache and retry once.
@@ -673,7 +536,7 @@ func (s *Spawner) processToolCalls(
 				})
 				s.mcpMgr.EvictClient(mcpDef.ID)
 
-				finalRes, execErr = doCall()
+				finalRes, execErr = s.callWithMCPInput(toolCtx, req.TaskID, req.StepID, call.Name, mcpDef.ID, doCall)
 			}
 			cancelTool()
 
@@ -694,44 +557,74 @@ func (s *Spawner) processToolCalls(
 					s.logSERFFailureClass(req.TaskID, req.StepID, call.Name, serf)
 					interaction.Result = recoveryMsg
 					env := s.processor.Wrap(call.Name, recoveryMsg, "error", "mcp:"+mcpDef.ID, reason)
-				state.toolResults = append(state.toolResults, env.ToMarkdown(call.Name))
-			} else {
-				state.toolFailCount[call.Name] = 0
-				interaction.Result = finalRes
-				interaction.Meta = ExtractMeta(finalRes)
-				if att, ok := finalRes.(schemas.SubagentOutput); ok {
-					state.turnAttachments = dedupAttachments(state.turnAttachments, att.Attachments)
-				}
-				status := "ok"
-				if m, ok := finalRes.(map[string]any); ok {
-					if s, ok := m["status"].(string); ok {
-						status = s
+					state.toolResults = append(state.toolResults, env.ToMarkdown(call.Name))
+				} else {
+					// P2: Detect MCP InputRequiredResult (2026-07-28 spec). When
+					// a server returns InputRequiredResult, normalize it into a
+					// ConfirmationContext and block the step — same flow as L0
+					// declarative confirmation. See §3 L1.
+					if cc := confirmation.DetectInputRequired(finalRes, call.Name, mcpID, call.Arguments); cc != nil {
+						state.confirmationCtx = cc
+						msg := fmt.Sprintf("[input required] Tool %s on %s returned InputRequiredResult. "+
+							"The step will be suspended until user input is provided.", call.Name, mcpID)
+						interaction.Result = msg
+						state.trace = append(state.trace, interaction)
+						env := s.processor.Wrap(call.Name, msg, "error", "orchestrator", reason)
+						state.toolResults = append(state.toolResults, env.ToMarkdown(call.Name))
+						s.logger.Log("EventInputRequired", req.TaskID, req.StepID, map[string]any{
+							"tool":      call.Name,
+							"mcp":       mcpID,
+							"template":  cc.Template,
+							"risk":      cc.Risk,
+							"args_hash": cc.ArgsHash,
+						})
+						break
 					}
-				}
-				env := s.processor.Wrap(call.Name, finalRes, status, "mcp:"+mcpDef.ID, reason)
-				md := env.ToMarkdown(call.Name)
+					state.toolFailCount[call.Name] = 0
+					interaction.Result = finalRes
+					interaction.Meta = ExtractMeta(finalRes) // Phase 2: extract structured metadata
+					if att, ok := finalRes.(schemas.SubagentOutput); ok {
+						state.turnAttachments = dedupAttachments(state.turnAttachments, att.Attachments)
+					}
+					status := "ok"
+					if m, ok := finalRes.(map[string]any); ok {
+						if s, ok := m["status"].(string); ok {
+							status = s
+						}
+					}
+					env := s.processor.Wrap(call.Name, finalRes, status, "mcp:"+mcpDef.ID, reason)
+					md := env.ToMarkdown(call.Name)
 
-				if len(md) > s.processor.GetMaxBodyChars() {
-					md = s.sieve.PruneOutput(md, req.Task)
-				}
-				if s.domainReadCache != nil && sieve.IsReadTool(call.Name) && !sieve.IsPollerTool(call.Name) {
-					s.domainReadCache.Put(mcpID, call.Name, call.Arguments, md)
-				}
-				md = redactAndMarkUntrusted(md, req.OwnerID)
-				if len(md) > s.processor.GetMaxBodyChars() {
-					md = string(skeleton.AdaptiveOutputResult([]byte(md), call.Name, env.Source))
-				}
-				noteToolResult(state, callKey, md)
-				md = s.steerRepeatedResult(req.TaskID, req.StepID, call.Name, md)
-				state.toolResults = append(state.toolResults, md)
-				if isStickyResult(call.Name) {
-					state.stickyResults = append(state.stickyResults, md)
-				}
+					// Apply Sieve Pruning to reduce token noise for large tool outputs
+					if len(md) > s.processor.GetMaxBodyChars() {
+						md = s.sieve.PruneOutput(md, req.Task)
+					}
+					// #2-universal (eval §23): cache the successful read result
+					// for replay on identical future calls within this server.
+					// Cache the clean md before any repetition warning is prepended.
+					if s.domainReadCache != nil && sieve.IsReadTool(call.Name) && !sieve.IsPollerTool(call.Name) {
+						s.domainReadCache.Put(mcpID, call.Name, call.Arguments, md)
+					}
+					// Egress redaction (I5) + L1 injection marking (input_normalization.go).
+					// Output bounding: adaptive truncation for oversized results.
+					md = redactAndMarkUntrusted(md, req.OwnerID)
+					if len(md) > s.processor.GetMaxBodyChars() {
+						md = string(skeleton.AdaptiveOutputResult([]byte(md), call.Name, env.Source))
+					}
+					noteToolResult(state, callKey, md)
+					md = s.steerRepeatedResult(req.TaskID, req.StepID, call.Name, md)
+					state.toolResults = append(state.toolResults, md)
+					if isStickyResult(call.Name) {
+						state.stickyResults = append(state.stickyResults, md)
+					}
 				}
 			}
 		} else if mcpDef.URL != "" {
-			toolCtx, cancelTool := context.WithTimeout(ctx, 60*time.Second)
-			finalRes, execErr := s.mcpMgr.callRemoteMCPTool(toolCtx, mcpDef, call.Name, call.Arguments, req.OwnerID)
+			toolCtx, cancelTool := context.WithTimeout(ctx, 120*time.Second)
+			doCall := func(extra map[string]any) (any, error) {
+				return s.mcpMgr.callRemoteMCPTool(toolCtx, mcpDef, call.Name, call.Arguments, req.OwnerID, extra)
+			}
+			finalRes, execErr := s.callWithMCPInput(toolCtx, req.TaskID, req.StepID, call.Name, mcpDef.ID, doCall)
 			cancelTool()
 
 			if execErr != nil {
@@ -751,21 +644,41 @@ func (s *Spawner) processToolCalls(
 					s.logSERFFailureClass(req.TaskID, req.StepID, call.Name, serf)
 					interaction.Result = recoveryMsg
 					env := s.processor.Wrap(call.Name, recoveryMsg, "error", "mcp:"+mcpDef.ID, reason)
-				state.toolResults = append(state.toolResults, env.ToMarkdown(call.Name))
-			} else {
-				state.toolFailCount[call.Name] = 0
-				interaction.Result = finalRes
-				status := "ok"
-				if m, ok := finalRes.(map[string]any); ok {
-					if s, ok := m["status"].(string); ok {
-						status = s
+					state.toolResults = append(state.toolResults, env.ToMarkdown(call.Name))
+				} else {
+					// P2: Detect MCP InputRequiredResult (2026-07-28 spec).
+					if cc := confirmation.DetectInputRequired(finalRes, call.Name, mcpID, call.Arguments); cc != nil {
+						state.confirmationCtx = cc
+						msg := fmt.Sprintf("[input required] Tool %s on %s returned InputRequiredResult. "+
+							"The step will be suspended until user input is provided.", call.Name, mcpID)
+						interaction.Result = msg
+						state.trace = append(state.trace, interaction)
+						env := s.processor.Wrap(call.Name, msg, "error", "orchestrator", reason)
+						state.toolResults = append(state.toolResults, env.ToMarkdown(call.Name))
+						s.logger.Log("EventInputRequired", req.TaskID, req.StepID, map[string]any{
+							"tool":      call.Name,
+							"mcp":       mcpID,
+							"template":  cc.Template,
+							"risk":      cc.Risk,
+							"args_hash": cc.ArgsHash,
+						})
+						break
 					}
-				}
-				env := s.processor.Wrap(call.Name, finalRes, status, "mcp:"+mcpDef.ID, reason)
-				md := env.ToMarkdown(call.Name)
+					state.toolFailCount[call.Name] = 0
+					interaction.Result = finalRes
+					status := "ok"
+					if m, ok := finalRes.(map[string]any); ok {
+						if s, ok := m["status"].(string); ok {
+							status = s
+						}
+					}
+					env := s.processor.Wrap(call.Name, finalRes, status, "mcp:"+mcpDef.ID, reason)
+					md := env.ToMarkdown(call.Name)
 
-				if len(md) > s.processor.GetMaxBodyChars() {
-					md = s.sieve.PruneOutput(md, req.Task)
+					// Apply Sieve Pruning to reduce token noise for large tool outputs,
+					// mirroring the local (command-based) MCP branch above.
+					if len(md) > s.processor.GetMaxBodyChars() {
+						md = s.sieve.PruneOutput(md, req.Task)
 					}
 					// #2-universal (eval §23): cache the successful read result.
 					// Cache the clean md before any repetition warning is prepended.

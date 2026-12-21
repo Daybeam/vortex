@@ -30,10 +30,15 @@ func (m *MockHybridProvider) Complete(ctx context.Context, req schemas.CompleteR
 	return &schemas.ProviderResponse{Text: m.response}, nil
 }
 func (m *MockHybridProvider) StreamComplete(ctx context.Context, req schemas.CompleteRequest, onChunk func(string) error) (*schemas.ProviderResponse, error) {
-	return nil, nil
+	m.lastSystem = req.System
+	m.lastUser = req.User
+	if onChunk != nil {
+		_ = onChunk(m.response)
+	}
+	return &schemas.ProviderResponse{Text: m.response}, nil
 }
 func (m *MockHybridProvider) Embed(ctx context.Context, text string) ([]float32, error) {
-	return nil, nil
+	return []float32{0.1, 0.2, 0.3}, nil
 }
 
 func TestReflectionEngine_ScanForHybridMerge(t *testing.T) {

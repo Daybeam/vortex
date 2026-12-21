@@ -100,9 +100,22 @@ func TestSmartRouted_DecisionResolvedFinalizesExactlyOnce(t *testing.T) {
 		t.Fatalf("SubmitDecision: %v", err)
 	}
 
-	// run()'s safety timer is 5 s; wait past it so a lingering executor has
-	// every chance to finalize a second time.
-	time.Sleep(6500 * time.Millisecond)
+	// run()'s safety timer is 5 s; poll past it so a lingering executor has
+	// every chance to finalize a second time. Fail early if double finalize
+	// is detected, instead of waiting the full window.
+	deadline := time.Now().Add(6500 * time.Millisecond)
+	for {
+		mu.Lock()
+		current := terminals
+		mu.Unlock()
+		if current > 1 {
+			t.Fatalf("double finalize detected early: %d terminal events, want 1", current)
+		}
+		if !time.Now().Before(deadline) {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 
 	mu.Lock()
 	got := terminals

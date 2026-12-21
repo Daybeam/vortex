@@ -6,6 +6,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -35,6 +36,11 @@ type ExternalSkillMeta struct {
 	AllowedTools  []string          // space-separated pre-approved tool list; advisory only
 	License       string            // license name; audit/drift only
 	Metadata      map[string]string // free-form string map; audit/drift only
+
+	// Auth is the structured CLI auth declaration (frontmatter `auth:` block).
+	// It is a declaration only — no credential value is ever read from here.
+	// See docs/plan/skill-cli-credential-design.md §6.
+	Auth *config.SkillAuth
 }
 
 // ImportSkillDirectory scans a directory of skills (e.g. mattpocock/skills/skills/)
@@ -101,6 +107,7 @@ func (a *ExternalSkillAdapter) walkImport(rootPath string, strict bool) (int, er
 			AllowedTools:  meta.AllowedTools,
 			License:       meta.License,
 			Metadata:      meta.Metadata,
+			Auth:          meta.Auth,
 		}
 
 		a.Registry.Mu.Lock()
@@ -198,7 +205,14 @@ func parseExternalSkillFile(path string) (*ExternalSkillMeta, error) {
 	var metadata map[string]string
 	inMetadata := false
 
-	for _, fl := range frontmatterLines {
+	// The `auth:` block is nested YAML, so it is parsed separately and its
+	// lines are skipped by the flat key:value loop below.
+	auth, authLines := extractSkillAuthBlock(frontmatterLines)
+
+	for idx, fl := range frontmatterLines {
+		if authLines[idx] {
+			continue
+		}
 		// Nested `metadata:` map entries — indented `key: value` lines under a
 		// top-level `metadata:` key (agentskills.io standard form).
 		if inMetadata {
@@ -254,7 +268,204 @@ func parseExternalSkillFile(path string) (*ExternalSkillMeta, error) {
 		AllowedTools:  allowedTools,
 		License:       license,
 		Metadata:      metadata,
+		Auth:          auth,
 	}, nil
+}
+
+// extractSkillAuthBlock finds a top-level `auth:` key in the frontmatter and
+// parses the indented block under it. It returns the declaration (nil when the
+// block is absent or empty) and the set of frontmatter line indices that belong
+// to the block, so the flat key:value loop can skip them.
+func extractSkillAuthBlock(frontmatterLines []string) (*config.SkillAuth, map[int]bool) {
+	skip := make(map[int]bool)
+	var auth *config.SkillAuth
+	for i := 0; i < len(frontmatterLines); i++ {
+		fl := frontmatterLines[i]
+		if leadingIndent(fl) != 0 {
+			continue
+		}
+		k, v := splitFrontmatterKV(fl)
+		if k != "auth" || v != "" {
+			continue
+		}
+		var block []string
+		skip[i] = true
+		j := i + 1
+		for ; j < len(frontmatterLines); j++ {
+			line := frontmatterLines[j]
+			if strings.TrimSpace(line) == "" {
+				block = append(block, line)
+				skip[j] = true
+				continue
+			}
+			if leadingIndent(line) == 0 {
+				break
+			}
+			block = append(block, line)
+			skip[j] = true
+		}
+		auth = parseSkillAuthBlock(block)
+		i = j - 1
+	}
+	return auth, skip
+}
+
+// parseSkillAuthBlock parses the indented YAML lines under `auth:`. The parser
+// is deliberately small and forgiving: it understands the documented shape
+// (scalar keys plus `fields` list, `store`/`probe`/`verify` maps) and ignores
+// anything it does not recognise. Validation stays in config.SkillAuth.
+func parseSkillAuthBlock(lines []string) *config.SkillAuth {
+	auth := &config.SkillAuth{}
+	section := ""
+	baseIndent := -1
+	var curField *config.SkillAuthField
+
+	for _, raw := range lines {
+		if strings.TrimSpace(raw) == "" {
+			continue
+		}
+		indent := leadingIndent(raw)
+		trimmed := strings.TrimSpace(raw)
+		if baseIndent < 0 {
+			baseIndent = indent
+		}
+
+		if indent <= baseIndent {
+			k, v := splitFrontmatterKV(trimmed)
+			curField = nil
+			switch k {
+			case "fields":
+				section = "fields"
+			case "store":
+				section = "store"
+				if auth.Store == nil {
+					auth.Store = &config.SkillAuthStore{}
+				}
+			case "probe":
+				section = "probe"
+				if auth.Probe == nil {
+					auth.Probe = &config.SkillAuthProbe{}
+				}
+			case "verify":
+				section = "verify"
+				if auth.Verify == nil {
+					auth.Verify = &config.SkillAuthProbe{}
+				}
+			default:
+				section = ""
+				switch k {
+				case "mode":
+					auth.Mode = v
+				case "provider":
+					auth.Provider = v
+				case "login_url":
+					auth.LoginURL = v
+				}
+			}
+			continue
+		}
+
+		switch section {
+		case "fields":
+			if strings.HasPrefix(trimmed, "- ") || trimmed == "-" {
+				auth.Fields = append(auth.Fields, config.SkillAuthField{})
+				curField = &auth.Fields[len(auth.Fields)-1]
+				rest := strings.TrimSpace(strings.TrimPrefix(trimmed, "-"))
+				if rest != "" {
+					k, v := splitFrontmatterKV(rest)
+					applySkillAuthField(curField, k, v)
+				}
+				continue
+			}
+			if curField != nil {
+				k, v := splitFrontmatterKV(trimmed)
+				applySkillAuthField(curField, k, v)
+			}
+		case "store":
+			k, v := splitFrontmatterKV(trimmed)
+			if auth.Store == nil {
+				auth.Store = &config.SkillAuthStore{}
+			}
+			switch k {
+			case "type":
+				auth.Store.Type = v
+			case "path":
+				auth.Store.Path = v
+			case "mode":
+				auth.Store.Mode = v
+			}
+		case "probe", "verify":
+			target := auth.Probe
+			if section == "verify" {
+				target = auth.Verify
+			}
+			if target == nil {
+				target = &config.SkillAuthProbe{}
+				if section == "verify" {
+					auth.Verify = target
+				} else {
+					auth.Probe = target
+				}
+			}
+			k, v := splitFrontmatterKV(trimmed)
+			switch k {
+			case "cmd":
+				target.Cmd = v
+			case "expect_exit":
+				if n, err := strconv.Atoi(v); err == nil {
+					target.ExpectExit = n
+				}
+			}
+		}
+	}
+
+	if auth.Mode == "" && auth.Provider == "" && auth.LoginURL == "" &&
+		len(auth.Fields) == 0 && auth.Store == nil && auth.Probe == nil && auth.Verify == nil {
+		return nil
+	}
+	return auth
+}
+
+func applySkillAuthField(f *config.SkillAuthField, k, v string) {
+	if f == nil {
+		return
+	}
+	switch k {
+	case "key":
+		f.Key = v
+	case "label":
+		f.Label = v
+	case "secret":
+		f.Secret = v == "true" || v == "yes" || v == "1"
+	}
+}
+
+// leadingIndent counts leading whitespace columns (tab = 2) so nested YAML
+// levels can be compared without depending on a specific indent width.
+func leadingIndent(line string) int {
+	n := 0
+	for _, r := range line {
+		switch r {
+		case ' ':
+			n++
+		case '\t':
+			n += 2
+		default:
+			return n
+		}
+	}
+	return n
+}
+
+// splitFrontmatterKV splits a `key: value` line, unquoting the value.
+func splitFrontmatterKV(line string) (string, string) {
+	parts := strings.SplitN(line, ":", 2)
+	if len(parts) != 2 {
+		return strings.TrimSpace(parts[0]), ""
+	}
+	k := strings.TrimSpace(parts[0])
+	v := strings.TrimSpace(parts[1])
+	return k, strings.Trim(v, "\"'")
 }
 
 // validateStandardSkillMeta enforces the agentskills.io constraints for skills

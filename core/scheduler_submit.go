@@ -591,6 +591,7 @@ func (s *DirectedEngine) SubmitWithSessionIR(inputs []schemas.StepInput, roles [
 			}
 			delegationBlocked := false
 			approvalBlocked := false
+
 			completedOK := false
 			if finalErr != nil {
 				step.Status = schemas.StepFailed

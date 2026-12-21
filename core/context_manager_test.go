@@ -24,7 +24,10 @@ func (m *MockProvider) Complete(ctx context.Context, req schemas.CompleteRequest
 	return &schemas.ProviderResponse{Text: "test"}, nil
 }
 func (m *MockProvider) StreamComplete(ctx context.Context, req schemas.CompleteRequest, onChunk func(string) error) (*schemas.ProviderResponse, error) {
-	return nil, nil
+	if onChunk != nil {
+		_ = onChunk("test")
+	}
+	return &schemas.ProviderResponse{Text: "test"}, nil
 }
 func (m *MockProvider) Embed(ctx context.Context, text string) ([]float32, error) {
 	return nil, nil
