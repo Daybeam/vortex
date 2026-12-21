@@ -85,6 +85,13 @@ type ConfirmationDescriptor struct {
 	Policy               *ConfirmationPolicy  `json:"policy,omitempty"`
 }
 
+// ConfirmationEffect describes one effect of a confirmed operation.
+type ConfirmationEffect struct {
+	Kind      string `json:"kind"`                 // delete|create|modify|send|grant
+	Target    string `json:"target"`               // JSONPath into $.arguments
+	CountFrom string `json:"count_from,omitempty"` // JSONPath into $.preview
+}
+
 // ConfirmationSubject identifies the target resource of the operation,
 // rendered from real call arguments via JSONPath.
 type ConfirmationSubject struct {

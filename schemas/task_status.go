@@ -68,6 +68,12 @@ const (
 	DecisionGoalChangeRequested      DecisionType = "goal_change_requested"      // ADDED (2026-10-29): explicit goal/charter change request — see docs/completed/2026-10-30/TASK_DRIFT_CONTROL_DESIGN.md §P2
 	DecisionSideEffectReplay         DecisionType = "side_effect_replay"         // ADDED (2026-12-02, E3): zombie reset of a step with side_effect=true; decider chooses retry/skip/mark_complete
 	DecisionInputRequired            DecisionType = "input_required"             // P2-3: MCP MRTR tool call paused for inputResponses
+	// DecisionAuthRequired: a CLI/script returned "not logged in" (401
+	// Unauthorized, token expired, invalid_grant, "please run ... login").
+	// P2-2 Part 3: the only options are retry (after the human logged in) and
+	// abort — never skip, and never a credential in the answer. The grant card
+	// for source=skill_cli is rendered from this decision.
+	DecisionAuthRequired DecisionType = "auth_required"
 )
 
 // VerificationFailureType categorises why a verification failed.
