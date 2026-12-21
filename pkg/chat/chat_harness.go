@@ -11,7 +11,6 @@ import (
 	"github.com/daybeam/vortex/config"
 	"github.com/daybeam/vortex/core"
 	"github.com/daybeam/vortex/core/sieve"
-	"github.com/daybeam/vortex/core/stream"
 	"github.com/daybeam/vortex/providers"
 	"github.com/daybeam/vortex/schemas"
 	"github.com/daybeam/vortex/store"
@@ -86,6 +85,11 @@ type ChatHarness struct {
 	// tool. Set per-request by the API layer, closing over the user's tier so
 	// execTool does not need to know about tiers. nil = feature unwired.
 	HelpProvider func(topic string) string
+	// SystemStatusProvider returns a JSON summary of live system state for the
+	// orchestrator_system_status tool. Set per-request by the API layer, closing
+	// over the user's tier so execTool does not need to know about tiers.
+	// nil = feature unwired.
+	SystemStatusProvider func(topic string) string
 	// OnTerminalTaskSeen is called when the model has just been shown a task's
 	// terminal state — through orchestrator_task_status or the delegate receipt.
 	// The API layer uses it to record that the *running turn* consumed that
@@ -169,6 +173,12 @@ type ChatHarness struct {
 	// shallow copy in ProcessMessage. Paths must be absolute.
 	Attachments []schemas.Attachment
 
+	// WakeSource labels how this harness was started for wake-turn
+	// observability: "direct" (task-done follow-up), "queue" (delivered from
+	// the pending-wake FIFO), "wake" (decision/state push), or "" (a normal
+	// user-driven turn, reported as "na"). Set by prepareWakeHarness.
+	WakeSource string
+
 	// PendingSteer (ADDED 2026-10-10): non-blocking plan-drift correction
 	// message. When non-empty, it is appended to the last tool result in
 	// the current batch so the model sees it on the next turn.
@@ -199,12 +209,26 @@ type ChatHarness struct {
 	// When non-nil, each indexed turn is processed by the core.SegmentManager
 	// for topic segmentation (STAY/SEAL decisions). See CONTEXT_ARCHIVE_TOPIC_SEGMENTATION_DESIGN.md §3.1.
 	Segments       *core.SegmentManager
-	SkillQuickPath func(query string) *QuickPathMatch
+	SkillQuickPath func(query string) *QuickPathMatch // verified-skill quick path hook
 
-	SystemStatusProvider func(topic string) string
-	AudioSink            *AudioSink
-	UserTier             string
-	SpeechModeEnabled    bool
+	// SpeechModeEnabled enables automatic sentence splitting and EvSpeech
+	// emission from the delta stream (design §2.1(b)). When true, each
+	// streamTurn creates a fresh SpeechMode that buffers delta text,
+	// strips markdown/code/URLs, splits at punctuation, and emits
+	// EvSpeech events for each complete sentence.
+	SpeechModeEnabled bool
+
+	// AudioSink is an optional local-playback sink for EvSpeech events.
+	// When set, EvSpeech events emitted by the say tool or speech mode
+	// are also rendered to this sink for local audio playback (design §2.2).
+	// The sink is non-blocking: Render enqueues a task and returns
+	// immediately; a background worker handles TTS synthesis and playback.
+	AudioSink *AudioSink
+
+	// UserTier is the authorization tier of the current user. When set to
+	// "public", the tool table is filtered to only expose safe read-only
+	// tools (design §7.1 Model B). Empty = no filtering (admin/authorized).
+	UserTier string
 }
 
 // buildTurnContext returns the per-turn retrieval block, or "".
@@ -254,52 +278,6 @@ func (h *ChatHarness) Run(ctx context.Context, taskID string, history []ChatMess
 	}()
 
 	return run.execute()
-}
-
-// streamTurn runs one provider call for Run: content is appended to finalText
-// and streamed as "delta" events, thinking is streamed as "thinking" events and
-// kept out of finalText (it is internal reasoning, not the response). The stream
-// is aborted when the chunk detector fires (handled by the caller as a steer) or
-// when the client disconnects. The thinking extractor is flushed afterwards so
-// the tail of the response is never lost.
-func (h *ChatHarness) streamTurn(ctx context.Context, req providers.CompleteRequest, finalText *strings.Builder, emit func(ChatEvent) error) (*providers.ProviderResponse, error) {
-	chunkDetector := stream.NewStreamChunkDetector()
-	thinkExtractor := &thinkingExtractor{}
-	resp, err := h.Provider.StreamComplete(ctx, req, func(chunk string) error {
-		if chunk != "" {
-			if e := chunkDetector.Check(chunk); e != nil {
-				return e // abort stream; handled below as steer, not fatal
-			}
-			// Separate thinking (imd/}) from content.
-			// Thinking is emitted as "thinking" events and NOT written
-			// to finalText — it's internal reasoning, not the response.
-			content, thinking := thinkExtractor.Process(chunk)
-			if content != "" {
-				finalText.WriteString(content)
-				if e := emit(ChatEvent{Type: "delta", Data: content}); e != nil {
-					return e // audit H5: abort stream if client disconnected
-				}
-			}
-			if thinking != "" {
-				if e := emit(ChatEvent{Type: "thinking", Data: thinking}); e != nil {
-					return e
-				}
-			}
-		}
-		return nil
-	})
-	// Flush any remaining buffered content from the thinking extractor.
-	if resp != nil {
-		content, thinking := thinkExtractor.Flush()
-		if content != "" {
-			finalText.WriteString(content)
-			emit(ChatEvent{Type: "delta", Data: content})
-		}
-		if thinking != "" {
-			emit(ChatEvent{Type: "thinking", Data: thinking})
-		}
-	}
-	return resp, err
 }
 
 func (h *ChatHarness) indexTurn(ctx context.Context, sessionID, userQuery, assistantResponse string) {

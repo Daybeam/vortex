@@ -28,7 +28,7 @@ import (
 // Lower these two numbers when the code shrinks. Raising them needs the user's
 // decision on Q6-1 again, not a test edit.
 const (
-	chatHarnessFileCeiling = 339
+	chatHarnessFileCeiling = 317
 	chatHarnessRunCeiling  = 21
 )
 

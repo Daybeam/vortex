@@ -1,6 +1,7 @@
 package chat
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -97,13 +98,56 @@ func (s *runStats) emitSummary(h *ChatHarness, taskID string, err error, eg *exp
 			reason = "done"
 		}
 	}
-	log.Printf("[chat-turn-summary] task=%s exit=%s turns=%d tool_calls=%d code_exec=%d "+
+	wakeSource := h.WakeSource
+	if wakeSource == "" {
+		wakeSource = "na"
+	}
+	log.Printf("[chat-turn-summary] task=%s exit=%s error_cause=%s wake_source=%s turns=%d tool_calls=%d code_exec=%d "+
 		"writes=%d distinct_targets=%d steer_no_text=%d repeated_write=%d contract_declared=%d contract_steer=%d "+
-		"contract_defect_steer=%d fields_declared=%d explore_streak_max=%d explore_steer=%d explore_level=%d post_deleg=%s post_deleg_blocked=%d calls_after_deleg=%d delegated=%d post_deleg_polls=%d post_deleg_poll_blocked=%d fastpath_hit=%v elapsed=%.1fs %s tool_histogram=%s offered_tools=%d %s",
-		taskID, reason, s.turns, s.toolCalls, s.codeExec, eg.writeTotal,
+		"contract_defect_steer=%d fields_declared=%d explore_streak_max=%d explore_steer=%d explore_level=%d post_deleg=%s post_deleg_blocked=%d calls_after_deleg=%d delegated=%d delegate_ids=%s post_deleg_polls=%d post_deleg_poll_blocked=%d fastpath_hit=%v elapsed=%.1fs %s tool_histogram=%s offered_tools=%d %s",
+		taskID, reason, s.errorCauseFor(err), wakeSource, s.turns, s.toolCalls, s.codeExec, eg.writeTotal,
 		len(eg.writeTargets), s.noTextSteers, eg.repeatedWriteSteers, s.contractDeclared, contractSteers,
-		contractDefectSteers, s.fieldsDeclared, eg.streakMax, eg.steers, eg.level, h.pd.arm, h.pd.blocked, h.pd.after, h.pd.delegations, h.pd.polls, h.pd.pollBlocked, h.pd.fastpathHit,
+		contractDefectSteers, s.fieldsDeclared, eg.streakMax, eg.steers, eg.level, h.pd.arm, h.pd.blocked, h.pd.after, h.pd.delegations, delegateIDsString(h), h.pd.polls, h.pd.pollBlocked, h.pd.fastpathHit,
 		time.Since(s.start).Seconds(), h.contractObservation(), s.histogram(), s.offeredTools, s.budgetObservation(h, err))
+}
+
+func (s *runStats) errorCauseFor(err error) string {
+	switch s.exitReason {
+	case "done":
+		return "na"
+	case "max_turns", "exploration_exhausted", "text_echo_killed":
+		return "harness_terminated"
+	}
+	if err == nil {
+		return "na"
+	}
+	var budget *providers.BudgetExhaustedError
+	if errors.As(err, &budget) {
+		return "budget_stop"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "timeout"
+	}
+	var providerErr *providers.ProviderError
+	if errors.As(err, &providerErr) {
+		return "provider_error"
+	}
+	return "subagent_error"
+}
+
+// delegateIDsString renders the set of task IDs this session handed off,
+// sorted for stable diff. "na" when the set is empty, matching the
+// contract_* and tool_histogram conventions on the same line.
+func delegateIDsString(h *ChatHarness) string {
+	if len(h.pd.taskIDs) == 0 {
+		return "na"
+	}
+	ids := make([]string, 0, len(h.pd.taskIDs))
+	for id := range h.pd.taskIDs {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return strings.Join(ids, ",")
 }
 
 // turns is the harness loop counter, not a provider-request ledger.

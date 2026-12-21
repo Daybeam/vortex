@@ -159,6 +159,61 @@ func TestChatTurnSummary_CarriesToolHistogramAndOfferedTools(t *testing.T) {
 	}
 }
 
+// delegate_ids must list every task this session handed off, sorted for
+// stable diff. "na" when the set is empty, matching the convention on the
+// same line. Eval side reads this to bind wake events to their parent
+// delegations (EVAL-OBSERVABILITY-ASKS-2026-12-19 §3).
+func TestChatTurnSummary_DelegateIDs(t *testing.T) {
+	t.Run("na when no delegations", func(t *testing.T) {
+		var logs bytes.Buffer
+		prevOut := log.Writer()
+		log.SetOutput(&logs)
+		defer log.SetOutput(prevOut)
+
+		h := &ChatHarness{}
+		stats := newRunStats(0, 0)
+		stats.emitSummary(h, "task-none", nil, &exploreGuard{}, 0, 0)
+
+		if !strings.Contains(logs.String(), "delegate_ids=na") {
+			t.Errorf("expected delegate_ids=na when no delegations.\nline: %s", logs.String())
+		}
+	})
+
+	t.Run("sorted ids when delegations exist", func(t *testing.T) {
+		var logs bytes.Buffer
+		prevOut := log.Writer()
+		log.SetOutput(&logs)
+		defer log.SetOutput(prevOut)
+
+		h := &ChatHarness{}
+		h.pd.recordDelegation("task-gamma")
+		h.pd.recordDelegation("task-alpha")
+		h.pd.recordDelegation("task-beta")
+		stats := newRunStats(0, 0)
+		stats.emitSummary(h, "task-main", nil, &exploreGuard{}, 0, 0)
+
+		if !strings.Contains(logs.String(), "delegate_ids=task-alpha,task-beta,task-gamma") {
+			t.Errorf("expected sorted delegate_ids.\nline: %s", logs.String())
+		}
+	})
+
+	t.Run("seeded wake-turn ids are included", func(t *testing.T) {
+		var logs bytes.Buffer
+		prevOut := log.Writer()
+		log.SetOutput(&logs)
+		defer log.SetOutput(prevOut)
+
+		h := &ChatHarness{}
+		h.SeedDelegatedTasks([]string{"task-wake-2", "task-wake-1"})
+		stats := newRunStats(0, 0)
+		stats.emitSummary(h, "task-wake", nil, &exploreGuard{}, 0, 0)
+
+		if !strings.Contains(logs.String(), "delegate_ids=task-wake-1,task-wake-2") {
+			t.Errorf("expected seeded delegate_ids in wake turn.\nline: %s", logs.String())
+		}
+	})
+}
+
 // Regression for docs/reference/ENGINE_EVAL_VALIDATION_PLAN-2026-11-27.md Phase A:
 // the summary must distinguish requested/effective caps, retain ETA evidence,
 // and classify provider-budget exhaustion without inventing request counts.
@@ -203,5 +258,23 @@ func TestChatTurnSummary_CarriesBudgetETAWatchdogAndStopReason(t *testing.T) {
 	}
 	if strings.Contains(line, "provider_requests=") || strings.Contains(line, "reserved_cap=") {
 		t.Errorf("summary fabricated a provider-request ledger or fixed reserve.\nline: %s", line)
+	}
+}
+
+func TestRunStats_ErrorCauseForProviderError(t *testing.T) {
+	s := newRunStats(0, 0)
+	s.exitReason = "error"
+	if got := s.errorCauseFor(&providers.ProviderError{Msg: "HTTP 500: boom"}); got != "provider_error" {
+		t.Fatalf("provider error cause = %q, want provider_error", got)
+	}
+	if got := s.errorCauseFor(&providers.BudgetExhaustedError{Msg: "spent"}); got != "budget_stop" {
+		t.Fatalf("budget error cause = %q, want budget_stop", got)
+	}
+	if got := s.errorCauseFor(context.DeadlineExceeded); got != "timeout" {
+		t.Fatalf("deadline cause = %q, want timeout", got)
+	}
+	s.exitReason = "max_turns"
+	if got := s.errorCauseFor(nil); got != "harness_terminated" {
+		t.Fatalf("max_turns cause = %q, want harness_terminated", got)
 	}
 }

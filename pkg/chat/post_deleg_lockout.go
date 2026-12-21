@@ -99,6 +99,17 @@ type postDelegState struct {
 	polls        int // status checks that ran for a delegated task
 	pollBlocked  int // status checks refused after the first
 	fastpathHit  bool // at least one delegated task took the single-step inline branch
+
+	// Delegation caps (delegation_cap.go), resolved lazily once per harness.
+	capResolved    bool
+	maxActiveDeleg int
+	maxTotalDeleg  int
+	delegCapped    int // delegate_to_orchestrator calls refused by the caps
+
+	// Budget-tail guard and child turn cap (budget_tail.go), resolved once.
+	tailResolved      bool
+	budgetTailPct     int
+	delegChildMaxTurns int
 }
 
 // armMode resolves the arm lazily, once per harness. Lazy so Run needs no init
@@ -283,6 +294,9 @@ func postDelegLockoutMessage(tool, taskID string) string {
 func (h *ChatHarness) beforeToolCall(tc schemas.ToolCall, taskID string,
 	emit func(ChatEvent) error, messages *[]ChatMessage) bool {
 	h.checkDelegationDrift(tc, emit)
+	if h.blocksDelegation(tc, taskID, emit, messages) {
+		return true
+	}
 	if h.pd.blocksPoll(tc.Name, tc.Arguments) {
 		// Name the task that was actually polled. With more than one hand-off
 		// in the session, h.pd.taskID is only the most recent one, and a

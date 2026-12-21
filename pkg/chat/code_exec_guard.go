@@ -165,6 +165,16 @@ type exploreGuard struct {
 	writeTargets        map[string]struct{}
 	writeCounts         map[string]int
 	repeatedWriteSteers int
+
+	// Failure-aware guard (code_exec_fail_guard.go): consecutive execute_code
+	// results carrying a traceback. failMode/failLimit come from env at run init.
+	failMode      codeExecGuardMode
+	failLimit     int
+	failStreak    int
+	failStreakMax int
+	failSteers    int
+	failLevel     int
+	failSteered   bool
 }
 
 // toolAfterRule is what the guards decided for the current call, beyond the
@@ -179,12 +189,20 @@ type toolAfterRule struct {
 // search_archive; only the opt-in escalate arm returns a stopping decision.
 func (h *ChatHarness) afterToolCall(tc schemas.ToolCall, result *string, g *exploreGuard,
 	mode codeExecGuardMode, limit int, declared []string, emit func(ChatEvent) error) toolAfterRule {
+	missing := []string(nil)
+	if h.SessionRoot != "" && len(declared) > 0 {
+		missing = core.MissingArtifacts(h.SessionRoot, declared)
+	}
+	if rule := h.afterFailGuard(tc, result, g, missing, emit); rule.stopBatch || rule.endRun {
+		return rule
+	}
 	if target := h.writeTargetOf(tc.Name, tc.Arguments); target != "" {
 		g.writeTotal++
 		g.writeTargets[target] = struct{}{}
 		// Any real write breaks the no-output streak: the model is producing
 		// files again, which is exactly what the guard wants it to do.
 		g.streak = 0
+		g.failStreak, g.failLevel, g.failSteered = 0, 0, false
 		// Only the escalate arm re-arms its levels. The default arm's single
 		// correction stays latched for the run, unchanged from P1-1.
 		if mode == codeExecGuardEscalate {
@@ -203,10 +221,6 @@ func (h *ChatHarness) afterToolCall(tc schemas.ToolCall, result *string, g *expl
 	g.streak++
 	if g.streak > g.streakMax {
 		g.streakMax = g.streak
-	}
-	missing := []string(nil)
-	if h.SessionRoot != "" && len(declared) > 0 {
-		missing = core.MissingArtifacts(h.SessionRoot, declared)
 	}
 
 	if mode != codeExecGuardEscalate {
