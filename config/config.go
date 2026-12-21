@@ -42,8 +42,11 @@ type Registry struct {
 	GroupBehavior            map[string]map[string]GroupBehaviorConfig
 	DynamicMCPs              map[string]*MCPDef // In-memory JIT tools
 	Secrets                  SecretProvider
-	EnvCapabilities          []string
-	PromptOverrides          PromptOverrides
+	// Layout is the agent-writable navigation declaration (AG-4). Nil means the
+	// built-in DefaultLayout(); see config/layout.go.
+	Layout            *Layout
+	EnvCapabilities   []string
+	PromptOverrides   PromptOverrides
 
 	splitLayout   *SplitLayout
 	splitLayoutMu sync.RWMutex
