@@ -26,12 +26,12 @@ func TestForOK_TimesOutWithoutFailing(t *testing.T) {
 }
 
 func TestValue_ReturnsObservedValue(t *testing.T) {
-	v := 0
+	var v atomic.Int32
 	go func() {
 		time.Sleep(5 * time.Millisecond)
-		v = 42
+		v.Store(42)
 	}()
-	got := Value(t, time.Second, func() (int, bool) { return v, v == 42 }, "v==42")
+	got := Value(t, time.Second, func() (int, bool) { return int(v.Load()), v.Load() == 42 }, "v==42")
 	if got != 42 {
 		t.Fatalf("Value returned %d, want 42", got)
 	}
