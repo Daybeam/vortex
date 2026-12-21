@@ -57,7 +57,7 @@ func TestClassifyIntent_NoReentrantRLockDeadlock(t *testing.T) {
 	// Call ClassifyIntent concurrently — before the fix this deadlocks
 	// because the reader holds RLock, the writer waits for Lock, and the
 	// reader's inner ResolveProviderConfig blocks on RLock (writer waiting).
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
 	resultCh := make(chan []string, 1)

@@ -36,6 +36,23 @@ func (s *DirectedEngine) emitMountApprovalDecision(graph *schemas.TaskGraph, ste
 	s.addDecision(graph, step, schemas.DecisionHumanApprovalRequired, ctx, []string{"approve", "reject"})
 }
 
+// emitApprovalDecision routes a StatusApprovalRequired output to the right
+// human_approval_required payload. A tool-level confirmation must carry the
+// confirmation context; only a mount-policy block without one is a mount gate.
+// The single-step fast path previously called emitMountApprovalDecision
+// unconditionally, so a real tool confirmation surfaced as an empty mount
+// approval and ApprovalCard never received its context.
+func (s *DirectedEngine) emitApprovalDecision(graph *schemas.TaskGraph, step *schemas.Step, output *schemas.SubagentOutput) {
+	if output == nil {
+		return
+	}
+	if output.ConfirmationRequired != nil {
+		s.emitConfirmationDecision(graph, step, output.ConfirmationRequired)
+		return
+	}
+	s.emitMountApprovalDecision(graph, step, output.ApprovalRequiredMounts, output.ApprovalRequiredSkills)
+}
+
 // emitConfirmationDecision raises a DecisionHumanApprovalRequired carrying
 // the MCP confirmation context (template, risk, subject, effects, args_hash).
 // The host renders a confirmation card from this context + the real call
@@ -106,11 +123,7 @@ func (s *DirectedEngine) handleStepFailure(graph *schemas.TaskGraph, step *schem
 
 	// G2: an `approval` mount blocks the step on a human decision, not a failure.
 	if cause == FailureClassApprovalRequired {
-		if output.ConfirmationRequired != nil {
-			s.emitConfirmationDecision(graph, step, output.ConfirmationRequired)
-		} else {
-			s.emitMountApprovalDecision(graph, step, output.ApprovalRequiredMounts, output.ApprovalRequiredSkills)
-		}
+		s.emitApprovalDecision(graph, step, &output)
 		return VerdictContinue
 	}
 

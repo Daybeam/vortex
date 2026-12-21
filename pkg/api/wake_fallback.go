@@ -1,11 +1,14 @@
 package api
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
 
 	"github.com/daybeam/vortex/pkg/chat"
+	"github.com/daybeam/vortex/providers"
 )
 
 // Wake-turn fallback — what the user gets when the summary turn cannot answer.
@@ -57,7 +60,28 @@ const (
 	// wakeFallbackReasonNoText covers a turn that ran and produced nothing:
 	// an empty completion, a tool-only reply, a partial run.
 	wakeFallbackReasonNoText = "the summary turn ended without producing any text"
+	// wakeFallbackReasonProviderError covers provider-side failures (HTTP 5xx,
+	// connection resets) that are not budget exhaustion or deadline.
+	wakeFallbackReasonProviderError = "the model could not be reached — a provider error occurred"
 )
+
+// wakeFallbackReasonForError classifies a wake-turn error into a reason_type
+// enum and a human-readable reason sentence. Used so the fallback log line
+// and the delivered text reflect the actual cause instead of always saying
+// "budget exhausted" (EVAL-OBSERVABILITY-ASKS §2.1).
+func wakeFallbackReasonForError(err error) (reasonType, reason string) {
+	if err == nil {
+		return "no_text", wakeFallbackReasonNoText
+	}
+	var budget *providers.BudgetExhaustedError
+	if errors.As(err, &budget) {
+		return "budget", wakeFallbackReasonBudget
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "deadline", wakeFallbackReasonDeadline
+	}
+	return "provider_error", wakeFallbackReasonProviderError
+}
 
 // wakeFallbackMode reads VORTEX_WAKE_FALLBACK. Default off, like every other
 // behavioural change in this package.
@@ -127,20 +151,18 @@ func wakeFallbackReport(o taskOutcome) string {
 // user got is this report. When the terminal was already sent (a hard error),
 // the message still goes into the session tree, and the log line records that it
 // arrived late.
-func (h *ChatHandler) deliverWakeFallback(session *chat.ChatSession, report, reason string, terminalSent *bool) {
+func (h *ChatHandler) deliverWakeFallback(session *chat.ChatSession, report, reasonType, reason string, terminalSent *bool) {
 	if report == "" || session == nil {
 		return
 	}
-	// The reason sentence is added here, not baked into the body upstream, so the
-	// delivered text and the log line cannot disagree about why this happened.
 	report = wakeFallbackOpening(reason) + report
-	wakeFallbackLog(session.ID, reason, len(report))
+	wakeFallbackLog(session.ID, reasonType, reason, len(report))
 	if terminalSent != nil && !*terminalSent {
 		session.AddEvent(chat.ChatEvent{Type: "delta", Data: report})
 		session.AddEvent(chat.ChatEvent{
 			Type: "done",
 			Data: "chat turn ended; the summary is a local report, not a model answer",
-			Meta: map[string]any{"fallback": true, "reason": reason},
+			Meta: map[string]any{"fallback": true, "reason_type": reasonType, "reason": reason},
 		})
 		*terminalSent = true
 	}
@@ -152,7 +174,7 @@ func (h *ChatHandler) deliverWakeFallback(session *chat.ChatSession, report, rea
 // lives in the session tree; a run's answer is otherwise invisible to anything
 // that only reads result.json (D22), and "did a fallback fire" is the one bit
 // that decides whether a run delivered anything at all.
-func wakeFallbackLog(taskID, reason string, chars int) {
-	fmt.Fprintf(os.Stderr, "[chat-followup] task=%s fallback=on reasons=%q chars=%d\n",
-		taskID, reason, chars)
+func wakeFallbackLog(taskID, reasonType, reason string, chars int) {
+	fmt.Fprintf(os.Stderr, "[chat-followup] task=%s fallback=on reason_type=%s reasons=%q chars=%d\n",
+		taskID, reasonType, reason, chars)
 }

@@ -238,6 +238,8 @@ func (h *ChatHandler) notifyTaskTerminal(ev obs.AgentEvent) error {
 		wakeSeed{
 			digest:   wakeArtifactDigest(outcome),
 			fallback: wakeFallbackReport(outcome),
+			// Task-done follow-up is the "direct" wake origin (see wakeSeed.source).
+			source: "direct",
 			// The task's own completion contract. It costs one slice header to
 			// carry and is the only thing that can tell a wake turn what the
 			// deliverable was supposed to be (FINDINGS §6.3d).

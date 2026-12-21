@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/daybeam/vortex/pkg/testwait"
 )
 
 // TestRotatingWriter_BasicWrite verifies that data written to the
@@ -63,7 +65,7 @@ func TestRotatingWriter_RotationOnSize(t *testing.T) {
 		if len(matches) > 0 {
 			return // Success: rotated file was compressed
 		}
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(testwait.Interval)
 	}
 
 	t.Fatalf("no .gz file found after rotation; dir contents: %s", listDir(t, logDir))
@@ -251,8 +253,12 @@ func TestRotatingWriter_StderrCapture(t *testing.T) {
 	// Write to os.Stderr — should be captured to the log file.
 	fmt.Fprintf(os.Stderr, "captured stderr message\n")
 
-	// Give the pipe reader goroutine time to process.
-	time.Sleep(100 * time.Millisecond)
+	// The pipe reader goroutine is async: wait for the line to land instead of
+	// giving it a fixed 100ms.
+	testwait.ForDefault(t, func() bool {
+		content, err := os.ReadFile(filepath.Join(logDir, "app.log"))
+		return err == nil && strings.Contains(string(content), "captured stderr message")
+	}, "stderr capture to reach the log file")
 
 	content, err := os.ReadFile(filepath.Join(logDir, "app.log"))
 	if err != nil {

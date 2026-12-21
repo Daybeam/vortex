@@ -4,10 +4,13 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/daybeam/vortex/config"
+	"github.com/daybeam/vortex/core/obs"
+	"github.com/daybeam/vortex/pkg/testwait"
 	"github.com/daybeam/vortex/providers"
 	"github.com/daybeam/vortex/schemas"
 	"github.com/daybeam/vortex/store"
@@ -48,13 +51,13 @@ func TestDelegationMode_SingleStepTask(t *testing.T) {
 		},
 	}
 
-	logDir := t.TempDir()
-	outDir := t.TempDir()
+	logDir := mkdirTemp(t)
+	outDir := mkdirTemp(t)
 	logger := mustNewLogger(t, logDir, &config.SystemSettings{})
 
 	backend := &mockBackend{data: make(map[string][]byte)}
 	ts := store.NewTaskStore(backend)
-	expStore := mustNewExperienceStore(t, t.TempDir(), ts, &reg.System, nil, nil)
+	expStore := mustNewExperienceStore(t, mkdirTemp(t), ts, &reg.System, nil, nil)
 
 	engine := NewDirectedEngine(reg, ts, expStore, nil, logger, nil, outDir, outDir, nil)
 	defer engine.Stop()
@@ -66,19 +69,21 @@ func TestDelegationMode_SingleStepTask(t *testing.T) {
 		t.Fatalf("Submit failed: %v", err)
 	}
 
-	for i := 0; i < 20; i++ {
-		if engine.PendingDecisionCount(taskID) > 0 {
-			break
+	graph := waitForBlocked(t, engine, taskID)
+
+	// Regression for ENGINE_EVAL_VALIDATION_PLAN-2026-11-27.md §F1: the
+	// smart-route fulfill path used to mark the graph complete without publishing
+	// task_completed, so real chat callbacks and completion wakes never ran.
+	var terminalEvents atomic.Int32
+	unsub := obs.DefaultBus.SubscribeWithCancel(string(obs.EventTaskCompleted), func(ev obs.AgentEvent) error {
+		if ev.TaskID == taskID {
+			terminalEvents.Add(1)
 		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	graph := engine.GetTaskGraph(taskID)
+		return nil
+	})
+	t.Cleanup(unsub)
 
 	engine.Mu.RLock()
-	if graph == nil {
-		engine.Mu.RUnlock()
-		t.Fatalf("graph not found")
-	}
 	if len(graph.PendingDecisions) == 0 {
 		engine.Mu.RUnlock()
 		t.Fatalf("expected pending decision (step-level blocking), got none")
@@ -115,11 +120,9 @@ func TestDelegationMode_SingleStepTask(t *testing.T) {
 		t.Fatalf("FulfillStep failed: %v", err)
 	}
 
-	for i := 0; i < 10; i++ {
-		if status, ok := engine.GraphStatus(taskID); ok && status == schemas.GraphCompleted {
-			break
-		}
-		time.Sleep(100 * time.Millisecond)
+	waitForCompleted(t, engine, taskID)
+	if got := terminalEvents.Load(); got != 1 {
+		t.Fatalf("smart-route fulfillment terminal events = %d, want exactly 1", got)
 	}
 
 	finalStatus, _ := engine.GraphStatus(taskID)
@@ -178,19 +181,9 @@ func TestDelegationMode_MultiStepTask(t *testing.T) {
 		t.Fatalf("Submit failed: %v", err)
 	}
 
-	for i := 0; i < 20; i++ {
-		if engine.PendingDecisionCount(taskID) > 0 {
-			break
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	graph := engine.GetTaskGraph(taskID)
+	graph := waitForBlocked(t, engine, taskID)
 
 	engine.Mu.RLock()
-	if graph == nil {
-		engine.Mu.RUnlock()
-		t.Fatalf("graph not found")
-	}
 	if len(graph.PendingDecisions) == 0 {
 		engine.Mu.RUnlock()
 		t.Fatalf("expected pending decision (step-level blocking), got none")
@@ -212,13 +205,7 @@ func TestDelegationMode_MultiStepTask(t *testing.T) {
 		t.Fatalf("FulfillStep failed: %v", err)
 	}
 
-	for i := 0; i < 20; i++ {
-		if engine.PendingDecisionCount(taskID) > 0 {
-			graph = engine.GetTaskGraph(taskID)
-			break
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
+	graph = waitForBlocked(t, engine, taskID)
 
 	engine.Mu.RLock()
 	noPending := graph == nil || len(graph.PendingDecisions) == 0
@@ -274,25 +261,68 @@ func newDelegationEngine(t *testing.T) (*DirectedEngine, *config.Registry) {
 	return engine, reg
 }
 
-// waitForBlocked polls the graph until it has at least one pending decision
+// waitForBlocked waits until the graph has at least one pending decision
 // (step-level blocking), or fails the test after a timeout.
 func waitForBlocked(t *testing.T, engine *DirectedEngine, taskID string) *schemas.TaskGraph {
 	t.Helper()
-	for i := 0; i < 30; i++ {
+	g := testwait.Value(t, 5*time.Second, func() (*schemas.TaskGraph, bool) {
 		if engine.PendingDecisionCount(taskID) > 0 {
 			if g := engine.GetTaskGraph(taskID); g != nil {
-				return g
+				return g, true
 			}
 		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	if g := engine.GetTaskGraph(taskID); g == nil {
+		return nil, false
+	}, "graph blocked with a pending decision")
+	if g == nil {
 		t.Fatalf("graph %q not found", taskID)
-	} else {
-		t.Fatalf("expected graph blocked with pending decision, got status=%v decisions=%d",
-			g.Status, engine.PendingDecisionCount(taskID))
 	}
-	return nil
+	return g
+}
+
+// waitForCompleted waits until the graph reaches GraphCompleted, or fails the
+// test after a 5 s timeout.
+func waitForCompleted(t *testing.T, engine *DirectedEngine, taskID string) {
+	t.Helper()
+	if !testwait.ForOK(5*time.Second, func() bool {
+		status, ok := engine.GraphStatus(taskID)
+		return ok && status == schemas.GraphCompleted
+	}) {
+		status, _ := engine.GraphStatus(taskID)
+		t.Fatalf("expected graph completed, got status=%v", status)
+	}
+}
+
+// driveDelegations fulfils pending delegation decisions until the graph
+// completes, returning the step ids it fulfilled in order. Each iteration waits
+// for the next decision to surface (bounded) rather than sleeping a fixed
+// amount, so both fast and slow machines converge at their own pace.
+func driveDelegations(t *testing.T, engine *DirectedEngine, taskID string, budget int) []string {
+	t.Helper()
+	seen := []string{}
+	for len(seen) < budget {
+		dec := testwait.Value(t, 5*time.Second, func() (*schemas.Decision, bool) {
+			if d := engine.FirstPendingDecision(taskID); d != nil {
+				return d, true
+			}
+			status, ok := engine.GraphStatus(taskID)
+			return nil, ok && status == schemas.GraphCompleted
+		}, "next delegation decision")
+		if dec == nil {
+			break // graph completed
+		}
+		seen = append(seen, dec.StepID)
+		fulfillment := `{"status":"ok","confidence":0.9,"result":{"answer":"done"},"capability":"text"}`
+		if err := engine.FulfillStep(taskID, dec.ID, fulfillment); err != nil {
+			t.Fatalf("FulfillStep failed at %s: %v", dec.StepID, err)
+		}
+	}
+	// The last fulfilment finalizes the graph asynchronously; give it a bounded
+	// window so callers can assert on GraphCompleted without a fixed sleep.
+	testwait.ForOK(5*time.Second, func() bool {
+		status, ok := engine.GraphStatus(taskID)
+		return ok && status == schemas.GraphCompleted
+	})
+	return seen
 }
 
 // fulfillDelegation fulfils the first pending delegation decision with the given
@@ -474,21 +504,7 @@ func TestDelegationMode_ParallelIndependentSteps(t *testing.T) {
 	}
 
 	// Fulfill every pending decision until the graph completes.
-	for i := 0; i < 10; i++ {
-		if status, ok := engine.GraphStatus(taskID); ok && status == schemas.GraphCompleted {
-			break
-		}
-		dec := engine.FirstPendingDecision(taskID)
-		if dec == nil {
-			time.Sleep(100 * time.Millisecond)
-			continue
-		}
-		fulfillment := `{"status":"ok","confidence":0.9,"result":{"answer":"done"},"capability":"text"}`
-		if err := engine.FulfillStep(taskID, dec.ID, fulfillment); err != nil {
-			t.Fatalf("FulfillStep failed: %v", err)
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
+	driveDelegations(t, engine, taskID, 10)
 
 	finalStatus, _ := engine.GraphStatus(taskID)
 	if finalStatus != schemas.GraphCompleted {
@@ -510,36 +526,7 @@ func TestDelegationMode_DependencyChain(t *testing.T) {
 		t.Fatalf("Submit failed: %v", err)
 	}
 
-	seen := []string{}
-	for i := 0; i < 30; i++ {
-		graph := engine.GetTaskGraph(taskID)
-		if graph == nil {
-			time.Sleep(100 * time.Millisecond)
-			continue
-		}
-		// Race fix: hold RLock while reading graph.Status and graph.PendingDecisions
-		// so we don't race with addDecision/finalize writes (now under Mu.Lock).
-		engine.Mu.RLock()
-		status := graph.Status
-		pendingCount := len(graph.PendingDecisions)
-		var firstDec *schemas.Decision
-		if pendingCount > 0 {
-			firstDec = graph.PendingDecisions[0]
-		}
-		engine.Mu.RUnlock()
-
-		if status == schemas.GraphCompleted {
-			break
-		}
-		if pendingCount > 0 {
-			seen = append(seen, firstDec.StepID)
-			fulfillment := `{"status":"ok","confidence":0.9,"result":{"answer":"ok"},"capability":"text"}`
-			if err := engine.FulfillStep(taskID, firstDec.ID, fulfillment); err != nil {
-				t.Fatalf("FulfillStep failed at %s: %v", firstDec.StepID, err)
-			}
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
+	seen := driveDelegations(t, engine, taskID, 3)
 
 	finalStatus, _ := engine.GraphStatus(taskID)
 	if finalStatus != schemas.GraphCompleted {
@@ -563,12 +550,7 @@ func TestDelegationMode_CancelTask(t *testing.T) {
 	}
 
 	// Wait for the graph to exist (it registers synchronously on Submit).
-	for i := 0; i < 20; i++ {
-		if engine.PendingDecisionCount(taskID) > 0 {
-			break
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
+	waitForBlocked(t, engine, taskID)
 
 	if !engine.TaskKnown(taskID) {
 		t.Fatal("graph not registered after Submit")

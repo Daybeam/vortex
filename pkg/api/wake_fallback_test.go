@@ -144,7 +144,7 @@ func TestWakeFallback_TextAndLogAgreeOnTheReason(t *testing.T) {
 	terminalSent := true // delivery only: the report must not touch the stream here
 
 	h.deliverWakeFallback(sess, wakeFallbackReport(fallbackOutcome(t)),
-		wakeFallbackReasonNoText, &terminalSent)
+		"no_text", wakeFallbackReasonNoText, &terminalSent)
 
 	if !waitForAssistantMessage(t, sess, wakeFallbackReasonNoText, 2*time.Second) {
 		t.Fatal("the delivered report does not carry the reason it was told to carry")
@@ -207,7 +207,7 @@ func TestWakeFallback_TerminalEventCarriesTheFlag(t *testing.T) {
 
 	terminal := false
 	report := wakeFallbackReport(fallbackOutcome(t))
-	h.deliverWakeFallback(sess, report, wakeFallbackReasonBudget, &terminal)
+	h.deliverWakeFallback(sess, report, "budget", wakeFallbackReasonBudget, &terminal)
 
 	if !terminal {
 		t.Error("deliverWakeFallback must send a terminal event when none was sent")

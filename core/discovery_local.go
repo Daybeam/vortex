@@ -22,9 +22,9 @@ import (
 //
 // See docs/completed/2026-11-13/DISCOVERY_SOURCE_ARCHITECTURE_DESIGN.md §4.2.3.
 type LocalDirSource struct {
-	name  string
-	kind  DiscoveryKind
-	dir   string
+	name   string
+	kind   DiscoveryKind
+	dir    string
 	strict bool // enforce agentskills.io naming validation
 }
 
@@ -78,14 +78,15 @@ func (s *LocalDirSource) Discover(ctx context.Context) ([]DiscoveredItem, error)
 		skillDir := filepath.Dir(path)
 
 		item := DiscoveredItem{
-			Kind:         s.kind,
-			ID:           skillID,
-			Name:         meta.Name,
-			Description:  meta.Description,
-			Capability:   deriveCapability(meta),
-			Provides:     meta.Provides,
-			SourceName:   s.name,
-			TrustLevel:   TrustLevelTrusted, // local sources are always trusted
+			Kind:        s.kind,
+			ID:          skillID,
+			Name:        meta.Name,
+			Description: meta.Description,
+			Capability:  deriveCapability(meta),
+			Provides:    meta.Provides,
+			SourceName:  s.name,
+			TrustLevel:  TrustLevelTrusted, // local sources are always trusted
+			Auth:        meta.Auth,
 		}
 
 		// For directory-based skills, include the skill directory and manifest

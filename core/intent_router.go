@@ -279,7 +279,15 @@ func (r *IntentRouter) Route(ctx context.Context, reg *config.Registry, userInpu
 				fmt.Fprintf(os.Stderr, "[intent-router] goroutine panic: %v\n%s", r, debug.Stack())
 			}
 		}()
+		if ctx.Err() != nil {
+			keywordChan <- raceResult{err: ctx.Err()}
+			return
+		}
 		candidates := sop.MatchSOPCandidates(reg, userInput, maxResults)
+		if ctx.Err() != nil {
+			keywordChan <- raceResult{err: ctx.Err()}
+			return
+		}
 		if len(candidates) == 0 {
 			keywordChan <- raceResult{err: errors.New("no keyword matches")}
 			return

@@ -59,13 +59,115 @@ type ContentBlock struct {
 
 // ToolAnnotations mirrors the MCP standard tool annotations (MCP spec
 // 2026-07-28). These are hints from the server, treated as untrusted input
-// by, the host — the host policy can only be stricter, never more permissive.
+// by the host — the host policy can only be stricter, never more permissive.
 type ToolAnnotations struct {
 	Title           string `json:"title,omitempty"`
 	ReadOnlyHint    bool   `json:"readOnlyHint,omitempty"`
 	DestructiveHint bool   `json:"destructiveHint,omitempty"`
 	IdempotentHint  bool   `json:"idempotentHint,omitempty"`
 	OpenWorldHint   bool   `json:"openWorldHint,omitempty"`
+}
+
+// ConfirmationDescriptor carries the MCP server's confirmation declaration
+// (via _meta.io.orchestrator/confirmation). The host renders a confirmation
+// card from this descriptor + the real call arguments — never from MCP-provided
+// free text. See docs/plan/mcp-confirmation-ui-design.md §3 L0.
+type ConfirmationDescriptor struct {
+	Version              int                  `json:"version"`
+	Template             string               `json:"template"`              // host template enum
+	Risk                 string               `json:"risk"`                  // critical|high|medium|low
+	RequiresConfirmation string               `json:"requires_confirmation"` // always|unless_policy|never
+	Subject              *ConfirmationSubject `json:"subject,omitempty"`
+	Effects              []ConfirmationEffect `json:"effects,omitempty"`
+	Reversible           bool                 `json:"reversible,omitempty"`
+	Preview              *ConfirmationPreview `json:"preview,omitempty"`
+	I18n                 map[string]any       `json:"i18n,omitempty"`
+	Policy               *ConfirmationPolicy  `json:"policy,omitempty"`
+}
+
+// ConfirmationEffect describes one effect of a confirmed operation.
+type ConfirmationEffect struct {
+	Kind      string `json:"kind"`                 // delete|create|modify|send|grant
+	Target    string `json:"target"`               // JSONPath into $.arguments
+	CountFrom string `json:"count_from,omitempty"` // JSONPath into $.preview
+}
+
+// ConfirmationSubject identifies the target resource of the operation,
+// rendered from real call arguments via JSONPath.
+type ConfirmationSubject struct {
+	Label string `json:"label"`
+	From  string `json:"from"` // JSONPath into $.arguments
+}
+
+// ConfirmationPreview specifies how to generate a before/after preview.
+type ConfirmationPreview struct {
+	Tool     string `json:"tool"`                // preview tool name
+	ArgsFrom string `json:"args_from,omitempty"` // JSONPath into $.arguments
+}
+
+// ConfirmationPolicy controls host-side confirmation behavior.
+type ConfirmationPolicy struct {
+	AllowRemember bool `json:"allow_remember,omitempty"`
+	TTLSeconds    int  `json:"ttl_seconds,omitempty"`
+}
+
+// ── P2: Protocol alignment types (MCP 2026-07-28) ─────────────────────────
+
+// ClientCapabilities declares what the Orchestrator host supports to the MCP
+// server during initialize. Sent in the initialize request's _meta field.
+// See docs/plan/mcp-confirmation-ui-design.md §4.4.
+type ClientCapabilities struct {
+	Elicitation *ElicitationCapability    `json:"elicitation,omitempty"`
+	Extensions  map[string]map[string]any `json:"extensions,omitempty"`
+}
+
+// ElicitationCapability declares support for elicitation form/url modes.
+type ElicitationCapability struct {
+	Form map[string]any `json:"form,omitempty"`
+	URL  map[string]any `json:"url,omitempty"`
+}
+
+// HostApprovalCapability is the Orchestrator's custom capability that tells
+// MCP servers the host provides blocking human approval before side effects,
+// with signed nonce-bound receipts. This addresses the protocol gap identified
+// in arXiv:2611.02527v1 (§2, finding #7): servers can't see whether the host
+// has obtained human approval, so they either fail-open or redundantly prompt.
+// By declaring this capability, the Orchestrator tells servers: "I gate
+// destructive operations with human approval; you can rely on it."
+type HostApprovalCapability struct {
+	Version    int    `json:"version"`
+	Guarantees string `json:"guarantees"`
+	Receipt    string `json:"receipt"`
+}
+
+// HostApprovalMeta is the _meta payload sent with each tools/call request to
+// remind the server that the host provides approval gating.
+type HostApprovalMeta struct {
+	HostApproval *HostApprovalCapability `json:"io.orchestrator/host-approval,omitempty"`
+}
+
+// ElicitationRequest represents an elicitation/create request embedded in a
+// tool call result (MCP 2026-07-28 InputRequiredResult). The server returns
+// this when it needs user input before proceeding. The host normalizes it into
+// a ConfirmationContext and raises a DecisionHumanApprovalRequired.
+type ElicitationRequest struct {
+	RequestedSchema map[string]any `json:"requestedSchema,omitempty"`
+	Message         string         `json:"message,omitempty"`
+}
+
+// InputRequiredResult is the MCP 2026-07-28 result type returned by tools/call
+// when the server needs user input. The host detects this in the tool call
+// response and normalizes it into the same confirmation flow as L0 declarative
+// confirmations. See docs/plan/mcp-confirmation-ui-design.md §3 L1.
+type InputRequiredResult struct {
+	Content []map[string]any   `json:"content,omitempty"`
+	Meta    *InputRequiredMeta `json:"_meta,omitempty"`
+}
+
+// InputRequiredMeta carries the elicitation request in the _meta field of an
+// InputRequiredResult.
+type InputRequiredMeta struct {
+	Elicitation *ElicitationRequest `json:"io.modelcontextprotocol/elicitation,omitempty"`
 }
 
 // ToolDefinition represents a single tool's schema.
@@ -75,11 +177,24 @@ type ToolDefinition struct {
 	InputSchema  map[string]any `json:"input_schema"`
 	OutputSchema map[string]any `json:"output_schema,omitempty"`
 
+	// MCP standard annotations (spec 2026-07-28). Parsed from tools/list
+	// "annotations" field. Nil when the server provides none — the host
+	// treats unannotated tools as potentially destructive (fail-closed).
+	Annotations *ToolAnnotations `json:"annotations,omitempty"`
+
+	// Orchestrator confirmation descriptor (parsed from tools/list _meta
+	// "io.orchestrator/confirmation"). Drives the host-side confirmation
+	// card when the tool requires human approval before execution.
+	Confirmation *ConfirmationDescriptor `json:"confirmation,omitempty"`
+
+	// Raw tools/list _meta object, passed through for host-side consumers
+	// (interaction slot / catalog / control metadata). Providers never send
+	// this to the model: they map only name, description and input_schema.
+	Meta map[string]any `json:"_meta,omitempty"`
+
 	// LlamaHub-inspired metadata for standardized SAV loops
 	VerificationMethod []string `json:"verification_method,omitempty"` // e.g. ["read_file", "ls"]
 	RiskLevel          string   `json:"risk_level,omitempty"`          // e.g. "low", "medium", "high"
-
-	Annotations *ToolAnnotations `json:"annotations,omitempty"`
 }
 
 // MCPServerDef defines an MCP server to be used by the provider.

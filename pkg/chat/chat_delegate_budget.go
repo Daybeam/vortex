@@ -41,7 +41,10 @@ func (h *ChatHarness) SubAgentBudgetCap() int {
 	}
 	cap := maxTurns - turnsUsed - reserve
 	if cap < 1 {
-		return 1
+		cap = 1
+	}
+	if childMax := h.delegChildMaxTurns(); childMax > 0 && cap > childMax {
+		cap = childMax
 	}
 	return cap
 }

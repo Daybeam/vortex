@@ -52,7 +52,7 @@ func TestExperienceStore_DecisionPrecedents(t *testing.T) {
 	}
 
 	// Wait for async embedding
-	time.Sleep(100 * time.Millisecond)
+	es.WaitAsyncSaves()
 
 	node2 := &schemas.DecisionNode{
 		ID:        "dec2",
@@ -62,7 +62,7 @@ func TestExperienceStore_DecisionPrecedents(t *testing.T) {
 		Timestamp: time.Now(),
 	}
 	es.UpsertDecisionPrecedent(context.Background(), node2)
-	time.Sleep(100 * time.Millisecond)
+	es.WaitAsyncSaves()
 
 	results := es.QueryDecisionPrecedents(context.Background(), "similar intent", 5)
 	if len(results) == 0 {

@@ -173,9 +173,20 @@ func (s *PromptAssembler) buildRoleAndMemoryBlocks(
 				pPart.WriteString(s.budgetEnforcer.SummarizePrecedent(p))
 				pPart.WriteString("\n\n")
 			}
-			blocks = append(blocks, TagBlockWithCategory(schemas.ContentBlock{
+			// CCR §2.1: stamp precedent identity so the composition receipt
+			// can name which precedents this step actually saw.
+			pBlk := TagBlockWithCategory(schemas.ContentBlock{
 				Text: pPart.String(),
-			}, GovTier3, CategoryPastPrecedents))
+			}, GovTier3, CategoryPastPrecedents)
+			precedentIDs := make([]string, 0, len(filtered))
+			for _, p := range filtered {
+				precedentIDs = append(precedentIDs, p.ID)
+			}
+			if pBlk.Metadata == nil {
+				pBlk.Metadata = make(map[string]any)
+			}
+			pBlk.Metadata[MetadataSourceNodeIDs] = precedentIDs
+			blocks = append(blocks, pBlk)
 		}
 	}
 
@@ -270,10 +281,24 @@ func (s *PromptAssembler) buildVolatileExperienceBlocks(
 		}
 		assembler := NewActiveContextAssembler(s.expStore, embedClient, warmBudget)
 		// Pass real taskText and latestError into Hot Tier, capability/roleID into Warm/Cold tiers
-		if contextStr := assembler.Assemble(ctx, taskText, "", latestError, capability, roleID); contextStr != "" {
-			volatileBlocks = append(volatileBlocks, MarkProtectedWithCategory(schemas.ContentBlock{
+		// CCR §2.1: take the Warm manifest and stamp source identity onto the
+		// block so the composition receipt (built from final blocks) can name
+		// the experience nodes this step actually saw.
+		contextStr, warm := assembler.AssembleWithManifest(ctx, taskText, "", latestError, capability, roleID)
+		if contextStr != "" {
+			blk := MarkProtectedWithCategory(schemas.ContentBlock{
 				Text: contextStr,
-			}, CategoryActiveContext))
+			}, CategoryActiveContext)
+			if len(warm.ExperienceNodeIDs) > 0 {
+				if blk.Metadata == nil {
+					blk.Metadata = make(map[string]any)
+				}
+				blk.Metadata[MetadataSourceNodeIDs] = warm.ExperienceNodeIDs
+				if warm.EmbedModel != "" {
+					blk.Metadata[MetadataEmbedModel] = warm.EmbedModel
+				}
+			}
+			volatileBlocks = append(volatileBlocks, blk)
 		}
 	}
 

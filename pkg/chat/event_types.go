@@ -9,7 +9,7 @@ package chat
 //     (speech, action, artifact, decision, progress). These have no
 //     consumers yet — they are defined so future sinks can subscribe
 //     without modifying the event structure. See
-//     docs/plan/CHAT_MODALITY_AND_ACTOR_DESIGN.md §2.1 (Patch A).
+//     docs/completed/2026-11-30/CHAT_MODALITY_AND_ACTOR_DESIGN.md §2.1 (Patch A).
 //
 // The comment at chat_harness.go:51 ("delta | tool_call | tool_result |
 // done | error") was already stale — forwardEvents handles 20+ types.
@@ -54,6 +54,11 @@ const (
 // summary only. Consumers that don't recognise these types silently
 // skip them (forwardEvents has no default branch; SSE frontends ignore
 // unknown event: names).
+//
+// Consumers today (P2-8, 2026-12-19): EvDecision is consumed by the Telegram
+// sink/legacy forwarder/outbox pump and by the web ChatView listener, under
+// both its own name and the EvDecisionNeeded alias (see IsDecisionEvent).
+// EvAction and EvProgress still have zero consumers by design.
 const (
 	EvSpeech   = "speech"   // Data=text; Meta={text,emotion,voice,interruptible}
 	EvAction   = "action"   // Data=summary; Meta={kind,x,y,key,window,action_id}

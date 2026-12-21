@@ -51,6 +51,49 @@ func TestClassifyError_AuthPermission(t *testing.T) {
 	}
 }
 
+// P2-2 Part 3: a CLI that is not logged in is auth_required (recoverable by a
+// human login), while the engine's own provider key being rejected stays
+// auth_permission (circuit breaker, no decision).
+func TestClassifyError_AuthRequired(t *testing.T) {
+	cases := []string{
+		"gh api failed: 401 Unauthorized (https://api.github.com)",
+		"error: token expired",
+		"aws: not logged in",
+		"No credentials available for this operation",
+		"oauth2: invalid_grant",
+		"Please run `gcloud auth login` and try again",
+		"please login to continue",
+		"authentication required",
+	}
+	for _, msg := range cases {
+		if got := classifyError(errors.New(msg)); got != FailureClassAuthRequired {
+			t.Errorf("message %q: expected %s, got %s", msg, FailureClassAuthRequired, got)
+		}
+	}
+}
+
+func TestClassifyError_ProviderAuthStaysAuthPermission(t *testing.T) {
+	// Our own provider key being refused is not a CLI login problem: it must
+	// keep the circuit-breaker class, or every bad provider key would raise a
+	// login decision nobody can satisfy.
+	cases := []string{
+		"provider error: HTTP 401 Unauthorized",
+		"provider error: HTTP 403 Forbidden",
+		"rpc error: code = PERMISSION_DENIED desc = ...",
+	}
+	for _, msg := range cases {
+		if got := classifyError(errors.New(msg)); got != FailureClassAuthPermission {
+			t.Errorf("message %q: expected %s, got %s", msg, FailureClassAuthPermission, got)
+		}
+	}
+}
+
+func TestTriageFailure_AuthRequiredIsInfraNoise(t *testing.T) {
+	if got := triageFailure("fatal: not logged in"); got != TriageInfraNoise {
+		t.Fatalf("auth_required triage = %s, want %s", got, TriageInfraNoise)
+	}
+}
+
 func TestClassifyError_MissingDependency(t *testing.T) {
 	err := errors.New("missing dependency: D:/bun/bin/bun.exe")
 	if got := classifyError(err); got != FailureClassMissingDependency {

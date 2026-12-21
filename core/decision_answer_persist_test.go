@@ -122,10 +122,8 @@ func TestSubmitDecision_AbortIsDurable(t *testing.T) {
 
 	// The checkpoint that produced the stale `running` state in the field.
 	s.persistGraph(graph)
-	// persistGraph debounces 200 ms per task (H-5); the answer normally arrives
-	// seconds later, so give the debounce its real-time window instead of
-	// clearing it behind the code's back.
-	time.Sleep(210 * time.Millisecond)
+	// No sleep needed: abort sets GraphFailed (terminal), and persistGraph
+	// never debounces terminal writes (scheduler_persist.go H-5).
 
 	if err := s.SubmitDecisionWithPayload(taskID, "dec_o25", "abort", ""); err != nil {
 		t.Fatalf("SubmitDecisionWithPayload(abort): %v", err)

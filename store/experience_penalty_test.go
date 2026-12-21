@@ -3,8 +3,11 @@ package store
 import (
 	"context"
 	"testing"
-	"time"
 )
+
+// NOTE: RecordTaskCompletion applies affinities and the task-level penalty
+// synchronously, under es.Mu, so these assertions need no wait. A 50ms sleep
+// used to sit here on the assumption that the update was async.
 
 // TestRecordTaskCompletion_AttributableFailureAppliesLightPenalty is the
 // core regression test for the 2026-08-07 light credit-assignment feature:
@@ -20,8 +23,6 @@ func TestRecordTaskCompletion_AttributableFailureAppliesLightPenalty(t *testing.
 	if err := es.RecordTaskCompletion(context.Background(), "task_1", records, 0.2, nil, false, true); err != nil {
 		t.Fatalf("RecordTaskCompletion: %v", err)
 	}
-	time.Sleep(50 * time.Millisecond)
-
 	sa := es.SkillAffinities["cap_a:skill_x"]
 	if sa == nil {
 		t.Fatal("expected a SkillAffinity entry to exist")
@@ -46,8 +47,6 @@ func TestRecordTaskCompletion_NonAttributableFailureSkipsPenalty(t *testing.T) {
 	if err := es.RecordTaskCompletion(context.Background(), "task_1", records, 0.2, nil, false, false); err != nil {
 		t.Fatalf("RecordTaskCompletion: %v", err)
 	}
-	time.Sleep(50 * time.Millisecond)
-
 	sa := es.SkillAffinities["cap_a:skill_x"]
 	if sa == nil {
 		t.Fatal("expected a SkillAffinity entry to exist")
@@ -70,8 +69,6 @@ func TestRecordTaskCompletion_SuccessNeverAppliesPenaltyEvenIfAttributableTrue(t
 	if err := es.RecordTaskCompletion(context.Background(), "task_1", records, 0.9, nil, true, true); err != nil {
 		t.Fatalf("RecordTaskCompletion: %v", err)
 	}
-	time.Sleep(50 * time.Millisecond)
-
 	sa := es.SkillAffinities["cap_a:skill_x"]
 	if sa.SampleCount != 1 {
 		t.Fatalf("expected SampleCount 1 (success path never penalizes), got %d", sa.SampleCount)
@@ -91,8 +88,6 @@ func TestApplyTaskLevelPenalty_DoesNotDoubleCountSameSkillTwiceInOneTask(t *test
 	if err := es.RecordTaskCompletion(context.Background(), "task_1", records, 0.2, nil, false, true); err != nil {
 		t.Fatalf("RecordTaskCompletion: %v", err)
 	}
-	time.Sleep(50 * time.Millisecond)
-
 	sa := es.SkillAffinities["cap_a:skill_x"]
 	// 2 local updates (one per step) + 1 penalty (deduped across the task) = 3.
 	if sa.SampleCount != 3 {

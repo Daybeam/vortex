@@ -62,7 +62,53 @@ const (
 	// mount-policy `approval` MCP needs human sign-off (G2). The scheduler
 	// turns this into a human_approval_required decision; it is not a failure.
 	StatusApprovalRequired SubagentStatus = "approval_required"
+	// StatusAuthRequired: a tool result said the command is waiting on
+	// interactive stdin (a login/password prompt). The model must not answer
+	// it — the step is suspended so a human can take over the terminal. The
+	// scheduler turns this into an auth_required decision with a
+	// terminal_takeover payload. Not a failure.
+	StatusAuthRequired SubagentStatus = "auth_required"
 )
+
+// TerminalTakeover describes a human terminal takeover a suspended step is
+// waiting on. It carries no credential value — only where to take over and
+// what the process is asking for.
+type TerminalTakeover struct {
+	// Mode is always TerminalTakeoverMode.
+	Mode string `json:"mode"`
+	// Tool is the tool whose invocation is blocked on stdin.
+	Tool string `json:"tool"`
+	// MCPID is the server the tool belongs to, when known.
+	MCPID string `json:"mcp_id,omitempty"`
+	// Prompt is the observed stdin prompt (e.g. "Password:"), never an answer.
+	Prompt string `json:"prompt,omitempty"`
+	// Command is the command line awaiting input, when available.
+	Command string `json:"command,omitempty"`
+}
+
+// TerminalTakeoverMode is the only supported takeover mode.
+const TerminalTakeoverMode = "terminal_takeover"
+
+// SkillAuthGrant is the renderable auth declaration a step carries when a
+// skill's CLI is not authenticated (probe failed or the CLI asked for input).
+// It mirrors config.SkillAuth across the schema layer: declaration only, no
+// credential value.
+type SkillAuthGrant struct {
+	Skill    string                `json:"skill,omitempty"`
+	Provider string                `json:"provider,omitempty"`
+	Mode     string                `json:"mode"`
+	LoginURL string                `json:"login_url,omitempty"`
+	Fields   []SkillAuthGrantField `json:"fields,omitempty"`
+	// Command is the non-secret command to run for a terminal takeover.
+	Command string `json:"command,omitempty"`
+}
+
+// SkillAuthGrantField is one input the credential form collects.
+type SkillAuthGrantField struct {
+	Key    string `json:"key"`
+	Label  string `json:"label,omitempty"`
+	Secret bool   `json:"secret,omitempty"`
+}
 
 // Attachment represents a binary file output by a subagent (e.g. screenshot).
 type Attachment struct {
@@ -92,11 +138,17 @@ type SubagentOutput struct {
 	// Set only with Status == StatusApprovalRequired. See
 	// docs/plan/mcp-confirmation-ui-design.md §3 L0.
 	ConfirmationRequired *ConfirmationContext `json:"confirmation_required,omitempty"`
-	Capability           string               `json:"capability"`
-	SkillIDs             []string             `json:"skill_ids"`
-	MCPUsed              []string             `json:"mcp_used,omitempty"`
-	Domain               string               `json:"domain,omitempty"`
-	TokenUsed            int                  `json:"token_used"`
+	// TerminalTakeover carries the takeover target when a tool result reported
+	// interactive stdin. Set only with Status == StatusAuthRequired.
+	TerminalTakeover *TerminalTakeover `json:"terminal_takeover,omitempty"`
+	// SkillAuth carries the failed skill CLI auth declaration (active probe).
+	// Set only with Status == StatusAuthRequired.
+	SkillAuth  *SkillAuthGrant `json:"skill_auth,omitempty"`
+	Capability string          `json:"capability"`
+	SkillIDs   []string        `json:"skill_ids"`
+	MCPUsed    []string        `json:"mcp_used,omitempty"`
+	Domain     string          `json:"domain,omitempty"`
+	TokenUsed  int             `json:"token_used"`
 
 	Usage *Usage `json:"usage,omitempty"`
 }
@@ -115,13 +167,6 @@ type ConfirmationContext struct {
 	Reversible bool                       `json:"reversible,omitempty"`
 	Arguments  map[string]any             `json:"arguments"`
 	Preview    *ConfirmationPreviewResult `json:"preview,omitempty"`
-}
-
-// ConfirmationEffect describes one side-effect of the operation.
-type ConfirmationEffect struct {
-	Kind      string `json:"kind"`
-	Target    string `json:"target"`
-	CountFrom string `json:"count_from,omitempty"`
 }
 
 // ConfirmationPreviewResult holds the output of a dry-run/preview tool call

@@ -3,12 +3,20 @@ package providers
 import (
 	"context"
 	"fmt"
+
+	"github.com/daybeam/vortex/config"
 )
 
 // ─── Host (Delegation) ───────────────────────────────────────────────────
 
 type HostProvider struct {
 	name string
+}
+
+func init() {
+	RegisterProviderFactory("host", func(cfg *config.ProviderConfig, _ config.ExternalRuntimes) (Provider, error) {
+		return &HostProvider{name: cfg.Provider}, nil
+	})
 }
 
 func (p *HostProvider) Name() string { return p.name }

@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/daybeam/vortex/pkg/testwait"
 	"github.com/daybeam/vortex/store"
 )
 
@@ -59,8 +60,9 @@ func TestUserProfileIndexer_BelowThreshold_NoFlush(t *testing.T) {
 		Content: "I prefer Rust",
 	})
 
-	// Give some time for any unexpected flush
-	time.Sleep(50 * time.Millisecond)
+	// No Start() was called and one message is below the threshold of 10, so
+	// there is nothing that could flush — the old 50ms sleep waited for an
+	// event that cannot happen.
 
 	mb, err := mbStore.Load()
 	if err != nil {
@@ -87,8 +89,20 @@ func TestUserProfileIndexer_TimerFallback_FlushesPending(t *testing.T) {
 		Content: "I prefer Python",
 	})
 
-	// Wait for timer fallback to fire
-	time.Sleep(200 * time.Millisecond)
+	// Wait for the timer fallback to actually flush; a fixed 200ms is 4 ticks on
+	// a fast machine and possibly 0 on a loaded one.
+	testwait.ForDefault(t, func() bool {
+		mb, err := mbStore.Load()
+		if err != nil {
+			return false
+		}
+		for _, p := range mb.UserProfile.Preferences {
+			if strings.Contains(p, "prefers Python") {
+				return true
+			}
+		}
+		return false
+	}, "timer fallback flush")
 
 	mb, err := mbStore.Load()
 	if err != nil {
@@ -120,8 +134,13 @@ func TestUserProfileIndexer_TimerFallback_SkipsWhenNoPending(t *testing.T) {
 	go indexer.Start(context.Background())
 	defer indexer.Stop()
 
-	// Wait for at least 2 timer ticks with no pending messages
-	time.Sleep(150 * time.Millisecond)
+	// Two tick intervals with nothing pending: the profile must stay untouched.
+	if !testwait.Gone(100*time.Millisecond, func() bool {
+		mb, err := mbStore.Load()
+		return err == nil && len(mb.UserProfile.Preferences) == 1
+	}) {
+		t.Fatal("profile changed although no messages were pending")
+	}
 
 	// Profile should be unchanged — no flush occurred
 	mb, err := mbStore.Load()

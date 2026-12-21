@@ -57,6 +57,7 @@ type chatRun struct {
 	execGuardMode   codeExecGuardMode
 	execStreakLimit int
 	eg              exploreGuard
+	budgetTailSteered bool
 }
 
 // prepareRun performs the work that precedes the measured agent loop. A Tier-3
@@ -218,7 +219,9 @@ func (r *chatRun) initLoop() {
 	r.echoGuard = core.NewEchoGuard(0)
 	r.stats = newRunStats(len(r.declaredArtifacts), len(r.h.declaredFields))
 	r.execGuardMode, r.execStreakLimit = codeExecGuardSettings()
-	r.eg = exploreGuard{writeTargets: make(map[string]struct{}), writeCounts: make(map[string]int)}
+	failMode, failLimit := codeExecFailGuardSettings()
+	r.eg = exploreGuard{writeTargets: make(map[string]struct{}), writeCounts: make(map[string]int),
+		failMode: failMode, failLimit: failLimit}
 	log.Printf("[chat-harness] task=%s sieve_nil=%v turns=%d", r.taskID, r.h.Sieve == nil, r.maxTurns)
 }
 
@@ -235,6 +238,16 @@ func (r *chatRun) execute() (string, error) {
 		prevLen := r.finalText.Len()
 		r.h.currentTurn = turn + 1
 		r.stats.turns++
+
+		if !r.budgetTailSteered && r.h.budgetTailActive(r.maxTurns, r.h.currentTurn) {
+			r.budgetTailSteered = true
+			rem := budgetTailRemaining(r.maxTurns, r.h.currentTurn)
+			msg := budgetTailSteerMessage(rem, r.maxTurns, r.declaredArtifacts)
+			log.Printf("[budget-tail] task=%s turn=%d/%d remaining=%d steered=true",
+				r.taskID, r.h.currentTurn, r.maxTurns, rem)
+			_ = r.emit(ChatEvent{Type: "steer", Data: msg})
+			r.messages = append(r.messages, ChatMessage{Role: "user", Content: msg})
+		}
 
 		req := providers.CompleteRequest{
 			System:      r.system,

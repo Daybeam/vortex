@@ -89,6 +89,19 @@ const (
 	// Handled by asking the user to verify the resource identifier.
 	// ADDED (2026-10-03) for SERF integration.
 	FailureClassResourceNotFound FailureClass = "resource_not_found"
+
+	// FailureClassAuthRequired: a CLI/script is not logged in ("401
+	// Unauthorized", "token expired", "not logged in", "No credentials",
+	// "invalid_grant", "please run ... login"). Distinct from
+	// FailureClassAuthPermission, which is the *provider* rejecting this
+	// engine's own API key and is handled by the circuit breaker.
+	//
+	// Handled by a blocking auth decision offering only retry/abort: the fix is
+	// a human login through the write-only credential channel, never a retry
+	// with the same credentials and never a silent skip.
+	// See docs/plan/skill-cli-credential-design.md §7.2.
+	// ADDED (2026-12-19, P2-2 Part 3).
+	FailureClassAuthRequired FailureClass = "auth_required"
 )
 
 // classifyError centralizes the failure-classification logic used by the
@@ -149,6 +162,15 @@ func classifyError(err error) FailureClass {
 		return FailureClassAuthPermission
 	}
 
+	// P2-2 Part 3: a CLI that is not logged in is a different problem from this
+	// engine's own provider key being rejected — it can be fixed by a human
+	// login, so it must not be swallowed by the auth_permission circuit breaker
+	// (which only fails fast). Checked after the HTTP 401/403 branch so provider
+	// errors keep their existing class.
+	if isAuthRequiredMessage(msg) {
+		return FailureClassAuthRequired
+	}
+
 	if strings.Contains(msg, "missing dependency:") {
 		return FailureClassMissingDependency
 	}
@@ -158,6 +180,47 @@ func classifyError(err error) FailureClass {
 	}
 
 	return FailureClassTransient
+}
+
+// authRequiredPhrases are the CLI-side "you are not logged in" wordings the
+// classifier recognizes. Kept as data so the set can grow without touching the
+// classification order, and exported to callers only through
+// isAuthRequiredMessage.
+//
+// «please run X login» is matched through the two ordered halves
+// ("please" ... "login") because the CLI name in between varies per tool.
+var authRequiredPhrases = []string{
+	"401 unauthorized",
+	"token expired",
+	"token has expired",
+	"not logged in",
+	"no credentials",
+	"invalid_grant",
+	"authentication required",
+	"please login",
+	"please log in",
+	"run `gh auth login`",
+	"gh auth login",
+	"gcloud auth login",
+	"aws sso login",
+}
+
+// isAuthRequiredMessage reports whether a flattened step error says a CLI is
+// not logged in. Case-insensitive: CLI tools are inconsistent about it.
+func isAuthRequiredMessage(msg string) bool {
+	lower := strings.ToLower(msg)
+	for _, p := range authRequiredPhrases {
+		if strings.Contains(lower, p) {
+			return true
+		}
+	}
+	// "please run ... login" / "please authenticate ... login" with the binary
+	// name in the middle: require both halves to avoid matching prose that
+	// merely mentions logging in.
+	if strings.Contains(lower, "please ") && strings.Contains(lower, "login") {
+		return true
+	}
+	return false
 }
 
 // classifyErrorWithSystemOne wraps classifyError with an optional System One
@@ -175,9 +238,10 @@ func (s *DirectedEngine) classifyErrorWithSystemOne(err error, stepID, roleID, s
 		return initial
 	}
 	allClasses := []string{
-		"rate_limit", "bad_request", "auth_permission", "missing_dependency",
-		"role_missing", "transient", "context_deficit", "capability_required",
-		"contract_violation", "cost_overrun", "deterministic_tool_refusal",
+		"rate_limit", "bad_request", "auth_permission", "auth_required",
+		"missing_dependency", "role_missing", "transient", "context_deficit",
+		"capability_required", "contract_violation", "cost_overrun",
+		"deterministic_tool_refusal",
 	}
 	state := fmt.Sprintf("Step %s role %s failed. Error: %s. Task: %s.", stepID, roleID, err.Error(), stepTask)
 	questions := map[string]any{
@@ -245,7 +309,7 @@ func triageFailure(lastError string) FailureTriage {
 		return TriageCaseOrSpec
 	}
 	switch classifyError(errors.New(lastError)) {
-	case FailureClassRateLimit, FailureClassAuthPermission,
+	case FailureClassRateLimit, FailureClassAuthPermission, FailureClassAuthRequired,
 		FailureClassTransient, FailureClassMissingDependency:
 		return TriageInfraNoise
 	case FailureClassBadRequest, FailureClassRoleMissing:

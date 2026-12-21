@@ -7,10 +7,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/daybeam/vortex/core"
 	"github.com/daybeam/vortex/pkg/chat"
+	"github.com/daybeam/vortex/pkg/testwait"
 	"github.com/daybeam/vortex/schemas"
 )
 
@@ -53,6 +53,13 @@ func (p *captureProvider) getCaptured() string {
 	return p.captured
 }
 
+// waitCaptured blocks until the async turn has reached the provider. Sleeping a
+// fixed 200ms was both slower than needed and racy on a loaded machine.
+func waitCaptured(t *testing.T, prov *captureProvider) {
+	t.Helper()
+	testwait.ForDefault(t, func() bool { return prov.getCaptured() != "" }, "provider call")
+}
+
 // TestProcessMessage_ExactReferenceInjection verifies that when ReplyToContent
 // is set on the ChatRequest, the referenced message content is injected into
 // the history passed to the provider.
@@ -83,7 +90,7 @@ func TestProcessMessage_ExactReferenceInjection(t *testing.T) {
 		t.Fatalf("expected session 'test_ref_session', got %s", resp.SessionID)
 	}
 
-	time.Sleep(200 * time.Millisecond)
+	waitCaptured(t, prov)
 	h.Shutdown()
 
 	captured := prov.getCaptured()
@@ -127,7 +134,7 @@ func TestProcessMessage_ReferenceInjectionOrder(t *testing.T) {
 		t.Fatalf("unexpected error: %s", resp.Error)
 	}
 
-	time.Sleep(200 * time.Millisecond)
+	waitCaptured(t, prov)
 	h.Shutdown()
 
 	captured := prov.getCaptured()
@@ -185,7 +192,7 @@ func TestProcessMessage_ExactReferenceLookupFromSession(t *testing.T) {
 		t.Fatalf("unexpected error: %s", resp.Error)
 	}
 
-	time.Sleep(200 * time.Millisecond)
+	waitCaptured(t, prov)
 	h.Shutdown()
 
 	captured := prov.getCaptured()
@@ -218,7 +225,7 @@ func TestProcessMessage_NoReferenceNoInjection(t *testing.T) {
 		t.Fatalf("unexpected error: %s", resp.Error)
 	}
 
-	time.Sleep(200 * time.Millisecond)
+	waitCaptured(t, prov)
 	h.Shutdown()
 
 	captured := prov.getCaptured()
@@ -256,17 +263,22 @@ func TestProcessMessage_SemanticRecallIndexing(t *testing.T) {
 		t.Fatalf("unexpected error: %s", resp.Error)
 	}
 
-	time.Sleep(300 * time.Millisecond)
+	waitCaptured(t, prov)
 	h.Shutdown()
 
 	taskID := "chat_" + sessionID
 	// projectScope sits between taskScope and taskID since ef99779d6
 	// (Project Space); "default" is what ProjectOf returns for a task with no
 	// project set, which is every task this test creates.
-	results := archive.Search("Go concurrency", &noopEmbeddingClient{}, 5, taskID, "default", taskID)
-	if len(results) == 0 {
+	search := func() []core.MemoryItem {
+		return archive.Search("Go concurrency", &noopEmbeddingClient{}, 5, taskID, "default", taskID)
+	}
+	// Indexing is asynchronous: wait for the turn to become retrievable instead
+	// of sleeping before the first lookup.
+	if !testwait.ForOK(testwait.DefaultTimeout, func() bool { return len(search()) > 0 }) {
 		t.Fatal("expected at least one search result for this chat session")
 	}
+	results := search()
 	found := false
 	for _, item := range results {
 		if strings.Contains(item.Intent, "Go concurrency") {
@@ -309,7 +321,7 @@ func TestProcessMessage_NoArchiveNoIndexing(t *testing.T) {
 		t.Fatalf("unexpected error: %s", resp.Error)
 	}
 
-	time.Sleep(200 * time.Millisecond)
+	waitCaptured(t, prov)
 	h.Shutdown()
 
 	if prov.getCaptured() == "" {
@@ -339,7 +351,7 @@ func TestHTTPChannel_ReplyToFromHeader(t *testing.T) {
 		t.Fatalf("expected status 200, got %d", resp.StatusCode)
 	}
 
-	time.Sleep(200 * time.Millisecond)
+	waitCaptured(t, prov)
 	h.Shutdown()
 
 	captured := prov.getCaptured()

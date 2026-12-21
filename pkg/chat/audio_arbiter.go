@@ -6,41 +6,40 @@ import (
 	"os/exec"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
-// AudioPriority controls preemption in the AudioArbiter.
-// See docs/completed/2026-11-30/CHAT_MODALITY_AND_ACTOR_DESIGN.md §4.
+const (
+	maxQueueLen   = 100
+	queueItemTTL  = 5 * time.Minute
+)
+
 type AudioPriority int
 
 const (
-	PriorityNormal AudioPriority = 0 // queues behind current; can be interrupted
-	PriorityUrgent AudioPriority = 1 // interrupts current; cannot be interrupted
+	PriorityNormal AudioPriority = 0
+	PriorityUrgent AudioPriority = 1
 )
 
-// PlayFunc is the actual audio playback function. It receives the audio
-// data, format, and a stop channel. It should return when playback is
-// complete or when stopCh is closed.
 type PlayFunc func(ctx context.Context, data []byte, format string, stopCh <-chan struct{}) error
 
-// AudioArbiter serializes audio playback with priority-based preemption.
-// Only one audio item plays at a time; urgent items preempt normal ones.
-//
-// See docs/completed/2026-11-30/CHAT_MODALITY_PHASE_1_AND_3_PLAN.md §1.3 P1-S3.
 type AudioArbiter struct {
 	mu       sync.Mutex
 	playing  bool
 	current  *audioItem
 	queue    []*audioItem
-	stopChan chan struct{} // signals current playback to stop
+	stopChan chan struct{}
 	playFunc PlayFunc
 }
 
 type audioItem struct {
-	data     []byte
-	format   string
-	priority AudioPriority
-	done     chan error
+	data      []byte
+	format    string
+	priority  AudioPriority
+	done      chan error
+	cancelled atomic.Bool
+	enqueuedAt time.Time
 }
 
 func NewAudioArbiter() *AudioArbiter {
@@ -57,16 +56,13 @@ func NewAudioArbiterWithPlayFunc(pf PlayFunc) *AudioArbiter {
 	}
 }
 
-// Play enqueues audio for playback. If priority is Urgent, any currently
-// playing Normal-priority audio is interrupted. Blocks until playback
-// completes (or is interrupted). Returns nil on success, context.Canceled
-// if interrupted by a higher-priority item.
 func (a *AudioArbiter) Play(ctx context.Context, data []byte, format string, priority AudioPriority) error {
 	item := &audioItem{
-		data:     data,
-		format:   format,
-		priority: priority,
-		done:     make(chan error, 1),
+		data:       data,
+		format:     format,
+		priority:   priority,
+		done:       make(chan error, 1),
+		enqueuedAt: time.Now(),
 	}
 
 	a.mu.Lock()
@@ -77,12 +73,22 @@ func (a *AudioArbiter) Play(ctx context.Context, data []byte, format string, pri
 		}
 	}
 	if a.playing {
-		a.queue = append(a.queue, item)
+		if priority == PriorityUrgent {
+			a.queue = append([]*audioItem{item}, a.queue...)
+		} else {
+			a.queue = append(a.queue, item)
+		}
+		if len(a.queue) > maxQueueLen {
+			dropped := a.queue[len(a.queue)-1]
+			dropped.done <- nil
+			a.queue = a.queue[:len(a.queue)-1]
+		}
 		a.mu.Unlock()
 		select {
 		case err := <-item.done:
 			return err
 		case <-ctx.Done():
+			item.cancelled.Store(true)
 			return ctx.Err()
 		}
 	}
@@ -95,12 +101,17 @@ func (a *AudioArbiter) Play(ctx context.Context, data []byte, format string, pri
 	a.mu.Lock()
 	a.current = nil
 	a.playing = false
-	// Start next queued item
-	if len(a.queue) > 0 {
+	needUnlock := true
+	for len(a.queue) > 0 {
 		next := a.queue[0]
 		a.queue = a.queue[1:]
+		if next.cancelled.Load() || time.Since(next.enqueuedAt) > queueItemTTL {
+			next.done <- nil
+			continue
+		}
 		a.playing = true
 		a.current = next
+		needUnlock = false
 		a.mu.Unlock()
 		go func() {
 			playCtx, playCancel := context.WithTimeout(context.Background(), 5*time.Minute)
@@ -109,7 +120,9 @@ func (a *AudioArbiter) Play(ctx context.Context, data []byte, format string, pri
 			next.done <- nil
 			a.advanceQueue()
 		}()
-	} else {
+		break
+	}
+	if needUnlock {
 		a.mu.Unlock()
 	}
 
@@ -119,6 +132,10 @@ func (a *AudioArbiter) Play(ctx context.Context, data []byte, format string, pri
 func (a *AudioArbiter) playItem(ctx context.Context, item *audioItem) error {
 	if a.playFunc == nil {
 		return nil
+	}
+	select {
+	case <-a.stopChan:
+	default:
 	}
 	return a.playFunc(ctx, item.data, item.format, a.stopChan)
 }
@@ -159,9 +176,17 @@ func (a *AudioArbiter) advanceQueue() {
 	a.mu.Lock()
 	a.current = nil
 	a.playing = false
-	if len(a.queue) > 0 {
+	for len(a.queue) > 0 {
 		next := a.queue[0]
 		a.queue = a.queue[1:]
+		if next.cancelled.Load() {
+			next.done <- nil
+			continue
+		}
+		if time.Since(next.enqueuedAt) > queueItemTTL {
+			next.done <- nil
+			continue
+		}
 		a.playing = true
 		a.current = next
 		a.mu.Unlock()
@@ -172,12 +197,11 @@ func (a *AudioArbiter) advanceQueue() {
 			next.done <- nil
 			a.advanceQueue()
 		}()
-	} else {
-		a.mu.Unlock()
+		return
 	}
+	a.mu.Unlock()
 }
 
-// Stop interrupts current playback and clears the queue.
 func (a *AudioArbiter) Stop() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -193,8 +217,6 @@ func (a *AudioArbiter) Stop() {
 	a.queue = nil
 }
 
-// getAudioPlayer returns the platform-native audio player command for the
-// given format. Returns nil if no suitable player is available.
 func getAudioPlayer(format string) []string {
 	switch runtime.GOOS {
 	case "windows":

@@ -10,7 +10,6 @@ import (
 
 	"github.com/daybeam/vortex/core/obs"
 	"github.com/daybeam/vortex/pkg/observability"
-	"github.com/daybeam/vortex/providers"
 	"github.com/daybeam/vortex/schemas"
 )
 
@@ -98,9 +97,33 @@ func (s *DirectedEngine) addDecision(
 	ctx map[string]any,
 	options []string,
 ) {
+	s.addDecisionInternal(graph, step, dtype, ctx, options, true)
+}
+
+// addInputDecision creates an MRTR input decision WITHOUT auto-resolution:
+// the step goroutine is synchronously waiting for the answer, so a decider
+// racing the human would consume the decision out from under that waiter.
+func (s *DirectedEngine) addInputDecision(
+	graph *schemas.TaskGraph,
+	step *schemas.Step,
+	dtype schemas.DecisionType,
+	ctx map[string]any,
+	options []string,
+) *schemas.Decision {
+	return s.addDecisionInternal(graph, step, dtype, ctx, options, false)
+}
+
+func (s *DirectedEngine) addDecisionInternal(
+	graph *schemas.TaskGraph,
+	step *schemas.Step,
+	dtype schemas.DecisionType,
+	ctx map[string]any,
+	options []string,
+	autoResolve bool,
+) *schemas.Decision {
 	// audit L8 (2026-11-05): nil guard — step is required (dereferenced below).
 	if graph == nil || step == nil {
-		return
+		return nil
 	}
 	// Inject available models for dynamic escalation (MADMDE)
 	if ctx == nil {
@@ -214,7 +237,7 @@ func (s *DirectedEngine) addDecision(
 	// lose the cancellation/failure. TestDelegationMode_CancelTask relies on this.
 	if isTerminalStatus(graph.Status) {
 		s.Mu.Unlock()
-		return
+		return nil
 	}
 	if dtype != schemas.DecisionHumanApprovalRequired {
 		if failureClass, _ := ctx["failure_class"].(string); failureClass != "" {
@@ -246,8 +269,12 @@ func (s *DirectedEngine) addDecision(
 
 	// E5 fix (2026-10-02): NonInteractive auto-resolution. The full strategy
 	// and risk-tier rationale lives on maybeAutoResolveNonInteractive, which
-	// this call defers to.
-	s.maybeAutoResolveNonInteractive(graph, step, dec, dtype, ctx, options)
+	// this call defers to. MRTR input decisions deliberately skip it: a
+	// synchronous tool goroutine is waiting on this exact decision ID.
+	if autoResolve {
+		s.maybeAutoResolveNonInteractive(graph, step, dec, dtype, ctx, options)
+	}
+	return dec
 }
 
 // publishDecisionEvent emits the DecisionRequired log + event with the D7
@@ -411,6 +438,17 @@ func (s *DirectedEngine) maybeAutoResolveNonInteractive(graph *schemas.TaskGraph
 	})
 }
 
+// logDecisionAwaitingHuman records that unattended mode has no safe automatic
+// answer for this decision and is deliberately waiting for a human. Without it
+// the only symptom is a 24h stale timeout that reads like an unexplained hang.
+func (s *DirectedEngine) logDecisionAwaitingHuman(taskID, stepID, decID string, dtype schemas.DecisionType, reason string) {
+	s.logger.Log(obs.EventDecisionAwaitingHuman, taskID, stepID, map[string]any{
+		"decision_id":   decID,
+		"decision_type": string(dtype),
+		"reason":        reason,
+	})
+}
+
 // resolveNonInteractiveDecision picks a choice for a blocked decision in
 // unattended mode. Returns (choice, payload); choice="" means must not
 // auto-resolve. For kind=choice, payload is always "". For kind=form|
@@ -435,9 +473,30 @@ func (s *DirectedEngine) resolveNonInteractiveDecision(
 	// unless explicitly overridden via AllowHumanApprovalAutoResolve.
 	if dtype == schemas.DecisionHumanApprovalRequired &&
 		s.registry != nil && !s.registry.System.AllowHumanApprovalAutoResolve {
+		s.logDecisionAwaitingHuman(taskID, stepID, decID, dtype, "human_approval_gate")
 		return "", "" // must wait for a human
 	}
 
+	// auth_required: no unattended path exists. A login is a human act and a
+	// credential is never something the engine may invent, so neither a decider
+	// nor a retry can make progress; waiting for the 24h stale timeout would
+	// turn the trust delegation into a hang. Fail fast with abort.
+	// See docs/plan/skill-cli-credential-design.md §9 acceptance 1.
+	if dtype == schemas.DecisionAuthRequired {
+		for _, o := range options {
+			if o == "abort" {
+				s.logger.Log(obs.EventDecisionAutoResolved, taskID, stepID, map[string]any{
+					"decision_id": decID,
+					"fallback":    "auth_required_unattended",
+				})
+				if s.auditLogger != nil {
+					s.auditLogger.Log("autoResolve", taskID, stepID, decID, string(dtype), "abort", options)
+				}
+				return "abort", ""
+			}
+		}
+		return "", "" // no abort offered: wait for a human rather than invent one
+	}
 	// Non-choice kinds: skip System One (Text:"" produces no free text),
 	// use decider with ResponseSchema, fail-fast if no decider.
 	if kind != schemas.DecisionKindChoice && kind != "" {
@@ -452,6 +511,7 @@ func (s *DirectedEngine) resolveNonInteractiveDecision(
 			})
 			choice, ok := defaultNonInteractiveChoice(dtype, options)
 			if !ok {
+				s.logDecisionAwaitingHuman(taskID, stepID, decID, dtype, "no_conservative_default")
 				return "", ""
 			}
 			if s.auditLogger != nil {
@@ -470,6 +530,7 @@ func (s *DirectedEngine) resolveNonInteractiveDecision(
 			})
 			choice, ok := defaultNonInteractiveChoice(dtype, options)
 			if !ok {
+				s.logDecisionAwaitingHuman(taskID, stepID, decID, dtype, "structured_decider_failed_no_default")
 				return "", ""
 			}
 			if s.auditLogger != nil {
@@ -509,6 +570,7 @@ func (s *DirectedEngine) resolveNonInteractiveDecision(
 	// Conservative strategy: hardcoded safe defaults.
 	choice, ok := defaultNonInteractiveChoice(dtype, options)
 	if !ok {
+		s.logDecisionAwaitingHuman(taskID, stepID, decID, dtype, "no_conservative_default")
 		return "", ""
 	}
 	// #15: Audit hash chain — record auto-resolution (tamper-evident).
@@ -518,416 +580,13 @@ func (s *DirectedEngine) resolveNonInteractiveDecision(
 	return choice, ""
 }
 
-// spawnDecider asks the configured decider role to choose an option for a
-// blocked decision. Returns (choice, true) if the decider picked a valid
-// option, or ("", false) on any error or invalid response.
-func (s *DirectedEngine) spawnDecider(
-	roleID, taskID, stepID string,
-	dtype schemas.DecisionType,
-	ctx map[string]any,
-	options []string,
-	submitterIsAdmin bool,
-	ownerID string,
-) (string, bool) {
-	prompt := fmt.Sprintf(`You are a decision arbiter. A workflow step has blocked and requires a decision.
+// spawnDecider, spawnStructuredDecider, extractJSON, containsWord, isWordChar
+// and askSystemOneForDecision moved to scheduler_decision_deciders.go
+// (file size ratchet).
 
-Decision type: %s
-Decision context: %v
-Available options: %s
-
-Choose exactly ONE option from the list above. Respond with ONLY the option name, nothing else.`,
-		dtype, ctx, strings.Join(options, ", "))
-
-	res, err := s.spawner.Spawn(s.lifecycleCtx, &SpawnRequest{
-		TaskID:      taskID,
-		StepID:      stepID + "_decider",
-		RoleID:      roleID,
-		Task:        prompt,
-		RoutingMode: schemas.RoutingModeLegacy,
-		// The decider is an internal sub-spawn of the task whose step blocked.
-		// Without this it is judged a public caller and any role bound to an MCP
-		// without an explicit mount_policy is rejected outright — which is what
-		// turned every `decision_required(step_failed)` into a 1 ms
-		// `infrastructure_failure` and left the task wedged forever (2026-10-26).
-		SubmitterIsAdmin: submitterIsAdmin,
-		OwnerID:          ownerID, // inherit owning graph's owner (2026-10-27 OAUTH §8.1)
-	})
-	if err != nil || res == nil {
-		// audit L-N10: Spawn can return (nil, nil) e.g. when an external
-		// interceptor short-circuits. Without this guard, res.Output.Result
-		// panics with nil deref — the goroutine exits silently via
-		// goBackground's recover, and the decision deadlocks forever in
-		// NonInteractive mode (no human to resolve it).
-		return "", false
-	}
-	text := strings.TrimSpace(strings.ToLower(fmt.Sprintf("%v", res.Output.Result)))
-	for _, opt := range options {
-		if strings.ToLower(opt) == text {
-			return opt, true
-		}
-	}
-	// Fuzzy (audit M2, 2026-11-05): response contains the option as a whole
-	// word. The former strings.Contains check matched "skip" inside "skipping",
-	// so a decider text like "I recommend abort because skipping would lose
-	// progress" returned "skip" (iteration order, not decider intent). Use
-	// word-boundary matching and prefer the longest matching option so the
-	// most specific choice wins when several options appear as whole words.
-	var bestMatch string
-	for _, opt := range options {
-		lo := strings.ToLower(opt)
-		if containsWord(text, lo) && len(lo) > len(bestMatch) {
-			bestMatch = opt
-		}
-	}
-	if bestMatch != "" {
-		return bestMatch, true
-	}
-	return "", false
-}
-
-// spawnStructuredDecider asks the decider role to produce a structured answer
-// for a non-choice decision (kind=form|free_text|edit). The decider receives
-// the ResponseSchema and must output JSON: {"choice":"<option>","response":{...}}.
-// Returns (choice, payload, true) on success, or ("", "", false) on any error.
-// See docs/plan/mcp-interaction-boundary-revision.md §6 v1.3.
-func (s *DirectedEngine) spawnStructuredDecider(
-	roleID, taskID, stepID string,
-	dtype schemas.DecisionType,
-	ctx map[string]any,
-	options []string,
-	responseSchema map[string]any,
-	submitterIsAdmin bool,
-	ownerID string,
-) (string, string, bool) {
-	schemaJSON, _ := json.Marshal(responseSchema)
-	prompt := fmt.Sprintf(`You are a decision arbiter. A workflow step has blocked and requires structured input.
-
-Decision type: %s
-Decision context: %v
-Available options: %s
-Response schema: %s
-
-Choose exactly ONE option from the list above and provide a response object that satisfies the schema.
-Output ONLY valid JSON in this exact format: {"choice":"<option_name>","response":{...}}
-Do not include any text outside the JSON object.`,
-		dtype, ctx, strings.Join(options, ", "), string(schemaJSON))
-
-	res, err := s.spawner.Spawn(s.lifecycleCtx, &SpawnRequest{
-		TaskID:      taskID,
-		StepID:      stepID + "_decider_struct",
-		RoleID:      roleID,
-		Task:        prompt,
-		RoutingMode: schemas.RoutingModeLegacy,
-		SubmitterIsAdmin: submitterIsAdmin,
-		OwnerID:          ownerID,
-	})
-	if err != nil || res == nil {
-		return "", "", false
-	}
-
-	raw := strings.TrimSpace(fmt.Sprintf("%v", res.Output.Result))
-	// Extract JSON from the response (the decider may wrap it in markdown).
-	raw = extractJSON(raw)
-	if raw == "" {
-		return "", "", false
-	}
-
-	var parsed struct {
-		Choice   string         `json:"choice"`
-		Response map[string]any `json:"response"`
-	}
-	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
-		return "", "", false
-	}
-
-	// Validate choice is in options.
-	for _, opt := range options {
-		if opt == parsed.Choice {
-			payloadBytes, _ := json.Marshal(parsed.Response)
-			return opt, string(payloadBytes), true
-		}
-	}
-	return "", "", false
-}
-
-// extractJSON finds the first JSON object in s, handling markdown code fences
-// and leading/trailing prose. Returns the JSON substring or "" if none found.
-func extractJSON(s string) string {
-	// Strip markdown code fences.
-	s = strings.TrimSpace(s)
-	if strings.HasPrefix(s, "```") {
-		// Remove first line (```json or ```).
-		if idx := strings.Index(s, "\n"); idx >= 0 {
-			s = s[idx+1:]
-		}
-		s = strings.TrimSuffix(strings.TrimSpace(s), "```")
-		s = strings.TrimSpace(s)
-	}
-	// Find first { and last }.
-	start := strings.Index(s, "{")
-	end := strings.LastIndex(s, "}")
-	if start < 0 || end < 0 || end <= start {
-		return ""
-	}
-	return s[start : end+1]
-}
-
-// containsWord reports whether s contains word as a whole word (bounded by
-// non-word characters or string edges). Both inputs must be lowercased.
-// audit M2: replaces strings.Contains in the decider fuzzy fallback so option
-// substrings embedded in larger words (e.g. "skip" in "skipping") don't match.
-func containsWord(s, word string) bool {
-	if word == "" {
-		return false
-	}
-	idx := 0
-	for idx <= len(s)-len(word) {
-		i := strings.Index(s[idx:], word)
-		if i < 0 {
-			return false
-		}
-		start := idx + i
-		end := start + len(word)
-		leftBoundary := start == 0 || !isWordChar(s[start-1])
-		rightBoundary := end == len(s) || !isWordChar(s[end])
-		if leftBoundary && rightBoundary {
-			return true
-		}
-		idx = end
-	}
-	return false
-}
-
-// isWordChar reports whether b is a word character (alnum or underscore), the
-// set excluded from word boundaries by containsWord.
-func isWordChar(b byte) bool {
-	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
-}
-
-// askSystemOneForDecision uses the System One decision model to pick an option
-// for a blocked decision. Returns (choice, confidence, true) if the model
-// picked a valid option with sufficient confidence, or ("", 0, false) on any
-// error or low confidence. The call has a 3s timeout — on timeout or error,
-// the caller falls back to the LLM decider or conservative defaults.
-//
-// Every outcome emits an EventDecisionAutoResolved trace event carrying the
-// numeric confidence and decision_id, so global_trajectory.jsonl can build a
-// reliability diagram (confidence vs downstream gold label — deterministic
-// verifier / human approval) to audit MinConfidence thresholds against the
-// real traffic distribution instead of trusting vendor-reported ECE.
-func (s *DirectedEngine) askSystemOneForDecision(
-	taskID, decID, stepID string,
-	dtype schemas.DecisionType,
-	decisionCtx map[string]any,
-	options []string,
-) (string, float64, bool) {
-	state := fmt.Sprintf("Task %s step %s blocked. Decision type: %s. Context: %v. Available options: %s.",
-		taskID, stepID, dtype, decisionCtx, strings.Join(options, ", "))
-
-	questions := map[string]any{
-		"q1": map[string]any{
-			"type":     "choice",
-			"question": "What should the engine do?",
-			"options":  options,
-		},
-	}
-
-	req := providers.CompleteRequest{
-		User:        state,
-		Model:       s.systemOneCfg.Model,
-		MaxTokens:   256,
-		Constraints: map[string]any{"questions": questions},
-	}
-
-	ctx, cancel := context.WithTimeout(s.lifecycleCtx, 3*time.Second)
-	defer cancel()
-
-	resp, err := s.systemOneProvider.Complete(ctx, req)
-	if err != nil {
-		s.logger.LogWithConfidence(obs.EventDecisionAutoResolved, taskID, stepID, 0, map[string]any{
-			"decision_id": decID,
-			"outcome":     "systemone_error",
-			"error":       err.Error(),
-		})
-		return "", 0, false
-	}
-
-	minConf := s.systemOneCfg.MinConfidence
-	if minConf == 0 {
-		minConf = 0.5
-	}
-
-	for _, tc := range resp.ToolCalls {
-		if tc.Name != "q1" {
-			continue
-		}
-		choice, _ := tc.Arguments["choice"].(string)
-		confidence, _ := tc.Arguments["confidence"].(float64)
-		if confidence < minConf {
-			s.logger.LogWithConfidence(obs.EventDecisionAutoResolved, taskID, stepID, confidence, map[string]any{
-				"decision_id":    decID,
-				"outcome":        "systemone_low_confidence",
-				"picked":         choice,
-				"min_confidence": minConf,
-			})
-			return "", confidence, false
-		}
-		for _, opt := range options {
-			if opt == choice {
-				s.logger.LogWithConfidence(obs.EventDecisionAutoResolved, taskID, stepID, confidence, map[string]any{
-					"decision_id":    decID,
-					"outcome":        "systemone_resolved",
-					"choice":         opt,
-					"min_confidence": minConf,
-				})
-				return opt, confidence, true
-			}
-		}
-		// Model picked an option outside the offered set — treat as error-grade.
-		s.logger.LogWithConfidence(obs.EventDecisionAutoResolved, taskID, stepID, confidence, map[string]any{
-			"decision_id": decID,
-			"outcome":     "systemone_invalid_choice",
-			"picked":      choice,
-		})
-		return "", confidence, false
-	}
-	// No q1 answer in ToolCalls.
-	s.logger.Log(obs.EventDecisionAutoResolved, taskID, stepID, map[string]any{
-		"decision_id": decID,
-		"outcome":     "systemone_no_answer",
-	})
-	return "", 0, false
-}
-
-// publicTierOptions is the set of decision options a public-tier submitter may
-// choose. It mirrors validateTierChoice's public branch (tools/tools_task.go):
-// keep the two in sync. Everything else (retry_with_skill:*, retry_with_context,
-// escalate_model, ...) requires admin tier.
-var publicTierOptions = map[string]bool{
-	"skip": true, "abort": true, "retry": true, "refine_and_retry": true,
-	"fulfill": true, "resume_more_turns": true, "replan": true, "create_role": true,
-}
-
-// PublicTierAllowsChoice reports whether the public tier may submit the given
-// decision choice. The admin tier may submit anything. This is the single
-// source of truth: tools.validateTierChoice (which enforces it at submit time)
-// delegates here, so the engine neither OFFERS nor ACCEPTS an option the public
-// tier cannot choose (AUTH-3).
-func PublicTierAllowsChoice(choice string) bool { return publicTierOptions[choice] }
-
-// filterPublicOptions drops options a public-tier submitter cannot choose
-// (validateTierChoice would reject them at submit time), so the engine never
-// OFFERS a choice it will refuse (AUTH-3).
-//
-// Carve-out: if every option is admin-only, the original list is kept. A
-// decision must stay resolvable — an empty option set would dead-end the
-// caller — so such decisions are, by construction, admin-resolution-only. The
-// common case (a mixed list, e.g. a failure decision offering retry_with_skill:*
-// alongside skip/abort/retry) is filtered normally.
-func filterPublicOptions(options []string) []string {
-	out := make([]string, 0, len(options))
-	for _, o := range options {
-		if publicTierOptions[o] {
-			out = append(out, o)
-		}
-	}
-	if len(out) == 0 {
-		return options
-	}
-	return out
-}
-
-// filterOptionsForTier applies the skip-cascade guard and, for a non-admin
-// submitter, the public-tier option filter (AUTH-3).
-func filterOptionsForTier(consecutiveSkips, maxSkips int, ctx map[string]any, options []string, submitterIsAdmin bool) []string {
-	options = filterSkipOptions(consecutiveSkips, maxSkips, ctx, options)
-	if submitterIsAdmin {
-		return options
-	}
-	return filterPublicOptions(options)
-}
-
-// filterSkipOptions removes "skip" from options when the skip cascade would
-// make the decision useless. Two triggers:
-//   - consecutiveSkips >= maxSkips: too many skips in a row, force a real choice
-//   - root_cause is "capability_required" or "context_deficit": skipping won't
-//     help because downstream steps need the same capability/context
-//
-// "abort" is always added as a last resort if "skip" is removed and no other
-// terminal option remains.
-func filterSkipOptions(consecutiveSkips, maxSkips int, ctx map[string]any, options []string) []string {
-	removeSkip := false
-	if consecutiveSkips >= maxSkips {
-		removeSkip = true
-	}
-	if rootCause, ok := ctx["root_cause"].(string); ok {
-		if rootCause == "capability_required" || rootCause == "context_deficit" {
-			removeSkip = true
-		}
-	}
-	if !removeSkip {
-		return options
-	}
-	filtered := make([]string, 0, len(options))
-	for _, o := range options {
-		if o != "skip" {
-			filtered = append(filtered, o)
-		}
-	}
-	hasAbort := false
-	for _, o := range filtered {
-		if o == "abort" {
-			hasAbort = true
-			break
-		}
-	}
-	if !hasAbort && len(filtered) > 0 {
-		filtered = append(filtered, "abort")
-	}
-	return filtered
-}
-
-// defaultNonInteractiveChoice returns the conservative default choice to use
-// when NonInteractive mode must resolve a decision without a human, or
-// ("", false) if the decision type must NOT be auto-resolved.
-//
-// Preference chain: skip → retry → refine_and_retry → abort.
-// "skip" is preferred (conservative: don't kill the whole task) but may be
-// filtered out by the cascade guard or scenario-aware filtering. When "skip"
-// is unavailable, we fall back to "retry" (fresh attempt), then
-// "refine_and_retry" (attempt with feedback), then "abort" (give up).
-// human_approval_required is deliberately excluded — it is an explicit safety
-// gate and must always wait for a human, even unattended.
-func defaultNonInteractiveChoice(dtype schemas.DecisionType, options []string) (string, bool) {
-	var preferences []string
-	switch dtype {
-	case schemas.DecisionStepFailed, schemas.DecisionCapabilityRequired,
-		schemas.DecisionLowConfidence, schemas.DecisionEnvironmentMissing,
-		schemas.DecisionDelegationRequired, schemas.DecisionUpstreamInsufficient,
-		schemas.DecisionBudgetExhausted:
-		preferences = []string{"skip", "retry", "refine_and_retry", "abort"}
-	case schemas.DecisionMaxTurnsExhausted:
-		preferences = []string{"resume_more_turns", "refine_and_retry", "skip", "abort"}
-	case schemas.DecisionAutonomousAbortRequested:
-		preferences = []string{"continue"}
-	case schemas.DecisionHumanApprovalRequired:
-		// Only reached when AllowHumanApprovalAutoResolve is true (the early
-		// return in resolveNonInteractiveDecision blocks this otherwise).
-		// Conservative default: "abort" — don't do the thing that needed
-		// approval. Fall back to "skip" if abort is unavailable.
-		preferences = []string{"abort", "skip"}
-	default:
-		return "", false
-	}
-	for _, want := range preferences {
-		for _, o := range options {
-			if o == want {
-				return want, true
-			}
-		}
-	}
-	return "", false
-}
+// Tier/option policy (publicTierOptions, PublicTierAllowsChoice,
+// filterPublicOptions, filterOptionsForTier, filterSkipOptions,
+// defaultNonInteractiveChoice) lives in scheduler_decision_tiers.go.
 
 // RequestAutonomousAbort lets the Main Agent request a structured task abort
 // (cost governance, dead-loop detection, etc.). It does NOT cancel the task —

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -32,6 +33,7 @@ type Registry struct {
 	SwarmModeEnabled         bool
 	StepPlan                 StepPlanConfig
 	ACP                      ACPConfig
+	Channels                 map[string]json.RawMessage
 	RoleCookbookSource       string
 	RoleCookbookSources      map[string]string
 	SkillSyncSources         map[string]string // trusted repos for periodic skill sync, e.g. {"general": "mattpocock/skills"}
@@ -40,8 +42,11 @@ type Registry struct {
 	GroupBehavior            map[string]map[string]GroupBehaviorConfig
 	DynamicMCPs              map[string]*MCPDef // In-memory JIT tools
 	Secrets                  SecretProvider
-	EnvCapabilities          []string
-	PromptOverrides          PromptOverrides
+	// Layout is the agent-writable navigation declaration (AG-4). Nil means the
+	// built-in DefaultLayout(); see config/layout.go.
+	Layout            *Layout
+	EnvCapabilities   []string
+	PromptOverrides   PromptOverrides
 
 	splitLayout   *SplitLayout
 	splitLayoutMu sync.RWMutex
@@ -50,6 +55,12 @@ type Registry struct {
 	// (loadWithFallback). Used to re-wire config-dependent components
 	// like the System One reranker without restarting the process.
 	reloadCallbacks []func()
+
+	// onMCPChanged is called after a successful reload when MCP definitions
+	// changed (schema fingerprint differs). Receives the list of changed MCP IDs.
+	// Set by Spawner to evict stale MCP clients. Nil = no-op (backward compatible).
+	onMCPChanged  func(mcpIDs []string)
+	changedMCPIDs []string // collected during loadLocked, consumed by loadWithFallback
 
 	// envReloadHook is called by StartWatcher when the .env file changes,
 	// before loadWithFallback. The hook should re-read .env into os.Environ
@@ -78,6 +89,16 @@ func (r *Registry) OnReload(f func()) {
 	r.Mu.Lock()
 	defer r.Mu.Unlock()
 	r.reloadCallbacks = append(r.reloadCallbacks, f)
+}
+
+// SetOnMCPChanged registers a callback invoked after a successful reload
+// when MCP definitions changed (schema fingerprint differs). The callback
+// receives the list of changed MCP IDs, allowing callers to evict stale
+// MCP clients. Nil-safe: unset = no-op.
+func (r *Registry) SetOnMCPChanged(f func(mcpIDs []string)) {
+	r.Mu.Lock()
+	defer r.Mu.Unlock()
+	r.onMCPChanged = f
 }
 
 // SetEnvReloadHook sets a function called by StartWatcher when the .env

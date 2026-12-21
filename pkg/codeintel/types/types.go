@@ -74,6 +74,57 @@ type ImpactResult struct {
 	Implementors    []Symbol `json:"implementors,omitempty"`
 	AffectedFiles   []string `json:"affected_files"`
 	RiskLevel       string   `json:"risk_level"` // low/medium/high/critical
+
+	// S3 additions — budget-aware BFS results
+	Truncated       bool     `json:"truncated,omitempty"`        // hit MaxDepth or MaxNodes
+	Direction       string   `json:"direction,omitempty"`        // upstream|downstream|both
+	DepthReached    int      `json:"depth_reached,omitempty"`    // max depth actually reached
+	RiskBasis       string   `json:"risk_basis,omitempty"`       // human-readable severity breakdown
+	UnresolvedCalls int      `json:"unresolved_calls,omitempty"` // function values, closures, etc.
+	AmbiguousEdges  []string `json:"ambiguous_edges,omitempty"`  // interface dispatch paths
+}
+
+// Budget controls BFS traversal limits for impact analysis.
+type Budget struct {
+	MaxDepth      int  `json:"max_depth"`       // default 6
+	MaxNodes      int  `json:"max_nodes"`       // default 200
+	IncludeTests  bool `json:"include_tests"`   // default false
+}
+
+// ImpactQuery specifies parameters for impact analysis.
+type ImpactQuery struct {
+	Symbol    string  `json:"symbol"`
+	File      string  `json:"file,omitempty"`      // disambiguate same-named symbols
+	Direction string  `json:"direction,omitempty"` // upstream|downstream|both (default upstream)
+	Budget    Budget  `json:"budget,omitempty"`
+}
+
+// TraceQuery specifies parameters for call-path tracing between two symbols.
+type TraceQuery struct {
+	From     string `json:"from"`
+	To       string `json:"to"`
+	FromFile string `json:"from_file,omitempty"` // disambiguate same-named symbols
+	ToFile   string `json:"to_file,omitempty"`   // disambiguate same-named symbols
+	MaxDepth int    `json:"max_depth,omitempty"` // default 6
+}
+
+// TraceStep is one node in a call path.
+type TraceStep struct {
+	Symbol string `json:"symbol"`
+	File   string `json:"file"`
+	Kind   string `json:"kind"` // start | call | method_call | interface_dispatch
+}
+
+// TraceResult holds the result of a trace query.
+// Three states: Found=true (path exists), Found=false+Truncated=false (no path),
+// Found=false+Truncated=true (search exceeded MaxDepth, path may exist).
+type TraceResult struct {
+	From      string      `json:"from"`
+	To        string      `json:"to"`
+	Found     bool        `json:"found"`
+	Truncated bool        `json:"truncated,omitempty"`
+	Path      []TraceStep `json:"path,omitempty"`
+	Ambiguous bool        `json:"ambiguous,omitempty"` // path contains interface_dispatch edge
 }
 
 // SessionStatus tracks the state of an edit session

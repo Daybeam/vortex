@@ -13,6 +13,7 @@ import (
 	"os"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/daybeam/vortex/config"
 	"github.com/daybeam/vortex/pkg/interfaces"
@@ -114,6 +115,13 @@ func init() {
 	}
 	if os.Getenv("VORTEX_DEBUG") != "" {
 		debugEnabledFlag.Store(true)
+	}
+
+	openaiFactory := func(cfg *config.ProviderConfig, _ config.ExternalRuntimes) (Provider, error) {
+		return &OpenAIProvider{cfg: cfg, name: cfg.Provider, client: SharedHTTPClient(300 * time.Second)}, nil
+	}
+	for _, proto := range []string{"openai", "deepseek", "sensenova", "sentimes", "together", "groq"} {
+		RegisterProviderFactory(proto, openaiFactory)
 	}
 }
 

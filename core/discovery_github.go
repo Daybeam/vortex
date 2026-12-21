@@ -103,6 +103,7 @@ func (s *GitHubRepoSource) Discover(ctx context.Context) ([]DiscoveredItem, erro
 				SkillDir:   skillDir,
 				SourceName: s.name,
 				TrustLevel: TrustLevelUntrusted,
+				Auth:       meta.Auth,
 			}
 			items = append(items, item)
 			return nil
@@ -169,10 +170,10 @@ func parseSkillFileToDiscoveredItem(filename, content string) (*DiscoveredItem, 
 	}
 
 	return &DiscoveredItem{
-		Kind:     DiscoveryKindSkill,
-		ID:       id,
-		Name:     name,
-		Capability: "general",
+		Kind:        DiscoveryKindSkill,
+		ID:          id,
+		Name:        name,
+		Capability:  "general",
 		Description: "Imported from remote repository",
 		Implementations: map[string]config.SkillImplementation{
 			"default": {
@@ -188,12 +189,13 @@ func parseSkillFileToDiscoveredItem(filename, content string) (*DiscoveredItem, 
 // config.Skill structs (the existing data/skills/*.json format).
 func skillToDiscoveredItem(skill *config.Skill) *DiscoveredItem {
 	return &DiscoveredItem{
-		Kind:           DiscoveryKindSkill,
-		ID:             skill.ID,
-		Name:           skill.Name,
-		Description:    skill.Description,
-		Capability:     skill.Capability,
+		Kind:            DiscoveryKindSkill,
+		ID:              skill.ID,
+		Name:            skill.Name,
+		Description:     skill.Description,
+		Capability:      skill.Capability,
 		Implementations: skill.Implementations,
+		Auth:            skill.Auth,
 	}
 }
 
@@ -204,12 +206,13 @@ func skillToDiscoveredItem(skill *config.Skill) *DiscoveredItem {
 // now carry their full content instead of being silently stripped to prompt-only.
 func discoveredItemToSkill(item DiscoveredItem) *config.Skill {
 	skill := &config.Skill{
-		ID:             item.ID,
-		Name:           item.Name,
-		Capability:     item.Capability,
-		Description:    item.Description,
-		Source:         config.SourceExternalDynamic,
+		ID:              item.ID,
+		Name:            item.Name,
+		Capability:      item.Capability,
+		Description:     item.Description,
+		Source:          config.SourceExternalDynamic,
 		Implementations: item.Implementations,
+		Auth:            item.Auth,
 	}
 	if item.SkillDir != "" {
 		skill.ExecutionMode = config.ExecutionModeDirectory

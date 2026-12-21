@@ -37,6 +37,18 @@ func TestDefaultNonInteractiveChoice(t *testing.T) {
 		{"skip not offered → abort fallback", schemas.DecisionStepFailed, []string{"abort"}, "abort", true},
 		{"skip not offered → retry fallback", schemas.DecisionStepFailed, []string{"retry", "abort"}, "retry", true},
 		{"skip not offered → refine fallback", schemas.DecisionStepFailed, []string{"refine_and_retry", "abort"}, "refine_and_retry", true},
+		// auth_required: a login is a human act, so unattended = stop. Never
+		// skip (there is no "continue without the credential" answer) and never
+		// retry (the same command would fail identically).
+		{"auth_required → abort", schemas.DecisionAuthRequired, []string{"retry", "abort"}, "abort", true},
+		{"auth_required without abort → no auto", schemas.DecisionAuthRequired, []string{"retry"}, "", false},
+		// side_effect_replay: never replay a side effect or claim completion
+		// unattended; skip (or stop) is the only safe answer.
+		{"side_effect_replay → skip", schemas.DecisionSideEffectReplay, []string{"retry", "skip", "mark_complete"}, "skip", true},
+		{"side_effect_replay without skip → no auto", schemas.DecisionSideEffectReplay, []string{"retry", "mark_complete"}, "", false},
+		// goal_change_requested: a charter change is a human act; refuse it.
+		{"goal_change → reject", schemas.DecisionGoalChangeRequested, []string{"accept", "reject"}, "reject", true},
+		{"goal_change without reject → abort", schemas.DecisionGoalChangeRequested, []string{"accept", "abort"}, "abort", true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

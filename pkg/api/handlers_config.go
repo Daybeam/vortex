@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strings"
 
 	"github.com/daybeam/vortex/config"
@@ -26,6 +27,7 @@ func (h *APIHandler) ConfigHandler(w http.ResponseWriter, r *http.Request) {
 	// the lock with marginal benefit since RLock already allows concurrent readers.
 	h.App.Registry.Mu.RLock()
 	data, _ := json.Marshal(h.App.Registry)
+	layout := h.App.Registry.LayoutOrDefault()
 	h.App.Registry.Mu.RUnlock()
 
 	var cfg map[string]any
@@ -49,6 +51,8 @@ func (h *APIHandler) ConfigHandler(w http.ResponseWriter, r *http.Request) {
 		"enable_dynamic_role_gen":    cfg["EnableDynamicRoleGen"],
 		"enable_ephemeral_role_gen":  cfg["EnableEphemeralRoleGen"],
 		"provider_health":            cfg["ProviderHealth"],
+		// AG-4: the declared navigation, or the built-in default.
+		"layout": layout,
 	}
 
 	// audit O24-3: this used to mask providers.*.api_key and nothing else, so
@@ -120,6 +124,45 @@ func (h *APIHandler) UpdateRoleHandler(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]bool{"ok": true})
 }
 
+// UpdateLayoutHandler handles /api/config/update-layout (POST).
+//
+// AG-4: the navigation is config. The body is a Layout declaration; it is
+// validated against the closed component vocabulary before it is persisted, so
+// a bad layout is rejected at write time instead of rendering an empty page.
+func (h *APIHandler) UpdateLayoutHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	body, err := io.ReadAll(io.LimitReader(r.Body, 64<<10))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	var layout config.Layout
+	if err := json.Unmarshal(body, &layout); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if err := layout.Validate(); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	layoutJSON, _ := json.Marshal(layout)
+	ops := []config.PatchOp{
+		{Op: config.OpReplace, Path: "/layout", Value: json.RawMessage(layoutJSON)},
+	}
+	if err := h.App.Registry.CommitOps(ops, "api_user", ""); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"ok": true, "pages": len(layout.Pages)})
+}
+
 // UpdateSkillHandler handles /api/config/update-skill (POST).
 func (h *APIHandler) UpdateSkillHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -182,6 +225,14 @@ func (h *APIHandler) UpdateMCPHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 // UpdateProviderHandler handles /api/config/update-provider (POST).
+// UpdateProviderHandler handles /api/config/update-provider (POST).
+//
+// Q-21: this is an upsert. A name that does not exist is created; an existing
+// name is overwritten field-by-field by whatever the caller sent, so the UI can
+// edit one field without wiping the rest. Two guards keep a GET→POST round-trip
+// from destroying a credential: an empty api_key (or the redaction sentinel)
+// means "keep the stored value", and the sentinel is refused outright on
+// create, where it could only mean the caller never had a key.
 func (h *APIHandler) UpdateProviderHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -198,12 +249,34 @@ func (h *APIHandler) UpdateProviderHandler(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	req.Name = strings.TrimSpace(req.Name)
 	if req.Name == "" || req.ProviderConfig.Provider == "" || req.ProviderConfig.Model == "" {
 		http.Error(w, "Provider name, type, and model are required", http.StatusBadRequest)
 		return
 	}
+	// The name becomes a patch path segment; anything that could rewrite the
+	// path (slashes, "~") or collide with JSON-pointer escaping is refused.
+	if !providerNameRe.MatchString(req.Name) {
+		http.Error(w, "Provider name must match [A-Za-z0-9._-]{1,64}", http.StatusBadRequest)
+		return
+	}
 
-	providerJSON, _ := json.Marshal(req.ProviderConfig)
+	h.App.Registry.Mu.RLock()
+	existing := h.App.Registry.Providers[req.Name]
+	h.App.Registry.Mu.RUnlock()
+
+	merged := req.ProviderConfig
+	created := existing == nil
+	if created {
+		if merged.APIKey == config.RedactedSecret {
+			http.Error(w, "api_key cannot be the redaction placeholder on a new provider", http.StatusBadRequest)
+			return
+		}
+	} else {
+		merged = mergeProviderConfig(*existing, req.ProviderConfig)
+	}
+
+	providerJSON, _ := json.Marshal(merged)
 	ops := []config.PatchOp{
 		{Op: config.OpAdd, Path: "/providers/" + req.Name, Value: json.RawMessage(providerJSON)},
 	}
@@ -214,7 +287,47 @@ func (h *APIHandler) UpdateProviderHandler(w http.ResponseWriter, r *http.Reques
 	}
 
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+	json.NewEncoder(w).Encode(map[string]any{"ok": true, "created": created})
+}
+
+var providerNameRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
+
+// mergeProviderConfig overlays the submitted (non-zero) fields onto the stored
+// provider. Zero values mean "not submitted" so a partial edit keeps the rest;
+// secrets never fall back to the redaction sentinel.
+func mergeProviderConfig(cur, in config.ProviderConfig) config.ProviderConfig {
+	out := cur
+	if in.Provider != "" {
+		out.Provider = in.Provider
+	}
+	if in.Model != "" {
+		out.Model = in.Model
+	}
+	if in.BaseURL != "" {
+		out.BaseURL = in.BaseURL
+	}
+	if in.APIKeyEnv != "" {
+		out.APIKeyEnv = in.APIKeyEnv
+	}
+	if in.APIKey != "" && in.APIKey != config.RedactedSecret {
+		out.APIKey = in.APIKey
+	}
+	if len(in.APIKeys) > 0 && !containsRedacted(in.APIKeys) {
+		out.APIKeys = in.APIKeys
+	}
+	if len(in.Instances) > 0 {
+		out.Instances = in.Instances
+	}
+	return out
+}
+
+func containsRedacted(keys []string) bool {
+	for _, k := range keys {
+		if k == config.RedactedSecret {
+			return true
+		}
+	}
+	return false
 }
 
 // UpdateGroupHandler handles /api/config/update-group (POST).
@@ -279,6 +392,32 @@ func (h *APIHandler) UpdateSOPHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 // UpdateSystemHandler handles /api/config/update-system (POST).
+// systemFieldSpec describes a single updatable system config field.
+// Adding a new field only requires appending to systemFieldSpecs — no
+// changes to UpdateSystemHandler itself.
+type systemFieldSpec struct {
+	JSONKey   string
+	PatchPath string
+	Validate  func(json.RawMessage) error // optional; called before generating PatchOp
+}
+
+// systemFieldSpecs is the registry of all updatable system config fields.
+// Each entry maps a JSON request key to its JSON Patch path, with an
+// optional validator for fields that need pre-write checks (e.g. api_keys).
+var systemFieldSpecs = []systemFieldSpec{
+	{"confidence_threshold", "/system/confidence_threshold", nil},
+	{"max_decision_outcomes", "/system/max_decision_outcomes", nil},
+	{"max_context_keep", "/system/max_context_keep", nil},
+	{"default_jit_ttl", "/system/default_jit_ttl", nil},
+	{"swarm_fallback_delay", "/system/swarm_fallback_delay", nil},
+	{"bookmarks", "/system/bookmarks", nil},
+	{"external_interceptors", "/system/external_interceptors", nil},
+	{"swarm_mode_enabled", "/swarm_mode_enabled", nil},
+	{"delegation_mode", "/system/delegation_mode", nil},
+	{"require_plan_review", "/require_plan_review", nil},
+	{"api_keys", "/system/api_keys", validateNamedAPIKeysRaw},
+}
+
 func (h *APIHandler) UpdateSystemHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -291,69 +430,31 @@ func (h *APIHandler) UpdateSystemHandler(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	var req struct {
-		ConfidenceThreshold  float64               `json:"confidence_threshold"`
-		MaxDecisionOutcomes  int                   `json:"max_decision_outcomes"`
-		MaxContextKeep       int                   `json:"max_context_keep"`
-		DefaultJITTTL        int                   `json:"default_jit_ttl"`
-		SwarmModeEnabled     bool                  `json:"swarm_mode_enabled"`
-		SwarmFallbackDelay   int                   `json:"swarm_fallback_delay"`
-		Bookmarks            []string              `json:"bookmarks"`
-		ExternalInterceptors []config.PluginConfig `json:"external_interceptors"`
-		DelegationMode       bool                  `json:"delegation_mode"`
-		RequirePlanReview    bool                  `json:"require_plan_review"`
-		APIKeys              []config.NamedAPIKey  `json:"api_keys"`
-	}
-
-	if err := json.Unmarshal(body, &req); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-
-	// Unmarshalling into the struct above leaves every key that the caller
-	// omitted at its zero value, so ops have to be keyed off the set of fields
-	// actually present in the body. Regression (2026-08-21 on the MCP side,
-	// still live here until now): patching unconditionally let a one-field POST
-	// zero out every other production setting.
+	// Parse the body as a raw key→JSON map so we can distinguish fields the
+	// caller actually sent from zero-valued defaults. This is the same
+	// present-detection logic as before, just without the intermediate struct.
 	var present map[string]json.RawMessage
 	if err := json.Unmarshal(body, &present); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 
-	// O24-3 follow-up: named keys now have a supported write path (they were
-	// hand-edit-only, and edits outside CommitOps are neither attributable nor
-	// durable). This route sits on adminMux in the web edition, so public-tier
-	// keys cannot reach it there; the desktop edition has one mux and treats
-	// every accepted key as the operator (O24-2, pre-existing).
-	_, writesKeys := present["api_keys"]
-	if writesKeys {
-		if err := validateNamedAPIKeys(req.APIKeys); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-	}
-
 	var ops []config.PatchOp
-	addField := func(key, path string, val any) {
-		if _, ok := present[key]; !ok {
-			return
+	for _, spec := range systemFieldSpecs {
+		raw, ok := present[spec.JSONKey]
+		if !ok {
+			continue
 		}
-		b, _ := json.Marshal(val)
-		ops = append(ops, config.PatchOp{Op: config.OpReplace, Path: path, Value: json.RawMessage(b)})
+		if spec.Validate != nil {
+			if err := spec.Validate(raw); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+		}
+		ops = append(ops, config.PatchOp{Op: config.OpReplace, Path: spec.PatchPath, Value: raw})
 	}
 
-	addField("confidence_threshold", "/system/confidence_threshold", req.ConfidenceThreshold)
-	addField("max_decision_outcomes", "/system/max_decision_outcomes", req.MaxDecisionOutcomes)
-	addField("max_context_keep", "/system/max_context_keep", req.MaxContextKeep)
-	addField("default_jit_ttl", "/system/default_jit_ttl", req.DefaultJITTTL)
-	addField("swarm_fallback_delay", "/system/swarm_fallback_delay", req.SwarmFallbackDelay)
-	addField("bookmarks", "/system/bookmarks", req.Bookmarks)
-	addField("external_interceptors", "/system/external_interceptors", req.ExternalInterceptors)
-	addField("swarm_mode_enabled", "/swarm_mode_enabled", req.SwarmModeEnabled)
-	addField("delegation_mode", "/system/delegation_mode", req.DelegationMode)
-	addField("require_plan_review", "/require_plan_review", req.RequirePlanReview)
-	addField("api_keys", "/system/api_keys", req.APIKeys)
+	_, writesKeys := present["api_keys"]
 
 	if len(ops) > 0 {
 		if err := h.App.Registry.CommitOps(ops, "api_user", ""); err != nil {
@@ -401,6 +502,16 @@ func validateNamedAPIKeys(keys []config.NamedAPIKey) error {
 		seen[k.Key] = true
 	}
 	return nil
+}
+
+// validateNamedAPIKeysRaw unmarshals raw JSON into []NamedAPIKey and delegates
+// to validateNamedAPIKeys. Used as the Validate callback in systemFieldSpecs.
+func validateNamedAPIKeysRaw(raw json.RawMessage) error {
+	var keys []config.NamedAPIKey
+	if err := json.Unmarshal(raw, &keys); err != nil {
+		return err
+	}
+	return validateNamedAPIKeys(keys)
 }
 
 // MCPsHandler handles GET /api/mcps — list all MCPs (static + dynamic).

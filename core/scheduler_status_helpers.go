@@ -26,6 +26,16 @@ func (s *DirectedEngine) finalizeSmartRoutedAfterDecision(
 	}
 	// Determine terminal status from step states, mirroring finalize()
 	// (scheduler_decision_finalize.go:28-53).
+	//
+	// A resolved decision can leave the step Pending (approve re-queues it).
+	// Finalizing here would mark the graph completed while the executor still
+	// has work, and the run loop then exits before the step is re-spawned.
+	// Let the executor resume instead.
+	for _, st := range graph.Steps {
+		if st != nil && !st.IsTerminal() {
+			return false
+		}
+	}
 	allSkipped := true
 	anyFailed := false
 	for _, st := range graph.Steps {

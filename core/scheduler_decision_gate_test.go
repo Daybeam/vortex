@@ -96,7 +96,7 @@ func TestIsWordChar_NonWordChars(t *testing.T) {
 
 func TestPublicTierAllowsChoice_Allowed(t *testing.T) {
 	allowed := []string{"skip", "abort", "retry", "refine_and_retry", "fulfill",
-		"resume_more_turns", "replan", "create_role"}
+		"resume_more_turns", "replan", "create_role", "submit", "accept", "cancel"}
 	for _, opt := range allowed {
 		if !PublicTierAllowsChoice(opt) {
 			t.Errorf("public tier should allow %q", opt)
@@ -332,5 +332,38 @@ func TestDefaultNonInteractiveChoice_BudgetExhausted(t *testing.T) {
 	choice, ok := defaultNonInteractiveChoice(schemas.DecisionBudgetExhausted, options)
 	if !ok || choice != "skip" {
 		t.Errorf("budget_exhausted should prefer skip, got %q ok=%v", choice, ok)
+	}
+}
+
+// ── extractJSON (supplementary) ───────────────────────────────────────────
+// Core extractJSON tests live in elicitation_kind_test.go. These cover
+// edge cases not exercised there: only-open-brace, only-close-brace,
+// nested objects, and markdown fence without language tag.
+
+func TestExtractJSON_OnlyOpenBrace(t *testing.T) {
+	if extractJSON("{ incomplete") != "" {
+		t.Error("extractJSON with only open brace should return empty")
+	}
+}
+
+func TestExtractJSON_OnlyCloseBrace(t *testing.T) {
+	if extractJSON("incomplete }") != "" {
+		t.Error("extractJSON with only close brace should return empty")
+	}
+}
+
+func TestExtractJSON_NestedObjects(t *testing.T) {
+	input := `prefix {"outer":{"inner":"value"}} suffix`
+	got := extractJSON(input)
+	if got != `{"outer":{"inner":"value"}}` {
+		t.Errorf("extractJSON nested = %q, want {\"outer\":{\"inner\":\"value\"}}", got)
+	}
+}
+
+func TestExtractJSON_MarkdownFencedNoLang(t *testing.T) {
+	input := "```\n{\"choice\":\"skip\"}\n```"
+	got := extractJSON(input)
+	if got != `{"choice":"skip"}` {
+		t.Errorf("extractJSON markdown-fenced (no lang) = %q", got)
 	}
 }

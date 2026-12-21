@@ -52,6 +52,28 @@ func (s *Spawner) executeSpawnToolTurn(ctx context.Context, req *SpawnRequest, r
 	turnAttachments = tcState.turnAttachments
 	needsVerification = tcState.needsVerification
 
+	if tcState.confirmationCtx != nil {
+		return &SpawnResult{Output: schemas.SubagentOutput{
+			Status: schemas.StatusApprovalRequired, Confidence: 1.0, Capability: role.BaseCapability,
+			ConfirmationRequired: tcState.confirmationCtx,
+		}, ProviderID: st.effectiveProviderID, ModelID: st.effectiveModelID, TurnsUsed: turn + 1}, nil
+	}
+
+	// Terminal takeover: a command is blocked on interactive stdin. The step is
+	// suspended with StatusAuthRequired and the scheduler raises an auth_required
+	// decision; the model never gets to answer the prompt.
+	if tcState.takeoverCtx != nil {
+		return &SpawnResult{Output: schemas.SubagentOutput{
+			Status: schemas.StatusAuthRequired, Confidence: 1.0, Capability: role.BaseCapability,
+			TerminalTakeover: tcState.takeoverCtx,
+			Result: map[string]any{
+				"action_required": "terminal_takeover",
+				"tool":            tcState.takeoverCtx.Tool,
+				"prompt":          tcState.takeoverCtx.Prompt,
+			},
+		}, ProviderID: st.effectiveProviderID, ModelID: st.effectiveModelID, TurnsUsed: turn + 1}, nil
+	}
+
 	for _, tc := range resp.ToolCalls {
 		st.calledTools[tc.Name] = true
 	}
@@ -86,8 +108,8 @@ func (s *Spawner) executeSpawnToolTurn(ctx context.Context, req *SpawnRequest, r
 	vdaSt := &vdaState{turnAttachments: turnAttachments, toolResults: toolResults}
 	s.runForcedVisualAudit(ctx, req, st.bindings, needsVerification, vdaSt)
 	turnAttachments, toolResults = vdaSt.turnAttachments, vdaSt.toolResults
-	s.persistAttachments(req.TaskID, req.StepID, turnAttachments)
 	st.vdaAttachments = appendUniqueAttachments(st.vdaAttachments, vdaSt.captured)
+	s.persistAttachments(req.TaskID, req.StepID, turnAttachments)
 
 	if turnDecisionID != "" && req.Hub != nil && req.Hub.Graph != nil {
 		req.Hub.Graph.UpdateDecisionOutcome(turnDecisionID, fmt.Sprintf("executed %d tools", len(resp.ToolCalls)))

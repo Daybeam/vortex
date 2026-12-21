@@ -98,7 +98,7 @@ const (
 // lost (harness-bench p24 lost exactly this way — one line in the log and no
 // answer). See enqueueWake and deliverPendingWake.
 func (h *ChatHandler) startFollowUpTurn(sessionID, taskID, summary string) bool {
-	return h.startFollowUpTurnWithSeed(sessionID, taskID, summary, wakeSeed{})
+	return h.startFollowUpTurnWithSeed(sessionID, taskID, summary, wakeSeed{source: "direct"})
 }
 
 // wakeSeed is everything a wake turn inherits from the finished task besides
@@ -126,6 +126,9 @@ type wakeSeed struct {
 	figures []string
 	// contracts keeps field types and optionality intact through the same deferred hop.
 	contracts []schemas.ArtifactContract
+	// source labels the wake origin for [chat-turn-summary] wake_source:
+	// "direct" (task-done), "queue" (pending-wake FIFO), "wake" (decision push).
+	source string
 }
 
 func normalizeWakeSeed(seed wakeSeed) wakeSeed {
@@ -153,7 +156,7 @@ func normalizeWakeSeed(seed wakeSeed) wakeSeed {
 // a run whose wake turn succeeds is byte-for-byte unchanged.
 func (h *ChatHandler) startFollowUpTurnWithDigest(sessionID, taskID, summary, digest, fallback string) bool {
 	return h.startFollowUpTurnWithSeed(sessionID, taskID, summary,
-		wakeSeed{digest: digest, fallback: fallback})
+		wakeSeed{digest: digest, fallback: fallback, source: "direct"})
 }
 
 // startFollowUpTurnWithSeed is the form that carries all three channels.
@@ -199,7 +202,7 @@ func (h *ChatHandler) startFollowUpTurnWithSeed(sessionID, taskID, summary strin
 // allowed one wake per cause without the terminal path swallowing the other.
 func (h *ChatHandler) startFollowUpTurnWithTrigger(sessionID, taskID, reason, trigger, fallback string) followUpOutcome {
 	return h.startFollowUpTurnWithTriggerSeed(sessionID, taskID, reason, trigger,
-		wakeSeed{fallback: fallback})
+		wakeSeed{fallback: fallback, source: "wake"})
 }
 
 // prepareWakeHarness clones the session's harness for a wake turn and seeds it
@@ -208,6 +211,7 @@ func (h *ChatHandler) startFollowUpTurnWithTrigger(sessionID, taskID, reason, tr
 // compliance.
 func (h *ChatHandler) prepareWakeHarness(sessionID string, seed wakeSeed) *chat.ChatHarness {
 	hCopy := cloneHarnessForRequest(h.harnessForWake(sessionID))
+	hCopy.WakeSource = seed.source
 	if mode := wakeContractMode(); mode != chat.WakeContractOff {
 		hCopy.SeedWakeContract(seed.contracts, mode)
 	}
@@ -268,12 +272,16 @@ func (h *ChatHandler) startFollowUpTurnWithTriggerSeed(sessionID, taskID, reason
 	// follow-up depth cap: per-job quota is enforced by Schedule.MaxRuns, not
 	// maxFollowUpDepth. Without this, a schedule running every 10 minutes would
 	// exhaust the session's depth cap (3) in 30 minutes and become un-wakeable.
+	// Terminal task results bypass it for the same reason: dedupe already limits
+	// them to one delivery per task, and decision wakes must not erase a later
+	// result merely because they spent the chained-turn allowance first.
 	depth := 0
 	if v, ok := h.followUpDepth.Load(sessionID); ok {
 		depth, _ = v.(int)
 	}
 	isCronWake := strings.HasPrefix(reason, "cron:")
-	if !isCronWake && depth >= maxFollowUpDepth {
+	isTerminalWake := reason == "task_done"
+	if !isCronWake && !isTerminalWake && depth >= maxFollowUpDepth {
 		fmt.Fprintf(os.Stderr, "[chat-followup] session=%s task=%s skipped: follow-up depth %d reached the cap (%d)\n",
 			sessionID, taskID, depth, maxFollowUpDepth)
 		return followUpSuppressed
@@ -380,7 +388,8 @@ func (h *ChatHandler) startFollowUpTurnWithTriggerSeed(sessionID, taskID, reason
 			// Silence here is how 48 of 117 delegating runs in the archive
 			// delivered nothing while averaging 0.680 with 15 perfect scores
 			// (wake_fallback.go, FINDINGS 2026-11-17 §1.9.1).
-			h.deliverWakeFallback(session, fallback, wakeFallbackReasonBudget, &terminalSent)
+			rt, rr := wakeFallbackReasonForError(err)
+			h.deliverWakeFallback(session, fallback, rt, rr, &terminalSent)
 			return
 		}
 		if final != "" {
@@ -390,7 +399,7 @@ func (h *ChatHandler) startFollowUpTurnWithTriggerSeed(sessionID, taskID, reason
 		}
 		// A turn that ran and produced no text is the same loss as one that never
 		// ran: the artifacts are there, the user has nothing to read.
-		h.deliverWakeFallback(session, fallback, wakeFallbackReasonNoText, &terminalSent)
+		h.deliverWakeFallback(session, fallback, "no_text", wakeFallbackReasonNoText, &terminalSent)
 	}()
 	return followUpStarted
 }

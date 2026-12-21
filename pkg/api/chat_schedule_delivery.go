@@ -73,6 +73,7 @@ func (h *ChatHandler) DeliverToSession(ctx context.Context, sessionID, taskID, s
 		declared:  outcome.Declared,
 		contracts: outcome.Contracts,
 		figures:   headlineFigures(outcome.WorkspaceRoot, outcome.Declared, defaultMinSigDigits),
+		source:    "wake",
 	}
 
 	switch h.startFollowUpTurnWithTriggerSeed(sessionID, taskID, reason, text, seed) {
@@ -149,6 +150,7 @@ func (h *ChatHandler) DeliverToNewSession(ctx context.Context, scheduleID, owner
 		declared:  outcome.Declared,
 		contracts: outcome.Contracts,
 		figures:   headlineFigures(outcome.WorkspaceRoot, outcome.Declared, defaultMinSigDigits),
+		source:    "wake",
 	}
 
 	switch h.startFollowUpTurnWithTriggerSeed(sessionID, taskID, reason, text, seed) {

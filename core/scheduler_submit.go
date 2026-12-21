@@ -295,7 +295,7 @@ func (s *DirectedEngine) SubmitWithSessionIR(inputs []schemas.StepInput, roles [
 
 	if len(inputs) == 1 && !requireReview && len(inp.DependsOn) == 0 {
 		taskID := schemas.NewTaskID()
-	traceID := observability.NewTraceID()
+		traceID := observability.NewTraceID()
 		stepID := inp.ID
 		if stepID == "" {
 			stepID = fmt.Sprintf("step_%s", uuid.New().String()[:6])
@@ -591,6 +591,7 @@ func (s *DirectedEngine) SubmitWithSessionIR(inputs []schemas.StepInput, roles [
 			}
 			delegationBlocked := false
 			approvalBlocked := false
+
 			completedOK := false
 			if finalErr != nil {
 				step.Status = schemas.StepFailed
@@ -690,7 +691,7 @@ func (s *DirectedEngine) SubmitWithSessionIR(inputs []schemas.StepInput, roles [
 				return
 			}
 			if approvalBlocked {
-				s.emitMountApprovalDecision(graph, step, finalResult.Output.ApprovalRequiredMounts, finalResult.Output.ApprovalRequiredSkills)
+				s.emitApprovalDecision(graph, step, &finalResult.Output)
 				s.Broadcast()
 				s.startGraphExecutor(ctx, taskID)
 				return

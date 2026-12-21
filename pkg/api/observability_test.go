@@ -5,9 +5,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
-	"time"
 
 	"github.com/daybeam/vortex/core/obs"
+	"github.com/daybeam/vortex/pkg/testwait"
 	"github.com/daybeam/vortex/tools"
 )
 
@@ -36,8 +36,12 @@ func TestObservabilityEventsHandler_ReturnsFilteredEvents(t *testing.T) {
 		"role": "analyst",
 	})
 
-	// Give the async writer time to flush
-	time.Sleep(200 * time.Millisecond)
+	// The writer is async: wait until the events are actually readable instead
+	// of sleeping a fixed 200ms.
+	testwait.ForDefault(t, func() bool {
+		events, _ := logger.ReadAllLogs("", "http_request", "", 10, 0)
+		return len(events) >= 2
+	}, "http_request events flushed")
 
 	// Create handler
 	app := &tools.App{Logger: logger}
@@ -94,7 +98,13 @@ func TestObservabilityStatsHandler_ReturnsCounts(t *testing.T) {
 	logger.Log(obs.EventProviderCallStarted, "task_1", "step_0", map[string]any{"provider": "gemini"})
 	logger.Log(obs.EventToolCall, "task_1", "step_0", map[string]any{"tool": "write_file"})
 
-	time.Sleep(200 * time.Millisecond)
+	// Stats are computed from the persisted log: wait for all five events.
+	testwait.ForDefault(t, func() bool {
+		httpReqs, _ := logger.ReadAllLogs("", "http_request", "", 50, 0)
+		provCalls, _ := logger.ReadAllLogs("", "provider_call_started", "", 50, 0)
+		toolCalls, _ := logger.ReadAllLogs("", "tool_call", "", 50, 0)
+		return len(httpReqs) >= 3 && len(provCalls) >= 1 && len(toolCalls) >= 1
+	}, "all stats events flushed")
 
 	app := &tools.App{Logger: logger}
 	handler := &APIHandler{App: app}
@@ -156,10 +166,12 @@ func TestHTTPLoggingMiddleware_LogsRequests(t *testing.T) {
 		t.Fatalf("expected 201, got %d", rr.Code)
 	}
 
-	// Give the async writer time to flush
-	time.Sleep(200 * time.Millisecond)
+	// Verify the event was logged (async writer: wait for it to land).
+	testwait.ForDefault(t, func() bool {
+		events, _ := logger.ReadAllLogs("", "http_request", "", 10, 0)
+		return len(events) >= 1
+	}, "middleware http_request event flushed")
 
-	// Verify the event was logged
 	events, _ := logger.ReadAllLogs("", "http_request", "", 10, 0)
 	if len(events) != 1 {
 		t.Fatalf("expected 1 logged event, got %d", len(events))

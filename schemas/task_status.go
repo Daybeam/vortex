@@ -35,6 +35,21 @@ const (
 	GraphOrphaned           GraphStatus = "orphaned"  // Engine restart: task was running/blocked but no active process exists
 )
 
+// DecisionKind classifies the answer shape a decision expects.
+// "choice" (default, backward-compatible) — answer is one of Options[].
+// "form" — answer is a structured object validated against ResponseSchema.
+// "free_text" — answer is arbitrary text.
+// "edit" — answer modifies step parameters (task text, provider override, etc.).
+// See docs/plan/mcp-interaction-boundary-revision.md §6 v1.3.
+type DecisionKind string
+
+const (
+	DecisionKindChoice   DecisionKind = "choice"
+	DecisionKindForm     DecisionKind = "form"
+	DecisionKindFreeText DecisionKind = "free_text"
+	DecisionKindEdit     DecisionKind = "edit"
+)
+
 // DecisionType categorises why a step was blocked.
 type DecisionType string
 
@@ -52,18 +67,13 @@ const (
 	DecisionAutonomousAbortRequested DecisionType = "autonomous_abort_requested" // ADDED (2026-09-14): cost governance — Main Agent requests abort, user decides
 	DecisionGoalChangeRequested      DecisionType = "goal_change_requested"      // ADDED (2026-10-29): explicit goal/charter change request — see docs/completed/2026-10-30/TASK_DRIFT_CONTROL_DESIGN.md §P2
 	DecisionSideEffectReplay         DecisionType = "side_effect_replay"         // ADDED (2026-12-02, E3): zombie reset of a step with side_effect=true; decider chooses retry/skip/mark_complete
-)
-
-// DecisionKind determines the answer shape for a decision.
-// "choice" decisions (the default) accept one of the listed Options.
-// Non-choice kinds (form, free_text, edit) accept a payload instead.
-type DecisionKind string
-
-const (
-	DecisionKindChoice   DecisionKind = "choice"
-	DecisionKindForm     DecisionKind = "form"
-	DecisionKindFreeText DecisionKind = "free_text"
-	DecisionKindEdit     DecisionKind = "edit"
+	DecisionInputRequired            DecisionType = "input_required"             // P2-3: MCP MRTR tool call paused for inputResponses
+	// DecisionAuthRequired: a CLI/script returned "not logged in" (401
+	// Unauthorized, token expired, invalid_grant, "please run ... login").
+	// P2-2 Part 3: the only options are retry (after the human logged in) and
+	// abort — never skip, and never a credential in the answer. The grant card
+	// for source=skill_cli is rendered from this decision.
+	DecisionAuthRequired DecisionType = "auth_required"
 )
 
 // VerificationFailureType categorises why a verification failed.

@@ -141,6 +141,29 @@ func (s *DirectedEngine) handleStepSpawnError(ctx context.Context, graph *schema
 		})
 		return stepErrorExhausted
 	}
+	// P2-2 Part 3: a CLI that is not logged in is recoverable, but only by a
+	// human login — not by retrying the same command and not by skipping the
+	// step. Offer retry (after the login) / abort and block here. A step-level
+	// FailurePolicy is deliberately not consulted: "skip" must not be a path
+	// around an auth wall (skill-cli-credential-design.md §6 red line 4).
+	if classifyError(err) == FailureClassAuthRequired {
+		s.logger.Log(obs.EventStepFailed, taskID, step.ID, map[string]any{
+			"error":      "Auth required: a command is not logged in",
+			"details":    step.LastError,
+			"root_cause": string(FailureClassAuthRequired),
+		})
+		s.Mu.Lock()
+		step.Status = schemas.StepBlocked
+		s.Mu.Unlock()
+		s.addDecision(graph, step, schemas.DecisionAuthRequired, map[string]any{
+			"message":         "A command needs a login before it can continue.",
+			"error":           step.LastError,
+			"action_required": "Log in through the host (write-only credential channel), then choose retry. Do not paste the credential into the task answer.",
+			"source":          "skill_cli",
+		}, []string{"retry", "abort"})
+		s.persistGraph(graph)
+		return stepErrorReturn
+	}
 	if strings.Contains(err.Error(), "missing dependency:") {
 		s.logger.Log(obs.EventStepFailed, taskID, step.ID, map[string]any{
 			"error":      "Environment check failed",

@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/daybeam/vortex/pkg/testwait"
 )
 
 // TestLogger_RotateCompressionTrackedByWg is a regression test for audit
@@ -37,14 +39,12 @@ func TestLogger_RotateCompressionTrackedByWg(t *testing.T) {
 
 	// Verify the compressed file was created — this proves Close() waited.
 	// The compression goroutine creates a .gz file from the renamed tmp file.
-	// Give a small grace period in case the filesystem is slow.
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
+	// A short bounded wait keeps a slow filesystem from failing the test.
+	if testwait.ForOK(2*time.Second, func() bool {
 		matches, _ := filepath.Glob(filepath.Join(logDir, "*.gz"))
-		if len(matches) > 0 {
-			return // Success: compressed file exists
-		}
-		time.Sleep(10 * time.Millisecond)
+		return len(matches) > 0
+	}) {
+		return // Success: compressed file exists
 	}
 
 	// If we get here, no .gz file was found. This might mean:
@@ -106,16 +106,12 @@ func TestLogger_RotateConcurrent(t *testing.T) {
 	logger.Close()
 
 	// Verify at least some .gz files were created.
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
+	if !testwait.ForOK(3*time.Second, func() bool {
 		matches, _ := filepath.Glob(filepath.Join(logDir, "*.gz"))
-		if len(matches) >= 1 {
-			return // Success: at least one compressed file exists
-		}
-		time.Sleep(10 * time.Millisecond)
+		return len(matches) >= 1
+	}) {
+		t.Fatalf("no compressed .gz files found after concurrent rotation + Close()")
 	}
-
-	t.Fatalf("no compressed .gz files found after concurrent rotation + Close()")
 }
 
 // TestLogger_RotateEmptyFile verifies that rotating an empty file
@@ -134,14 +130,10 @@ func TestLogger_RotateEmptyFile(t *testing.T) {
 	logger.Close()
 
 	// Verify .gz file was created despite empty source.
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
+	if !testwait.ForOK(2*time.Second, func() bool {
 		matches, _ := filepath.Glob(filepath.Join(logDir, "*.gz"))
-		if len(matches) > 0 {
-			return // Success
-		}
-		time.Sleep(10 * time.Millisecond)
+		return len(matches) > 0
+	}) {
+		t.Fatalf("no .gz file found for empty source after Close()")
 	}
-
-	t.Fatalf("no .gz file found for empty source after Close()")
 }

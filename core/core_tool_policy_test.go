@@ -2,9 +2,13 @@ package core
 
 import (
 	"context"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/daybeam/vortex/config"
+	"github.com/daybeam/vortex/core/obs"
+	"github.com/daybeam/vortex/providers"
 )
 
 // ─── Why these tests exist ────────────────────────────────────────────────
@@ -170,5 +174,53 @@ func TestBuildMCPServers_PlannerGetsNoCoreServer(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("an unrestricted role must still receive the _core server")
+	}
+}
+
+// TestProcessToolCalls_CoreToolRefusalEmitsAuthzEvent pins the audit split
+// (skilder, arXiv 2609.28693): when a role-scoped core tool call is refused
+// at dispatch, the denial must surface as EventCoreToolRefused in the event
+// stream — an authorization outcome countable separately from the model
+// naming a nonexistent tool (selection failure). Before 2026-12-13 the
+// refusal only incremented the orchestrator.calls.core_tool_refused metric
+// and was invisible to audit subscribers.
+func TestProcessToolCalls_CoreToolRefusalEmitsAuthzEvent(t *testing.T) {
+	reg := newTestRegistry(roleWithCoreTools("planner", []string{})) // task_planner: no core tools
+	logger := mustNewLogger(t, mustTempDir(t, "core_refused"), nil)
+	defer logger.Close()
+	sub := logger.SubscribeEvents()
+	defer logger.UnsubscribeEvents(sub)
+
+	s := &Spawner{registry: reg, logger: logger}
+	req := &SpawnRequest{TaskID: "t-audit", StepID: "s1", RoleID: "planner"}
+	resp := &providers.ProviderResponse{
+		ToolCalls: []providers.ToolCall{{Name: "write_file", Arguments: map[string]any{"path": "x.txt"}}},
+	}
+	state := &toolExecState{
+		toolCallCount:  map[string]int{},
+		toolFailCount:  map[string]int{},
+		resultStreak:   map[string]int{},
+		resultLastHash: map[string]uint64{},
+	}
+	s.processToolCalls(context.Background(), req, resp, nil, "", NewTurnIdempotencyContext(), state)
+
+	// The refusal must reach the model as a tool result (unchanged behavior)…
+	if len(state.toolResults) != 1 || !strings.Contains(state.toolResults[0], "Refused") {
+		t.Fatalf("expected one Refused tool result, got %v", state.toolResults)
+	}
+	// …AND the audit stream as an authorization event carrying the specifics.
+	select {
+	case ev := <-sub:
+		if ev.Event != obs.EventCoreToolRefused {
+			t.Fatalf("event = %q, want %q", ev.Event, obs.EventCoreToolRefused)
+		}
+		if ev.TaskID != "t-audit" || ev.StepID != "s1" {
+			t.Fatalf("event scope = %q/%q, want t-audit/s1", ev.TaskID, ev.StepID)
+		}
+		if ev.Detail["tool"] != "write_file" || ev.Detail["role"] != "planner" {
+			t.Fatalf("event detail = %v, want tool=write_file role=planner", ev.Detail)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("EventCoreToolRefused was not emitted")
 	}
 }

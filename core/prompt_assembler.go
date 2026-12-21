@@ -309,7 +309,20 @@ func (s *PromptAssembler) Build(
 	blocks = append(blocks, volatileBlocks...)
 
 	blocks = s.appendArchiveAndShapeBlocks(blocks, taskID)
-	return s.finalizePromptBlocks(blocks, providerCfg, taskID), nil
+	final := s.finalizePromptBlocks(blocks, providerCfg, taskID)
+	// CCR (docs/plan/CONTEXT_COMPOSITION_RECEIPT.md §2.3): emit the
+	// composition receipt for this Build — a read-only record of what the
+	// final (post-fold, post-budget) blocks contain. Best-effort: a nil
+	// logger or a full obs queue never fails the step.
+	var ccrModel, ccrProvider string
+	var ccrBudget int
+	if providerCfg != nil {
+		ccrModel = providerCfg.Model
+		ccrProvider = providerCfg.Provider
+		ccrBudget = providerCfg.GetMaxSystemPromptTokens()
+	}
+	s.emitCompositionReceipt(final, ccrModel, ccrProvider, ccrBudget, taskID, stepID, skillIDs)
+	return final, nil
 }
 
 // buildSkillPromptBlocks renders the skill section of the system prompt.

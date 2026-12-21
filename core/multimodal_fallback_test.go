@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -14,15 +15,20 @@ import (
 )
 
 type mockBackend struct {
+	mu   sync.Mutex
 	data map[string][]byte
 }
 
 func (m *mockBackend) Save(ctx context.Context, taskID, stepID string, data []byte) error {
+	m.mu.Lock()
 	m.data[taskID+":"+stepID] = data
+	m.mu.Unlock()
 	return nil
 }
 func (m *mockBackend) Load(ctx context.Context, taskID, stepID string) ([]byte, error) {
+	m.mu.Lock()
 	d, ok := m.data[taskID+":"+stepID]
+	m.mu.Unlock()
 	if !ok {
 		return nil, os.ErrNotExist
 	}

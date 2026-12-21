@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/daybeam/vortex/schemas"
+	"github.com/daybeam/vortex/store"
 )
 
 // Push actionable task states to the agent.
@@ -206,6 +208,9 @@ func (h *ChatHandler) enqueueWake(sessionID string, e pendingWakeEntry) bool {
 	}
 	duplicate, queued := q.push(e)
 	if duplicate || queued {
+		if queued {
+			h.persistWakeEnqueue(sessionID, e)
+		}
 		return true
 	}
 	fmt.Fprintf(os.Stderr, "[chat-wake] session=%s task=%s event=reject reject_reason=queue_full queue full (%d); wake dropped\n",
@@ -215,6 +220,87 @@ func (h *ChatHandler) enqueueWake(sessionID string, e pendingWakeEntry) bool {
 
 func logWakeReject(sessionID, taskID, reason string) {
 	fmt.Fprintf(os.Stderr, "[chat-wake] session=%s task=%s event=reject reject_reason=%s\n", sessionID, taskID, reason)
+}
+
+func wakeDedupeKey(sessionID, taskID, reason string) string {
+	return sessionID + "|" + taskID + "|" + reason
+}
+
+func contractsToPaths(contracts []schemas.ArtifactContract) []string {
+	if len(contracts) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(contracts))
+	for _, c := range contracts {
+		out = append(out, c.Path)
+	}
+	return out
+}
+
+func (h *ChatHandler) persistWakeEnqueue(sessionID string, e pendingWakeEntry) {
+	if h.WakeStore == nil {
+		return
+	}
+	dedupeKey := wakeDedupeKey(sessionID, e.taskID, e.reason)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := h.WakeStore.EnqueueWake(ctx, store.WakeQueueItem{
+		SessionID: sessionID,
+		TaskID:    e.taskID,
+		Reason:    e.reason,
+		Text:      e.text,
+		DedupeKey: dedupeKey,
+		Payload: store.Wake927Payload{
+			Digest:    e.digest,
+			Fallback:  e.fallback,
+			Declared:  e.declared,
+			Figures:   e.figures,
+			Contracts: contractsToPaths(e.contracts),
+			Budgeted:  e.budgeted,
+		},
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[chat-wake] session=%s task=%s event=persist_error op=enqueue err=%v\n", sessionID, e.taskID, err)
+	}
+}
+
+func (h *ChatHandler) persistWakeDelivered(sessionID, taskID, reason string) {
+	if h.WakeStore == nil {
+		return
+	}
+	dedupeKey := wakeDedupeKey(sessionID, taskID, reason)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := h.WakeStore.MarkWakeDeliveredByDedupeKey(ctx, dedupeKey); err != nil {
+		fmt.Fprintf(os.Stderr, "[chat-wake] session=%s task=%s event=persist_error op=deliver err=%v\n", sessionID, taskID, err)
+	}
+}
+
+func (h *ChatHandler) persistWakeState(taskID string) {
+	if h.WakeStore == nil {
+		return
+	}
+	st := h.wakeStateFor(taskID)
+	st.mu.Lock()
+	total := st.total
+	last := st.last
+	st.mu.Unlock()
+	h.persistWakeStateValues(taskID, total, last)
+}
+
+func (h *ChatHandler) persistWakeStateLocked(taskID string, st *wakeState) {
+	if h.WakeStore == nil {
+		return
+	}
+	h.persistWakeStateValues(taskID, st.total, st.last)
+}
+
+func (h *ChatHandler) persistWakeStateValues(taskID string, total int, last time.Time) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := h.WakeStore.SaveWakeState(ctx, taskID, total, last); err != nil {
+		fmt.Fprintf(os.Stderr, "[chat-wake] task=%s event=persist_error op=save_state err=%v\n", taskID, err)
+	}
 }
 
 // noteTaskConsumed records that the running turn was shown this task's terminal
@@ -327,13 +413,18 @@ func (h *ChatHandler) wakeMain(sessionID, taskID, reason, text, dedupeKey string
 		logWakeReject(sessionID, taskID, "invalid")
 		return false
 	}
+	dedupe := ""
 	if dedupeKey != "" {
-		if _, dup := h.wakeSeen.LoadOrStore(sessionID+"|"+taskID+"|"+dedupeKey, struct{}{}); dup {
+		dedupe = sessionID + "|" + taskID + "|" + dedupeKey
+		if _, dup := h.wakeSeen.LoadOrStore(dedupe, struct{}{}); dup {
 			logWakeReject(sessionID, taskID, "dedupe")
 			return false
 		}
 	}
 	if ok, rejectReason := h.reserveWake(taskID); !ok {
+		if dedupe != "" {
+			h.wakeSeen.Delete(dedupe)
+		}
 		logWakeReject(sessionID, taskID, rejectReason)
 		return false
 	}
@@ -387,6 +478,7 @@ func (h *ChatHandler) reserveWake(taskID string) (bool, string) {
 	}
 	st.last = time.Now()
 	st.total++
+	h.persistWakeStateLocked(taskID, st)
 	return true, ""
 }
 
@@ -398,6 +490,7 @@ func (h *ChatHandler) releaseWake(taskID string) {
 		st.total--
 	}
 	st.last = time.Time{}
+	h.persistWakeStateLocked(taskID, st)
 }
 
 // cleanupTaskChatState removes all chat-handler bookkeeping entries keyed by
@@ -414,6 +507,13 @@ func (h *ChatHandler) cleanupTaskChatState(taskID string) {
 		return
 	}
 	h.wakeStates.Delete(taskID)
+	if h.WakeStore != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := h.WakeStore.DeleteWakeState(ctx, taskID); err != nil {
+			fmt.Fprintf(os.Stderr, "[chat-wake] task=%s event=persist_error op=delete_state err=%v\n", taskID, err)
+		}
+	}
 	needle := "|" + taskID + "|"
 	h.wakeSeen.Range(func(k, _ any) bool {
 		if strings.Contains(k.(string), needle) {
@@ -556,10 +656,11 @@ func (h *ChatHandler) deliverPendingWake(sessionID string) {
 				continue // budget spent — the event is still in the session queue
 			}
 		}
-		switch h.startFollowUpTurnWithTriggerSeed(sessionID, entry.taskID, entry.reason, entry.text,
-			wakeSeed{digest: entry.digest, fallback: entry.fallback, declared: entry.declared, figures: entry.figures, contracts: entry.contracts}) {
-		case followUpStarted:
-			return
+	switch h.startFollowUpTurnWithTriggerSeed(sessionID, entry.taskID, entry.reason, entry.text,
+		wakeSeed{digest: entry.digest, fallback: entry.fallback, declared: entry.declared, figures: entry.figures, contracts: entry.contracts, source: "queue"}) {
+	case followUpStarted:
+		h.persistWakeDelivered(sessionID, entry.taskID, entry.reason)
+		return
 		case followUpBusy:
 			// Another turn claimed the slot between finishTurn freeing it and
 			// this call (a user message, or a concurrent follow-up). Put the
