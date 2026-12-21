@@ -92,19 +92,19 @@ func TestCronWake_BypassesDepthCap(t *testing.T) {
 	}
 }
 
-// TestCronWake_RegularFollowUpStillCapped verifies that regular (non-cron)
-// follow-ups are still subject to the depth cap after the cron bypass change.
+// TestCronWake_RegularFollowUpStillCapped verifies that non-terminal decision
+// wakes remain subject to the depth cap after the cron and task_done bypasses.
 func TestCronWake_RegularFollowUpStillCapped(t *testing.T) {
 	h, store, provider := newFollowUpHandler(t, "answer")
 	store.GetOrCreate("s_reg")
 	h.followUpDepth.Store("s_reg", maxFollowUpDepth)
 
 	outcome := h.startFollowUpTurnWithTriggerSeed(
-		"s_reg", "task-reg", "task_done",
-		"[System notice] Delegated task task-reg has finished.", wakeSeed{})
+		"s_reg", "task-reg", "wake:decision",
+		"[System notice] Delegated task task-reg needs a decision.", wakeSeed{})
 
 	if outcome != followUpSuppressed {
-		t.Fatalf("regular follow-up at depth cap should be suppressed, got outcome=%v", outcome)
+		t.Fatalf("decision follow-up at depth cap should be suppressed, got outcome=%v", outcome)
 	}
 	if provider.calls != 0 {
 		t.Errorf("provider called %d time(s) past the depth cap", provider.calls)

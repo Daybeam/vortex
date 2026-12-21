@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strings"
 
 	"github.com/daybeam/vortex/config"
@@ -26,6 +27,7 @@ func (h *APIHandler) ConfigHandler(w http.ResponseWriter, r *http.Request) {
 	// the lock with marginal benefit since RLock already allows concurrent readers.
 	h.App.Registry.Mu.RLock()
 	data, _ := json.Marshal(h.App.Registry)
+	layout := h.App.Registry.LayoutOrDefault()
 	h.App.Registry.Mu.RUnlock()
 
 	var cfg map[string]any
@@ -49,6 +51,8 @@ func (h *APIHandler) ConfigHandler(w http.ResponseWriter, r *http.Request) {
 		"enable_dynamic_role_gen":    cfg["EnableDynamicRoleGen"],
 		"enable_ephemeral_role_gen":  cfg["EnableEphemeralRoleGen"],
 		"provider_health":            cfg["ProviderHealth"],
+		// AG-4: the declared navigation, or the built-in default.
+		"layout": layout,
 	}
 
 	// audit O24-3: this used to mask providers.*.api_key and nothing else, so
@@ -120,6 +124,45 @@ func (h *APIHandler) UpdateRoleHandler(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]bool{"ok": true})
 }
 
+// UpdateLayoutHandler handles /api/config/update-layout (POST).
+//
+// AG-4: the navigation is config. The body is a Layout declaration; it is
+// validated against the closed component vocabulary before it is persisted, so
+// a bad layout is rejected at write time instead of rendering an empty page.
+func (h *APIHandler) UpdateLayoutHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	body, err := io.ReadAll(io.LimitReader(r.Body, 64<<10))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	var layout config.Layout
+	if err := json.Unmarshal(body, &layout); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if err := layout.Validate(); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	layoutJSON, _ := json.Marshal(layout)
+	ops := []config.PatchOp{
+		{Op: config.OpReplace, Path: "/layout", Value: json.RawMessage(layoutJSON)},
+	}
+	if err := h.App.Registry.CommitOps(ops, "api_user", ""); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"ok": true, "pages": len(layout.Pages)})
+}
+
 // UpdateSkillHandler handles /api/config/update-skill (POST).
 func (h *APIHandler) UpdateSkillHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -182,6 +225,14 @@ func (h *APIHandler) UpdateMCPHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 // UpdateProviderHandler handles /api/config/update-provider (POST).
+// UpdateProviderHandler handles /api/config/update-provider (POST).
+//
+// Q-21: this is an upsert. A name that does not exist is created; an existing
+// name is overwritten field-by-field by whatever the caller sent, so the UI can
+// edit one field without wiping the rest. Two guards keep a GET→POST round-trip
+// from destroying a credential: an empty api_key (or the redaction sentinel)
+// means "keep the stored value", and the sentinel is refused outright on
+// create, where it could only mean the caller never had a key.
 func (h *APIHandler) UpdateProviderHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -198,12 +249,34 @@ func (h *APIHandler) UpdateProviderHandler(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	req.Name = strings.TrimSpace(req.Name)
 	if req.Name == "" || req.ProviderConfig.Provider == "" || req.ProviderConfig.Model == "" {
 		http.Error(w, "Provider name, type, and model are required", http.StatusBadRequest)
 		return
 	}
+	// The name becomes a patch path segment; anything that could rewrite the
+	// path (slashes, "~") or collide with JSON-pointer escaping is refused.
+	if !providerNameRe.MatchString(req.Name) {
+		http.Error(w, "Provider name must match [A-Za-z0-9._-]{1,64}", http.StatusBadRequest)
+		return
+	}
 
-	providerJSON, _ := json.Marshal(req.ProviderConfig)
+	h.App.Registry.Mu.RLock()
+	existing := h.App.Registry.Providers[req.Name]
+	h.App.Registry.Mu.RUnlock()
+
+	merged := req.ProviderConfig
+	created := existing == nil
+	if created {
+		if merged.APIKey == config.RedactedSecret {
+			http.Error(w, "api_key cannot be the redaction placeholder on a new provider", http.StatusBadRequest)
+			return
+		}
+	} else {
+		merged = mergeProviderConfig(*existing, req.ProviderConfig)
+	}
+
+	providerJSON, _ := json.Marshal(merged)
 	ops := []config.PatchOp{
 		{Op: config.OpAdd, Path: "/providers/" + req.Name, Value: json.RawMessage(providerJSON)},
 	}
@@ -214,7 +287,47 @@ func (h *APIHandler) UpdateProviderHandler(w http.ResponseWriter, r *http.Reques
 	}
 
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+	json.NewEncoder(w).Encode(map[string]any{"ok": true, "created": created})
+}
+
+var providerNameRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
+
+// mergeProviderConfig overlays the submitted (non-zero) fields onto the stored
+// provider. Zero values mean "not submitted" so a partial edit keeps the rest;
+// secrets never fall back to the redaction sentinel.
+func mergeProviderConfig(cur, in config.ProviderConfig) config.ProviderConfig {
+	out := cur
+	if in.Provider != "" {
+		out.Provider = in.Provider
+	}
+	if in.Model != "" {
+		out.Model = in.Model
+	}
+	if in.BaseURL != "" {
+		out.BaseURL = in.BaseURL
+	}
+	if in.APIKeyEnv != "" {
+		out.APIKeyEnv = in.APIKeyEnv
+	}
+	if in.APIKey != "" && in.APIKey != config.RedactedSecret {
+		out.APIKey = in.APIKey
+	}
+	if len(in.APIKeys) > 0 && !containsRedacted(in.APIKeys) {
+		out.APIKeys = in.APIKeys
+	}
+	if len(in.Instances) > 0 {
+		out.Instances = in.Instances
+	}
+	return out
+}
+
+func containsRedacted(keys []string) bool {
+	for _, k := range keys {
+		if k == config.RedactedSecret {
+			return true
+		}
+	}
+	return false
 }
 
 // UpdateGroupHandler handles /api/config/update-group (POST).

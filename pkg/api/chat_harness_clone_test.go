@@ -34,6 +34,7 @@ var harnessCloneExcluded = map[string]string{
 	"OnFileRead": "replaced per request for the same reason as OnTerminalTaskSeen: " +
 		"a shared value would attribute one session's reads to another",
 	"HelpProvider":      "replaced per request with a closure bound to the user's tier",
+	"SystemStatusProvider": "replaced per request with a closure bound to the user's tier",
 	"ScheduleExec":      "replaced per request with a closure bound to the user's tier",
 	"declaredArtifacts": "per-request state, set fresh at the start of Run (not by the API layer)",
 	"declaredFields":    "per-request state, set fresh at the start of Run (not by the API layer)",
@@ -53,6 +54,8 @@ var harnessCloneExcluded = map[string]string{
 	// follow-up request inherit the previous request's delegation and lock its
 	// tools before it has done anything.
 	"pd": "per-run state (arm, task id, block count), resolved and accumulated inside Run",
+	"UserTier": "per-request state, set by ProcessMessage after cloning to gate TierPublic tool filtering",
+	"WakeSource": "per-request state, set by prepareWakeHarness after cloning to label the wake turn origin",
 }
 
 var harnessCloneCarried = []string{
@@ -60,7 +63,7 @@ var harnessCloneCarried = []string{
 	"MaxTurns", "WakeReserve", "WakeReserveRatio", "MaxOutputTokens", "SessionRoot", "Sieve", "Memory", "Attachments",
 	"ReadinessGateSoft", "Segments", "DelegateStatus", "MaxContextWindow",
 	"SkillQuickPath",
-	"AudioSink", "SpeechModeEnabled", "SystemStatusProvider", "UserTier",
+	"AudioSink", "SpeechModeEnabled",
 	// Unexported — reflection cannot set a sentinel on it, so
 	// TestCloneHarnessForRequest_CarriesEveryField skips it by way of IsZero.
 	// The copy is made through SetProjectResolver(src.ProjectOf); this entry

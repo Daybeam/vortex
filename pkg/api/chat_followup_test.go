@@ -251,16 +251,26 @@ func TestFollowUpTurn_DedupesPerTask(t *testing.T) {
 
 // TestFollowUpTurn_DepthCapStopsRunawayChains pins the ceiling on chained
 // follow-ups (a follow-up can delegate again, which can complete again).
+// Regression for ENGINE_EVAL_VALIDATION_PLAN-2026-11-27.md §F2: terminal task
+// results are one-shot per task and must still be delivered after earlier
+// decision wakes have spent the chain-depth budget.
 func TestFollowUpTurn_DepthCapStopsRunawayChains(t *testing.T) {
 	h, store, provider := newFollowUpHandler(t, "answer")
 	store.GetOrCreate("s_deep")
 	h.followUpDepth.Store("s_deep", maxFollowUpDepth)
 
-	if h.startFollowUpTurn("s_deep", "task-deep", "notice") {
-		t.Fatalf("follow-up started at depth %d, cap is %d", maxFollowUpDepth, maxFollowUpDepth)
+	if got := h.startFollowUpTurnWithTrigger("s_deep", "task-deep", "wake:decision", "notice", ""); got != followUpSuppressed {
+		t.Fatalf("non-terminal follow-up at depth %d = %v, want suppressed", maxFollowUpDepth, got)
 	}
 	if provider.calls != 0 {
 		t.Errorf("provider called %d time(s) past the depth cap", provider.calls)
+	}
+	if !h.startFollowUpTurn("s_deep", "task-terminal", "finished") {
+		t.Fatal("terminal result was dropped after decision wakes exhausted the chain-depth cap")
+	}
+	h.wg.Wait()
+	if provider.calls != 1 {
+		t.Errorf("terminal provider calls = %d, want 1", provider.calls)
 	}
 }
 
