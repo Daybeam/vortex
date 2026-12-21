@@ -4,19 +4,27 @@ import (
 	"context"
 	"io"
 	"os"
+	"sync"
 	"testing"
-	"time"
 )
 
-// mockCloser tracks whether Close() was called.
+// mockCloser tracks whether Close() was called, and unblocks any waiter — the
+// way a real stdin read returns once the pipe is closed.
 type mockCloser struct {
 	closed bool
+	done   chan struct{}
+	once   sync.Once
 }
 
 func (m *mockCloser) Close() error {
 	m.closed = true
+	if m.done != nil {
+		m.once.Do(func() { close(m.done) })
+	}
 	return nil
 }
+
+func newMockCloser() *mockCloser { return &mockCloser{done: make(chan struct{})} }
 
 // TestWaitForServerOrSignal_SignalTriggersCleanup verifies that when a signal
 // is received, rootCancel is called and stdin is closed to unblock the server.
@@ -24,24 +32,22 @@ func (m *mockCloser) Close() error {
 // process immediately and all deferred cleanup is skipped.
 func TestWaitForServerOrSignal_SignalTriggersCleanup(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
-	stdin := &mockCloser{}
+	stdin := newMockCloser()
 
 	serverDone := make(chan error, 1)
 	sigCh := make(chan os.Signal, 1)
 
-	// Simulate a server that blocks until stdin is closed (like ServeStdio).
+	// Simulate a server blocked on stdin (like ServeStdio): it returns only when
+	// stdin is closed. Modelled with a channel instead of "sleep 50ms and hope
+	// the signal arrived first".
 	go func() {
-		// In real code, ServeStdio blocks on reading stdin.
-		// When stdin is closed, it returns. Simulate this with a short sleep.
-		time.Sleep(50 * time.Millisecond)
+		<-stdin.done
 		serverDone <- nil
 	}()
 
-	// Send a signal after 10ms.
-	go func() {
-		time.Sleep(10 * time.Millisecond)
-		sigCh <- os.Interrupt
-	}()
+	// The signal is already pending, so the ordering the test cares about (signal
+	// -> close stdin -> server unblocks) is the only possible one.
+	sigCh <- os.Interrupt
 
 	err := WaitForServerOrSignal(serverDone, sigCh, cancel, stdin)
 	if err != nil {

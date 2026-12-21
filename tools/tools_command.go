@@ -16,8 +16,8 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/daybeam/vortex/core"
-	"github.com/daybeam/vortex/core/redact"
 	"github.com/daybeam/vortex/core/obs"
+	"github.com/daybeam/vortex/core/redact"
 	"github.com/daybeam/vortex/core/skeleton"
 )
 
@@ -164,6 +164,16 @@ func registerCommandList(s *server.MCPServer, app *App) {
 		// Parse args: accept JSON array or CSV string
 		cmdArgs := parseRunCommandArgs(req.Params.Arguments)
 
+		// The model must never feed stdin: an interactive prompt is a human
+		// terminal takeover, not an argument. Fail closed on the usual names.
+		for _, banned := range []string{"stdin", "input", "password", "sudo_password"} {
+			if _, ok := argMap[banned]; ok {
+				return errResult(fmt.Sprintf(
+					"argument %q is not accepted: stdin cannot be supplied by the model. "+
+						"When a command prompts for input, the step is suspended and a human takes over the terminal.", banned))
+			}
+		}
+
 		// PowerShell special-case: auto-inject execution flags so expressions actually evaluate
 		lowerCmd := strings.ToLower(strings.TrimSuffix(strings.ToLower(cmdName), ".exe"))
 		isPowerShell := lowerCmd == "powershell" || lowerCmd == "pwsh"
@@ -289,10 +299,10 @@ func registerCommandList(s *server.MCPServer, app *App) {
 					result["stdout"] = string(gatedStdout)
 					result["stderr"] = string(gatedStderr)
 				}
+				annotateStdinResult(result, res)
 				if resultBytes, err := json.MarshalIndent(result, "", "  "); err == nil {
 					os.WriteFile(filepath.Join(runDir, "result.json"), resultBytes, 0644)
 				}
-
 				// Emit terminal event — Completed for ok/error, Timeout for
 				// timeout/idle_timeout statuses.
 				eventType := string(obs.EventCommandCompleted)
@@ -321,13 +331,15 @@ func registerCommandList(s *server.MCPServer, app *App) {
 					return errResult(err.Error())
 				}
 				gatedStdout, gatedStderr := redactAndGateOutput(res.Stdout, res.Stderr, cmdName)
-				return jsonOK(map[string]any{
+				scriptResp := map[string]any{
 					"status":    res.Status,
 					"stdout":    string(gatedStdout),
 					"stderr":    string(gatedStderr),
 					"exit_code": res.ExitCode,
 					"method":    "script_file",
-				})
+				}
+				annotateStdinResult(scriptResp, res)
+				return jsonOK(scriptResp)
 			}
 		}
 
@@ -349,8 +361,26 @@ func registerCommandList(s *server.MCPServer, app *App) {
 		if res.Diagnostic != nil {
 			resp["diagnostic"] = res.Diagnostic
 		}
+		annotateStdinResult(resp, res)
 		return jsonOK(resp)
 	})
+}
+
+// annotateStdinResult marks a stdin_required result as human-gated. The model
+// must not answer an interactive prompt (it would inline a password), and the
+// spawner keys its terminal-takeover suspension on status="stdin_required".
+// See docs/plan/skill-cli-credential-design.md §8 item 2.
+func annotateStdinResult(resp map[string]any, res *core.ExecutionResult) {
+	if resp == nil || res == nil || res.Status != "stdin_required" {
+		return
+	}
+	resp["stdin_prompt"] = res.StdinPrompt
+	resp["requires_human"] = true
+	resp["do_not_supply_input"] = true
+	resp["takeover"] = map[string]any{
+		"mode":   "terminal_takeover",
+		"prompt": res.StdinPrompt,
+	}
 }
 
 // registerGetCommandResult registers the orchestrator_get_command_result tool,

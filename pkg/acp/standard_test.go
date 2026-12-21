@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/daybeam/vortex/core/obs"
+	"github.com/daybeam/vortex/pkg/testwait"
 	"github.com/daybeam/vortex/schemas"
 )
 
@@ -572,9 +573,14 @@ func runStandardACP(t *testing.T, engine Engine, input string) string {
 // runStandardACPWithPipe runs ServeACP with a pipe so that session/prompt
 // can block without the scanner exiting prematurely. preInput is sent first,
 // then the sessionId is extracted and substituted into postInput (replacing
-// the literal "SESSION_ID"), then postInput is sent. After waitDelay, the
-// pipe is closed and the full output is returned.
-func runStandardACPWithPipe(t *testing.T, engine Engine, preInput, postInput string, waitDelay time.Duration) string {
+// the literal "SESSION_ID"), then postInput is sent. The pipe is closed once
+// the output settles, and the full output is returned.
+//
+// Settling is detected by watching the output buffer rather than sleeping a
+// fixed delay: the prompt finishes when the server stops writing, which may be
+// far sooner (or later) than any constant would guess. maxWait caps the whole
+// exchange so a genuinely stuck server still fails.
+func runStandardACPWithPipe(t *testing.T, engine Engine, preInput, postInput string, maxWait time.Duration) string {
 	t.Helper()
 	pr, pw := io.Pipe()
 	var stdout safeBuffer
@@ -584,24 +590,69 @@ func runStandardACPWithPipe(t *testing.T, engine Engine, preInput, postInput str
 		close(done)
 	}()
 
-	// Send preInput (initialize + session@new).
+	// Send preInput (initialize + session@new) and wait for the session/new
+	// response instead of hoping 100ms was enough.
 	pw.Write([]byte(preInput))
-	time.Sleep(100 * time.Millisecond)
-
-	// Extract sessionId from stdout.
-	msgs := parseAllLines(t, stdout.String())
-	resp := findResponseByID(t, msgs, "2")
-	result := resp["result"].(map[string]any)
-	sessionID := result["sessionId"].(string)
+	sessionID := testwait.Value(t, maxWait, func() (string, bool) {
+		return findSessionID(stdout.String())
+	}, "session/new response")
 
 	// Substitute SESSION_ID and send postInput.
 	finalInput := strings.ReplaceAll(postInput, "SESSION_ID", sessionID)
 	pw.Write([]byte(finalInput))
-	time.Sleep(waitDelay)
+	waitOutputQuiet(t, &stdout, 100*time.Millisecond, maxWait)
 
 	// Close pipe and wait for ServeACP to finish.
 	pw.Close()
 	<-done
 
 	return stdout.String()
+}
+
+// findSessionID scans the output for the id=2 (session/new) response and
+// returns its sessionId. Lines that are still being written are skipped, so it
+// is safe to call while the server is mid-write.
+func findSessionID(out string) (string, bool) {
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || !strings.Contains(line, `"sessionId"`) {
+			continue
+		}
+		var m map[string]any
+		if err := json.Unmarshal([]byte(line), &m); err != nil {
+			continue // partially written
+		}
+		result, ok := m["result"].(map[string]any)
+		if !ok {
+			continue
+		}
+		if id, ok := result["sessionId"].(string); ok && id != "" {
+			return id, true
+		}
+	}
+	return "", false
+}
+
+// waitOutputQuiet blocks until the buffer has not grown for `quiet`, or
+// `max` elapses.
+func waitOutputQuiet(t *testing.T, buf *safeBuffer, quiet, max time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(max)
+	last := len(buf.String())
+	stableSince := time.Now()
+	for {
+		time.Sleep(testwait.Interval)
+		n := len(buf.String())
+		if n != last {
+			last = n
+			stableSince = time.Now()
+			continue
+		}
+		if time.Since(stableSince) >= quiet {
+			return
+		}
+		if time.Now().After(deadline) {
+			return // settled slowly or stuck; the assertions will tell
+		}
+	}
 }
