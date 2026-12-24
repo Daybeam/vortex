@@ -183,7 +183,7 @@ func (s *DirectedEngine) foldNode(taskID, nodeID string) {
 	summaryPrompt := fmt.Sprintf("Summarize the following task execution history into a concise conclusion (max 100 words):\n\n%s", content.String())
 
 	// We use the spawner with a generic auditor role
-	res, err := s.spawner.Spawn(s.lifecycleCtx, &SpawnRequest{
+	res, err := s.spawnAux(s.lifecycleCtx, &SpawnRequest{
 		TaskID:      taskID,
 		StepID:      "fold_" + nodeID,
 		RoleID:      "auditor",

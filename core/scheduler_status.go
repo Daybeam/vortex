@@ -105,6 +105,7 @@ func (s *DirectedEngine) GetStatus(taskID string, view ...string) (map[string]an
 		s.attachDelegationWaitLocked(result, graph, now)
 		// Q5-5: same for a step_failed decision nobody has answered in a day.
 		s.attachStaleDecisionReportLocked(result, graph, now)
+		attachTurnsUsed(result, graph, v)
 		s.Mu.RUnlock()
 		return result, true
 	}
@@ -147,6 +148,7 @@ func (s *DirectedEngine) GetStatus(taskID string, view ...string) (map[string]an
 			s.Mu.RLock()
 			s.attachDelegationWaitLocked(status, &g, now)
 			s.attachStaleDecisionReportLocked(status, &g, now)
+			attachTurnsUsed(status, &g, v)
 			s.Mu.RUnlock()
 		}
 	}
@@ -490,7 +492,7 @@ func (s *DirectedEngine) FulfillStep(taskID, decisionID, outputJSON string) erro
 
 	// Phase 2: DB write outside lock — avoids blocking all status reads
 	// during the SQLite write.
-	if err := s.taskStore.Set(s.lifecycleCtx, taskID, stepID, result); err != nil {
+	if err := s.taskStore.Set(s.lifecycleCtx, taskID, stepID, remaskStepResult(result, taskID)); err != nil {
 		return fmt.Errorf("failed to save result to task store: %w", err)
 	}
 
@@ -749,6 +751,8 @@ func (s *DirectedEngine) applyApproveChoice(graph *schemas.TaskGraph, step *sche
 		step.LastError = ""
 		return
 	}
+	// Confirmation decision: re-run the step. Vortex (open core) has no
+	// confirmation gate, so this only resets step state to re-execute.
 	if _, ok := dec.Context["confirmation"].(map[string]any); ok {
 		step.Status = schemas.StepPending
 		step.RetryCount = 0

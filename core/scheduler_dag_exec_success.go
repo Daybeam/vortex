@@ -67,9 +67,10 @@ func (s *DirectedEngine) finishSuccessfulStep(ctx context.Context, graph *schema
 	s.transitionContextTree(graph, step, result)
 
 	// O47 P1 FIX: require_audit=true or VerifierModel set must trigger the
-	// gate even when ExitCriteria is empty.
-	if step.Status == schemas.StepOK &&
-		(step.ExitCriteria != "" || step.RequireAudit || step.VerifierModel != "") {
+	// gate even when ExitCriteria is empty. O66: the condition now lives in
+	// auditGateNeeded (shared with the fast path) so a new verification field
+	// cannot be added at one site and forgotten at the other.
+	if step.Status == schemas.StepOK && auditGateNeeded(step) {
 		if ok, reason, failType := s.verifyExitCriteria(ctx, graph, step, result); !ok {
 			if step.AutoRefineCount < step.MaxAutoRefine {
 				step.AutoRefineCount++

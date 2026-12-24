@@ -559,7 +559,7 @@ func (s *DirectedEngine) RequestPlanning(taskID, roleID, task string, timeoutSec
 			})
 		}
 
-		res, err := s.spawner.Spawn(ctx, &SpawnRequest{
+		res, err := s.spawnAux(ctx, &SpawnRequest{
 			TaskID:      taskID,
 			StepID:      stepID,
 			RoleID:      "task_planner",

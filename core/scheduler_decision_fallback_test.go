@@ -31,6 +31,10 @@ var _ store.IExperienceStore = (*fakeExperienceStore)(nil)
 func (f *fakeExperienceStore) RecordTaskCompletion(ctx context.Context, taskID string, records []store.StepRecord, overallConf float64, decisions []map[string]any, success bool, attributableFailure bool) error {
 	return nil
 }
+func (f *fakeExperienceStore) RecordExperienceGraph(ctx context.Context, taskID string, records []store.StepRecord) error {
+	return nil
+}
+func (f *fakeExperienceStore) ApplyTaskFailurePenalty(records []store.StepRecord) {}
 func (f *fakeExperienceStore) UpdateRouteWeight(ctx context.Context, roleID, modelID, skill, capability string, score float64, success bool) error {
 	return nil
 }

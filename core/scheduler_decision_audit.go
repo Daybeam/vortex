@@ -143,7 +143,7 @@ Categories: TIMEOUT, PERMISSION, CONFLICT, LOGIC, SCHEMA`, step.Task, step.ExitC
 func (s *DirectedEngine) runCriticAudit(ctx context.Context, graph *schemas.TaskGraph, step *schemas.Step, content string) (bool, string, schemas.VerificationFailureType) {
 	auditPrompt := buildCriticAuditPrompt(graph, step, content)
 
-	auditRes, err := s.spawner.Spawn(ctx, &SpawnRequest{
+	auditRes, err := s.spawnAux(ctx, &SpawnRequest{
 		TaskID:           graph.TaskID,
 		StepID:           step.ID + "_critic",
 		RoleID:           "auditor",
@@ -190,7 +190,7 @@ A cross-family critic model has reviewed your output and found these issues:
 Please produce a REVISED output that addresses all the critic's concerns.
 Output ONLY the revised result, no explanations.`, step.Task, currentContent, critique)
 
-	res, err := s.spawner.Spawn(ctx, &SpawnRequest{
+	res, err := s.spawnAux(ctx, &SpawnRequest{
 		TaskID:      graph.TaskID,
 		StepID:      step.ID + "_synthesize",
 		RoleID:      step.RoleID,
@@ -307,6 +307,23 @@ func validateArtifactContract(graph *schemas.TaskGraph, step *schemas.Step) (boo
 	return true, "", schemas.FailureNone
 }
 
+// auditGateNeeded reports whether a completed step carries any verification
+// intent that must run the tiered audit gate (verifyExitCriteria).
+//
+// Register O66 (2026-12-22): this predicate was previously inlined —
+// identically — at both gate call sites (scheduler_dag_exec_success.go,
+// scheduler_submit_fastpath.go) with only three fields. A checks-only step
+// (deterministic_checks set, no exit_criteria / require_audit / verifier_model)
+// never triggered the gate, so its checks were silently skipped and the step
+// passed unverified — while the planner contract (scheduler_planner.go hard
+// rule 8) promised exactly that zero-token path. The fourth field was the seam
+// between O47's trigger fix and O1's declaration-channel fix. Any new
+// verification field must be added HERE, never at the call sites.
+func auditGateNeeded(step *schemas.Step) bool {
+	return step.ExitCriteria != "" || step.RequireAudit || step.VerifierModel != "" ||
+		len(step.DeterministicChecks) > 0
+}
+
 func (s *DirectedEngine) verifyExitCriteria(ctx context.Context, graph *schemas.TaskGraph, step *schemas.Step, result *SpawnResult) (bool, string, schemas.VerificationFailureType) {
 	output := result.Output
 	content := fmt.Sprintf("%v", output.Result)
@@ -419,7 +436,7 @@ func (s *DirectedEngine) verifyExitCriteria(ctx context.Context, graph *schemas.
 
 		auditPrompt := buildSemanticAuditPrompt(graph, step, content, dynamicRules)
 
-		auditRes, err := s.spawner.Spawn(ctx, &SpawnRequest{
+		auditRes, err := s.spawnAux(ctx, &SpawnRequest{
 			TaskID:           graph.TaskID,
 			StepID:           step.ID + "_audit",
 			RoleID:           "auditor",
@@ -432,6 +449,41 @@ func (s *DirectedEngine) verifyExitCriteria(ctx context.Context, graph *schemas.
 			Hub:              NewContextHub(s.registry, graph, s.expStore),
 		})
 		if err == nil {
+			// A spawn that reports success but hands back nothing is still an
+			// audit that did not run, and the next line dereferences the result.
+			// (Found by the 2026-12-24 diff review: the delegation branch below
+			// already tested auditRes for nil, which admits the value can be nil,
+			// while the very next statement assumed it cannot.)
+			if auditRes == nil {
+				s.logger.Log("EventAutoAuditError", graph.TaskID, step.ID, map[string]any{
+					"error": "audit spawn returned no result",
+				})
+				return false, "audit spawn returned no result", schemas.FailureLogicError
+			}
+			// A delegation hand-over is not an audit verdict.
+			//
+			// In delegation mode the Spawner never calls a provider: it returns
+			// the assembled prompt with StatusDelegationRequired (see
+			// spawner_dospawn_delegation.go). Flattening that envelope with %v
+			// and running the PASS/FAIL classifier over it produced two wrong
+			// consequences at once: the verdict depended on words inside a
+			// system prompt (a prompt mentioning "timeout" became a
+			// FailureTimeout), and the "reason" written to step.LastError was
+			// the entire compiled prompt. guardStepOutput already refuses to
+			// judge a hand-over (O16/O21); this is the same rule at the audit
+			// seam. The DAG path cannot normally reach here -- handleOutput
+			// blocks the step before this gate runs -- so this guards direct
+			// callers and any future reordering, and it keeps the failure
+			// reason bounded either way.
+			if auditRes.Output.Status == schemas.StatusDelegationRequired {
+				s.logger.Log("EventAutoAuditError", graph.TaskID, step.ID, map[string]any{
+					"error": "audit spawn returned a delegation hand-over",
+				})
+				return false,
+					"audit could not run in-process: the spawner returned a delegation hand-over " +
+						"(enable a provider or clear require_audit for delegation mode)",
+					schemas.FailureLogicError
+			}
 			auditText := semanticAuditOutputText(auditRes.Output.Result)
 			upperText := strings.ToUpper(strings.TrimSpace(auditText))
 			// Strict PASS match: must be exactly "PASS" or start with "PASS "
@@ -520,7 +572,7 @@ func (s *DirectedEngine) generateDynamicRubrics(ctx context.Context, graph *sche
 
 	// Use the spawner to execute a zero-shot generation call. We use the
 	// VerifierModel specified for the step.
-	resp, err := s.spawner.Spawn(ctx, &SpawnRequest{
+	resp, err := s.spawnAux(ctx, &SpawnRequest{
 		TaskID:           graph.TaskID,
 		StepID:           "rubric_" + step.ID,
 		RoleID:           "auditor",

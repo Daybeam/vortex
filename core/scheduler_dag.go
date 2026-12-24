@@ -227,6 +227,12 @@ func (s *DirectedEngine) run(ctx context.Context, taskID string) {
 				// audit C-10: wait for in-flight goroutines with grace period before
 				// returning, so previously launched steps can bail out cleanly.
 				wd := make(chan struct{})
+				// Wait-watcher, not a worker: it exits the instant wg reaches
+				// zero, and wg reaches zero because every step goroutine below
+				// carries `defer wg.Done()` and receives ctx. Same shape, and
+				// same residual risk (a hung provider strands both), as
+				// waitStepDrain in scheduler.go -- that is a provider-level
+				// concern, deliberately not papered over here.
 				go func() { wg.Wait(); close(wd) }()
 				// audit P-8-sibling: use NewTimer+Stop to avoid time.After timer leak.
 				drainTimer := time.NewTimer(5 * time.Second)
@@ -252,6 +258,8 @@ func (s *DirectedEngine) run(ctx context.Context, taskID string) {
 
 		// Use a channel to wait for WaitGroup in a non-blocking way
 		waitDone := make(chan struct{})
+		// Same wait-watcher shape as above: exits when wg drains, drains because
+		// each step goroutine defers wg.Done() and is bound to ctx.
 		go func() {
 			wg.Wait()
 			close(waitDone)
@@ -278,6 +286,38 @@ func (s *DirectedEngine) run(ctx context.Context, taskID string) {
 	}
 }
 
+// ─── Step Lookup (lazy reverse index) ─────────────────────────────────────
+
+// findStepLocked looks up a step by stepID across all running graphs.
+// It uses s.stepIndex (sync.Map) for O(1) lookup on cache hits; on miss,
+// it falls back to O(N×M) scan and caches the result for future calls.
+// Stale entries (graph evicted or step removed) are detected and cleaned.
+// MUST be called with s.Mu held (Lock or RLock).
+func (s *DirectedEngine) findStepLocked(stepID string) (*schemas.TaskGraph, *schemas.Step) {
+	// Fast path: check stepIndex.
+	if taskIDAny, ok := s.stepIndex.Load(stepID); ok {
+		taskID := taskIDAny.(string)
+		if graph, ok := s.graphs[taskID]; ok && graph.Status == schemas.GraphRunning {
+			if step, ok := graph.Steps[stepID]; ok {
+				return graph, step
+			}
+		}
+		// Stale entry — graph evicted or step removed. Clean up.
+		s.stepIndex.Delete(stepID)
+	}
+	// Slow path: O(N×M) scan.
+	for _, g := range s.graphs {
+		if g.Status != schemas.GraphRunning {
+			continue
+		}
+		if step, ok := g.Steps[stepID]; ok {
+			s.stepIndex.Store(stepID, g.TaskID)
+			return g, step
+		}
+	}
+	return nil, nil
+}
+
 // ─── Agent Pool Methods ───────────────────────────────────────────────────
 
 func (s *DirectedEngine) GetAllReadySteps() []ReadyStepPair {
@@ -290,7 +330,13 @@ func (s *DirectedEngine) GetAllReadySteps() []ReadyStepPair {
 // interface but has no external callers. It remains for potential
 // distributed task scheduling where multiple Orchestrator instances
 // coordinate step ownership.
+//
+// Audit 2026-12-02: two-phase claim — taskStore.Claim() may involve I/O
+// (SQLite), so it is executed outside the engine lock to avoid blocking
+// all other engine operations. The step status is re-checked under lock
+// after Claim returns, to handle concurrent state transitions.
 func (s *DirectedEngine) ClaimStep(taskID, stepID string) bool {
+	// Phase 1: under lock — find step, verify Pending, capture taskID.
 	s.Mu.Lock()
 	graph := s.graphs[taskID]
 	if graph == nil || graph.Status != schemas.GraphRunning {
@@ -304,6 +350,7 @@ func (s *DirectedEngine) ClaimStep(taskID, stepID string) bool {
 	}
 	s.Mu.Unlock()
 
+	// Phase 2: outside lock — distributed Claim (may involve I/O).
 	ok, err := s.taskStore.Claim(s.lifecycleCtx, taskID, stepID)
 	if err != nil {
 		log.Printf("WARN: ClaimStep: distributed lock error for step %s in task %s: %v", stepID, taskID, err)
@@ -313,6 +360,7 @@ func (s *DirectedEngine) ClaimStep(taskID, stepID string) bool {
 		return false
 	}
 
+	// Phase 3: under lock — re-check status and mark Running.
 	s.Mu.Lock()
 	defer s.Mu.Unlock()
 	graph = s.graphs[taskID]
@@ -321,6 +369,8 @@ func (s *DirectedEngine) ClaimStep(taskID, stepID string) bool {
 	}
 	step = graph.Steps[stepID]
 	if step == nil || step.Status != schemas.StepPending {
+		// Another path transitioned this step; the distributed claim is
+		// stale but harmless — ClearTask will clean it up.
 		return false
 	}
 	step.Status = schemas.StepRunning
@@ -353,20 +403,18 @@ func (s *DirectedEngine) HandleSwarmOutput(taskID, stepID string, output *schema
 	s.handleOutput(graph, step, res)
 }
 
+// ClaimTask atomically claims a step for a swarm worker. It uses a two-phase
+// claim: the step is found and verified Pending under lock, the distributed
+// Claim (which may involve I/O) runs outside the lock, then the step status
+// is re-checked and set to Running under lock.
+//
+// Audit 2026-12-02: previously taskStore.Claim() was called while holding
+// s.Mu.Lock(), blocking all engine operations during I/O. The error from
+// Claim was also silently discarded, masking system faults as "already claimed".
 func (s *DirectedEngine) ClaimTask(stepID string) bool {
+	// Phase 1: under lock — find the step across all running graphs.
 	s.Mu.Lock()
-	var targetGraph *schemas.TaskGraph
-	var step *schemas.Step
-	for _, g := range s.graphs {
-		if g.Status != schemas.GraphRunning {
-			continue
-		}
-		if st, ok := g.Steps[stepID]; ok {
-			targetGraph = g
-			step = st
-			break
-		}
-	}
+	targetGraph, step := s.findStepLocked(stepID)
 	if targetGraph == nil || step == nil {
 		s.Mu.Unlock()
 		return false
@@ -378,6 +426,7 @@ func (s *DirectedEngine) ClaimTask(stepID string) bool {
 	taskID := targetGraph.TaskID
 	s.Mu.Unlock()
 
+	// Phase 2: outside lock — distributed Claim (may involve I/O).
 	ok, err := s.taskStore.Claim(s.lifecycleCtx, taskID, stepID)
 	if err != nil {
 		log.Printf("WARN: ClaimTask: distributed lock error for step %s in task %s: %v", stepID, taskID, err)
@@ -387,24 +436,16 @@ func (s *DirectedEngine) ClaimTask(stepID string) bool {
 		return false
 	}
 
+	// Phase 3: under lock — re-check and mark Running.
 	s.Mu.Lock()
 	defer s.Mu.Unlock()
-	targetGraph = nil
-	step = nil
-	for _, g := range s.graphs {
-		if g.Status != schemas.GraphRunning {
-			continue
-		}
-		if st, ok := g.Steps[stepID]; ok {
-			targetGraph = g
-			step = st
-			break
-		}
-	}
+	targetGraph, step = s.findStepLocked(stepID)
 	if targetGraph == nil || step == nil {
 		return false
 	}
 	if step.Status != schemas.StepPending {
+		// Another path (e.g. executeStep) already transitioned this step.
+		// The distributed claim is stale but harmless — ClearTask cleans it up.
 		return false
 	}
 	step.Status = schemas.StepRunning
@@ -415,14 +456,9 @@ func (s *DirectedEngine) ReleaseTask(stepID string) {
 	s.Mu.Lock()
 	defer s.Mu.Unlock()
 
-	for _, g := range s.graphs {
-		if g.Status != schemas.GraphRunning {
-			continue
-		}
-		if step, ok := g.Steps[stepID]; ok && step.Status == schemas.StepRunning {
-			step.Status = schemas.StepPending
-			return
-		}
+	_, step := s.findStepLocked(stepID)
+	if step != nil && step.Status == schemas.StepRunning {
+		step.Status = schemas.StepPending
 	}
 }
 
@@ -431,15 +467,7 @@ func (s *DirectedEngine) ExecuteTask(ctx context.Context, stepID string) (*schem
 	// Previously, step was dereferenced after RUnlock without ok check,
 	// risking nil dereference and concurrent map access.
 	s.Mu.RLock()
-	var targetGraph *schemas.TaskGraph
-	var step *schemas.Step
-	for _, g := range s.graphs {
-		if st, ok := g.Steps[stepID]; ok {
-			targetGraph = g
-			step = st
-			break
-		}
-	}
+	targetGraph, step := s.findStepLocked(stepID)
 	s.Mu.RUnlock()
 
 	if targetGraph == nil || step == nil {

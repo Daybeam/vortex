@@ -65,6 +65,14 @@ type DirectedEngine struct {
 	// in the registry after Clear has already deleted it.
 	stepWGs map[string]*sync.WaitGroup
 
+	// stepIndex is a lazy reverse index: stepID → taskID. It provides O(1)
+	// lookup for ClaimTask/ClaimStep/ReleaseTask/ExecuteTask, falling back
+	// to O(N×M) scan on cache miss and caching the result. Entries are
+	// invalidated when a graph is removed (Clear/eviction). Stale entries
+	// (graph evicted between index and lookup) are detected and cleaned
+	// during lookup. Audit 2026-12-02: replaces O(N×M) loop in ClaimTask.
+	stepIndex sync.Map
+
 	// H-5 (2026-10-04): Debounce map for persistGraph — taskID → last persist
 	// time. Skips redundant persists within 200ms, eliminating the 3-4× per
 	// step lifecycle marshal overhead. sync.Map for lock-free access.
@@ -79,6 +87,12 @@ type DirectedEngine struct {
 	// tokens and still fires external MCP calls).
 	fenceCancels sync.Map // taskID → context.CancelFunc
 	fenceBroken  sync.Map // taskID → struct{}: sticky refuse, cleared only by a fresh claim
+
+	// instanceID / leaseNonce: task-lease ownership identity (see
+	// scheduler_lease.go). instanceID is stable across restarts; leaseNonce
+	// distinguishes two processes sharing one instance id.
+	instanceID string // stable across restarts: <dataDir>/instance-id
+	leaseNonce string // per process: distinguishes two processes sharing one instance id
 
 	spawner        *Spawner
 	jit            *jit.JITManager

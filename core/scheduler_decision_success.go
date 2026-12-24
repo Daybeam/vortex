@@ -17,6 +17,9 @@ import (
 // Extracted from handleOutput per GOD_CLASS_REFLECTION_EXECUTION_PLAN.md Step 3.
 
 func (s *DirectedEngine) recordSpawnUsage(taskID string, step *schemas.Step, result *SpawnResult) {
+	// Request accounting is independent of cost accounting: a result with no
+	// Usage (error path, or a provider that reports none) still spent requests.
+	s.noteSpawnTurns(step, result)
 	if result == nil || result.usageRecorded || result.Output.Usage == nil || s.costTracker == nil {
 		return
 	}
