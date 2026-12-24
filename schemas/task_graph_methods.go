@@ -3,6 +3,8 @@ package schemas
 import (
 	"fmt"
 	"math"
+	"reflect"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -163,6 +165,42 @@ func (g *TaskGraph) UpdateDecisionOutcome(id, outcome string) bool {
 // (P-2.1 Step 2)
 func (g *TaskGraph) LockDecisionHistory()   { g.decisionMu.RLock() }
 func (g *TaskGraph) UnlockDecisionHistory() { g.decisionMu.RUnlock() }
+
+// The lock types CloneForPersistence skips.
+var (
+	plainMutexType = reflect.TypeOf(sync.Mutex{})
+	rwMutexType    = reflect.TypeOf(sync.RWMutex{})
+)
+
+// CloneForPersistence returns a shallow copy of the graph with its internal
+// mutexes left zeroed, for callers that need to serialise a MODIFIED view of the
+// graph without touching the live one (core's persistence-boundary redaction).
+//
+// Reflected field by field rather than `dst := *g` for two reasons: a struct
+// assignment copies the locks (go vet copylocks, and a zero copy of a lock in use
+// is a landmine even if today it is only marshalled), and a hand-written field list
+// would silently start dropping any field added later — a missing field in the
+// manifest is a recovery bug, not a cosmetic one.
+//
+// Shallow on purpose: maps and slices are shared. The caller replaces only the
+// fields it means to rewrite, and everything else stays byte-identical to the
+// original, which is what keeps the manifest's shape unchanged.
+func (g *TaskGraph) CloneForPersistence() *TaskGraph {
+	if g == nil {
+		return nil
+	}
+	dst := new(TaskGraph)
+	dv := reflect.ValueOf(dst).Elem()
+	sv := reflect.ValueOf(g).Elem()
+	for i := 0; i < sv.NumField(); i++ {
+		ft := sv.Type().Field(i).Type
+		if ft == plainMutexType || ft == rwMutexType {
+			continue
+		}
+		dv.Field(i).Set(sv.Field(i))
+	}
+	return dst
+}
 
 // ComputeConfidence returns geometric mean of confidence across completed steps.
 func (g *TaskGraph) ComputeConfidence() float64 {
