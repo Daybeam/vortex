@@ -36,7 +36,7 @@ func NewSanitizingProvider(inner interfaces.Provider, sanitizer *SanitizerProxy)
 func (p *SanitizingProvider) Complete(ctx context.Context, req schemas.CompleteRequest) (*schemas.ProviderResponse, error) {
 	taskID := taskIDFromContext(ctx)
 	if taskID != "" && p.sanitizer != nil {
-		p.maskRequest(&req, taskID)
+		p.maskRequest(ctx, &req, taskID)
 	}
 	resp, err := p.inner.Complete(ctx, req)
 	if err != nil {
@@ -51,7 +51,7 @@ func (p *SanitizingProvider) Complete(ctx context.Context, req schemas.CompleteR
 func (p *SanitizingProvider) StreamComplete(ctx context.Context, req schemas.CompleteRequest, onChunk func(text string) error) (*schemas.ProviderResponse, error) {
 	taskID := taskIDFromContext(ctx)
 	if taskID != "" && p.sanitizer != nil {
-		p.maskRequest(&req, taskID)
+		p.maskRequest(ctx, &req, taskID)
 	}
 
 	wrappedOnChunk := onChunk
@@ -85,7 +85,7 @@ func (p *SanitizingProvider) Embed(ctx context.Context, text string) ([]float32,
 	// sent unmasked secrets to the embedding provider.
 	taskID := taskIDFromContext(ctx)
 	if taskID != "" && p.sanitizer != nil {
-		text = p.sanitizer.Mask(text, taskID)
+		text = p.sanitizer.MaskContext(ctx, text, taskID)
 	}
 	return p.inner.Embed(ctx, text)
 }
@@ -110,20 +110,20 @@ func (p *SanitizingProvider) unmaskResponse(resp *schemas.ProviderResponse, task
 // Ensures no secret reaches the provider via any surface.
 // C6.2: deep-copies slices and maps before masking to avoid mutating
 // the caller's data (spawner's userBlocks accumulate across turns).
-func (p *SanitizingProvider) maskRequest(req *schemas.CompleteRequest, taskID string) {
-	req.System = p.sanitizer.Mask(req.System, taskID)
-	req.User = p.sanitizer.Mask(req.User, taskID)
-	req.SystemBlocks = p.maskBlocks(req.SystemBlocks, taskID)
-	req.UserBlocks = p.maskBlocks(req.UserBlocks, taskID)
-	req.ProtectedSystemBlocks = p.maskBlocks(req.ProtectedSystemBlocks, taskID)
-	req.ProtectedUserBlocks = p.maskBlocks(req.ProtectedUserBlocks, taskID)
-	req.VolatileSystemBlocks = p.maskBlocks(req.VolatileSystemBlocks, taskID)
-	req.VolatileUserBlocks = p.maskBlocks(req.VolatileUserBlocks, taskID)
+func (p *SanitizingProvider) maskRequest(ctx context.Context, req *schemas.CompleteRequest, taskID string) {
+	req.System = p.sanitizer.MaskContext(ctx, req.System, taskID)
+	req.User = p.sanitizer.MaskContext(ctx, req.User, taskID)
+	req.SystemBlocks = p.maskBlocks(ctx, req.SystemBlocks, taskID)
+	req.UserBlocks = p.maskBlocks(ctx, req.UserBlocks, taskID)
+	req.ProtectedSystemBlocks = p.maskBlocks(ctx, req.ProtectedSystemBlocks, taskID)
+	req.ProtectedUserBlocks = p.maskBlocks(ctx, req.ProtectedUserBlocks, taskID)
+	req.VolatileSystemBlocks = p.maskBlocks(ctx, req.VolatileSystemBlocks, taskID)
+	req.VolatileUserBlocks = p.maskBlocks(ctx, req.VolatileUserBlocks, taskID)
 	if req.Constraints != nil {
 		cp := make(map[string]any, len(req.Constraints))
 		for k, v := range req.Constraints {
 			if s, ok := v.(string); ok {
-				cp[k] = p.sanitizer.Mask(s, taskID)
+				cp[k] = p.sanitizer.MaskContext(ctx, s, taskID)
 			} else {
 				cp[k] = v
 			}
@@ -134,14 +134,14 @@ func (p *SanitizingProvider) maskRequest(req *schemas.CompleteRequest, taskID st
 
 // maskBlocks returns a new slice with masked text. C6.2: deep-copies the
 // slice to avoid mutating the caller's backing array.
-func (p *SanitizingProvider) maskBlocks(blocks []schemas.ContentBlock, taskID string) []schemas.ContentBlock {
+func (p *SanitizingProvider) maskBlocks(ctx context.Context, blocks []schemas.ContentBlock, taskID string) []schemas.ContentBlock {
 	if len(blocks) == 0 {
 		return blocks
 	}
 	cp := make([]schemas.ContentBlock, len(blocks))
 	copy(cp, blocks)
 	for i := range cp {
-		cp[i].Text = p.sanitizer.Mask(cp[i].Text, taskID)
+		cp[i].Text = p.sanitizer.MaskContext(ctx, cp[i].Text, taskID)
 	}
 	return cp
 }

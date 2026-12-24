@@ -7,23 +7,28 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+
+	"github.com/daybeam/vortex/pkg/redactpatterns"
 )
 
+// The credential shapes now live in pkg/redactpatterns so this file and
+// pkg/gateway/sanitizer.go cannot drift apart again (S5, 2026-12-22). This file
+// keeps only the *stateless* replacement policy, which is what tool results get.
 type egressPattern struct {
-	name        string
-	pattern     *regexp.Regexp
-	replacement string
+	name    string
+	pattern *regexp.Regexp
+	replace string
 }
 
-var defaultEgressPatterns = []egressPattern{
-	{"openai_key", regexp.MustCompile(`sk-[a-zA-Z0-9]{20,}`), "sk-[REDACTED]"},
-	{"aws_key", regexp.MustCompile(`AKIA[0-9A-Z]{16}`), "AKIA[REDACTED]"},
-	{"private_key", regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----`), "[PRIVATE KEY REDACTED]"},
-	{"bearer_token", regexp.MustCompile(`Bearer\s+[A-Za-z0-9._\-]{20,}`), "Bearer [REDACTED]"},
-	{"jwt", regexp.MustCompile(`eyJ[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}`), "[JWT REDACTED]"},
-	{"email", regexp.MustCompile(`[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}`), "[EMAIL REDACTED]"},
-	{"phone_cn", regexp.MustCompile(`1[3-9]\d{9}`), "[PHONE REDACTED]"},
-	{"secret_kv", regexp.MustCompile(`(?i)(api_key|apikey|password|secret|token|credential)["']?\s*[:=]\s*["']?([a-zA-Z0-9_\-\.]{8,})["']?`), "[SECRET REDACTED]"},
+var defaultEgressPatterns = buildEgressPatterns()
+
+func buildEgressPatterns() []egressPattern {
+	shared := redactpatterns.All()
+	out := make([]egressPattern, 0, len(shared))
+	for _, p := range shared {
+		out = append(out, egressPattern{name: p.Name, pattern: p.Re, replace: p.Marker})
+	}
+	return out
 }
 
 var egressRedactionDisabled atomic.Bool
@@ -50,21 +55,34 @@ func RedactEgress(text string) string {
 		return text
 	}
 	for _, p := range defaultEgressPatterns {
-		text = p.pattern.ReplaceAllString(text, p.replacement)
+		text = p.pattern.ReplaceAllString(text, p.replace)
 	}
 	return text
 }
 
+// RedactEgressWithOwner scrubs other tenants' identifiers out of a tool result.
+//
+// Fixed 2026-12-22 (S5): this used to be
+//
+//	text = strings.ReplaceAll(text, m[1], "[OTHER_TENANT:REDACTED]")
+//
+// which replaces every occurrence of the tenant id ANYWHERE in the text. A tenant
+// called "dev" or "acme" therefore mangled ordinary prose — "development" became
+// "[OTHER_TENANT:REDACTED]elopment" — corrupting the tool result the model needs
+// to read. The replacement now happens inside the matched span only.
 func RedactEgressWithOwner(text string, currentOwner string) string {
 	text = RedactEgress(text)
 	if currentOwner == "" {
 		return text
 	}
 	pat := crossTenantPattern()
-	for _, m := range pat.FindAllStringSubmatch(text, -1) {
-		if len(m) > 1 && m[1] != currentOwner && m[1] != "" {
-			text = strings.ReplaceAll(text, m[1], "[OTHER_TENANT:REDACTED]")
+	return pat.ReplaceAllStringFunc(text, func(match string) string {
+		m := pat.FindStringSubmatch(match)
+		if len(m) < 2 || m[1] == "" || m[1] == currentOwner {
+			return match
 		}
-	}
-	return text
+		// Replace within the matched span, first occurrence only: m[1] is the id
+		// as it appeared after the keyword, so it is unique inside the span.
+		return strings.Replace(match, m[1], "[OTHER_TENANT:REDACTED]", 1)
+	})
 }
