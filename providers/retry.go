@@ -3,6 +3,7 @@ package providers
 import (
 	"context"
 	"errors"
+	"io"
 	"math/rand"
 	"strings"
 	"time"
@@ -104,6 +105,20 @@ func (rp *RetryingProvider) reportError(err error) {
 	}
 }
 
+// maxRetryAfterSeconds caps how long a downstream can make us wait through the
+// Retry-After header. audit U4 (2026-12-22): the value was trusted verbatim, so
+// one "Retry-After: 86400" — honest gateway bug or hostile relay — parked the
+// call for a day. Two minutes is comfortably above any real gateway's ask and
+// still leaves the retry budget meaningful.
+const maxRetryAfterSeconds = 120
+
+func clampRetryAfter(seconds int) int {
+	if seconds > maxRetryAfterSeconds {
+		return maxRetryAfterSeconds
+	}
+	return seconds
+}
+
 func (rp *RetryingProvider) wait(ctx context.Context, attempt int, err error) error {
 	if attempt == 0 {
 		return nil
@@ -112,7 +127,7 @@ func (rp *RetryingProvider) wait(ctx context.Context, attempt int, err error) er
 	var wait time.Duration
 	var rlErr *RateLimitError
 	if errors.As(err, &rlErr) && rlErr.RetryAfter > 0 {
-		wait = time.Duration(rlErr.RetryAfter) * time.Second
+		wait = time.Duration(clampRetryAfter(rlErr.RetryAfter)) * time.Second
 	} else {
 		// Exponential backoff: 1s, 2s, 4s...
 		wait = time.Duration(1<<uint(attempt-1)) * time.Second
@@ -155,6 +170,25 @@ func isRetryable(err error) bool {
 	// Timeouts are retryable
 	if errors.Is(err, context.DeadlineExceeded) || strings.Contains(strings.ToLower(err.Error()), "timeout") {
 		return true
+	}
+	// Transport-level failures a flaky relay produces. Deliberately narrow and
+	// string-matched: a bare io.EOF from a *body* read means the response had
+	// already started, and retrying that would pay twice for one answer — only the
+	// wrapped url.Error forms below are safe to retry. audit U4 (2026-12-22).
+	if errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	for _, marker := range []string{
+		"connection reset by peer",
+		"connection was forcibly closed",
+		"unexpected eof",
+		"server closed idle connection",
+		"http2: server sent goaway",
+	} {
+		if strings.Contains(msg, marker) {
+			return true
+		}
 	}
 	return false
 }

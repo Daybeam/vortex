@@ -28,6 +28,18 @@ func getOpenAIEndpoint(baseURL, suffix string) string {
 		baseURL = "https://api.openai.com"
 	}
 	baseURL = strings.TrimRight(baseURL, "/")
+	// A BaseURL that already names a chat/embedding path is the endpoint itself.
+	//
+	// Found 2026-12-23 by pointing this provider at a real model: xfyun MaaS
+	// serves /v2/chat/completions, and the old code produced
+	// "<base>/v1/chat/completions" from every base URL it was given — so that
+	// endpoint was unreachable by configuration at all, and the eval kit had to
+	// interpose a path-rewriting relay to use it. Nothing here could say so; the
+	// request simply 404'd.
+	if strings.HasSuffix(baseURL, "/chat/completions") || strings.HasSuffix(baseURL, "/completions") ||
+		strings.HasSuffix(baseURL, "/embeddings") {
+		return baseURL
+	}
 	if strings.HasSuffix(baseURL, "/v1") {
 		baseURL = strings.TrimSuffix(baseURL, "/v1")
 	}
@@ -253,12 +265,10 @@ func (p *OpenAIProvider) StreamComplete(ctx context.Context, req CompleteRequest
 		return nil, &ProviderError{Msg: fmt.Sprintf("HTTP %d: %s", httpResp.StatusCode, b)}
 	}
 
-	var fullText strings.Builder
-	toolCallMap := make(map[int]*streamingToolCall)
-	var streamPromptTokens, streamCompletionTokens, streamCachedTokens int
-	// finish_reason is only sent on the frame that closes the message. Last
-	// non-empty value wins: some gateways emit "" on intermediate frames.
-	var streamFinishReason string
+	// Frame accumulation lives in openai_stream_frame.go — the wire schema, the
+	// embedded-error check and the tool-call merge are identical for every
+	// OpenAI-compatible gateway.
+	acc := newOpenAIStreamAcc()
 
 	// M-8: Use scanner.Bytes() instead of scanner.Text() to avoid a
 	// string allocation + []byte(string) copy per SSE chunk. Bytes()
@@ -283,111 +293,25 @@ func (p *OpenAIProvider) StreamComplete(ctx context.Context, req CompleteRequest
 			break
 		}
 
-		var chunk struct {
-			Choices []struct {
-				Delta struct {
-					Content          string `json:"content"`
-					ReasoningContent string `json:"reasoning_content"`
-					ToolCalls        []struct {
-						Index    int    `json:"index"`
-						ID       string `json:"id"`
-						Type     string `json:"type"`
-						Function struct {
-							Name      string `json:"name"`
-							Arguments string `json:"arguments"`
-						} `json:"function"`
-					} `json:"tool_calls"`
-				} `json:"delta"`
-				FinishReason string `json:"finish_reason"`
-			} `json:"choices"`
-			Usage struct {
-				PromptTokens        int `json:"prompt_tokens"`
-				CompletionTokens    int `json:"completion_tokens"`
-				PromptTokensDetails struct {
-					CachedTokens int `json:"cached_tokens"`
-				} `json:"prompt_tokens_details"`
-			} `json:"usage"`
-		}
+		var chunk openaiStreamChunk
 		if err := json.Unmarshal(payload, &chunk); err != nil {
 			continue
 		}
-		// Extract usage before the choices early-continue: the final
-		// streaming frame (with stream_options.include_usage=true) has
-		// usage but empty choices — without this check it would be skipped.
-		if chunk.Usage.PromptTokens > 0 || chunk.Usage.CompletionTokens > 0 {
-			streamPromptTokens = chunk.Usage.PromptTokens
-			streamCompletionTokens = chunk.Usage.CompletionTokens
-			streamCachedTokens = chunk.Usage.PromptTokensDetails.CachedTokens
-		}
-		if len(chunk.Choices) == 0 {
-			continue
-		}
-
-		if fr := chunk.Choices[0].FinishReason; fr != "" {
-			streamFinishReason = fr
-		}
-		delta := chunk.Choices[0].Delta
-		if delta.Content != "" {
-			fullText.WriteString(delta.Content)
-			if onChunk != nil {
-				if err := onChunk(delta.Content); err != nil {
-					return nil, err
-				}
-			}
-		}
-		// Pipe reasoning_content (chain-of-thought from thinking models like
-		// DeepSeek/Qwen3) to onChunk wrapped in imd/} tags so the ChatHarness
-		// can separate it from content and emit "thinking" events. This enables
-		// Telegram/web clients to display reasoning collapsibly. Not written to
-		// fullText — it's not the actual response content, just internal reasoning.
-		if delta.ReasoningContent != "" {
-			if onChunk != nil {
-				if err := onChunk("imd" + delta.ReasoningContent + "}"); err != nil {
-					return nil, err
-				}
-			}
-		}
-		for _, tc := range delta.ToolCalls {
-			entry := toolCallMap[tc.Index]
-			if entry == nil {
-				entry = &streamingToolCall{}
-				toolCallMap[tc.Index] = entry
-			}
-			if tc.ID != "" {
-				entry.callID = tc.ID
-			}
-			if tc.Function.Name != "" {
-				entry.name = tc.Function.Name
-			}
-			entry.argsBuf.WriteString(tc.Function.Arguments)
+		if err := acc.apply(&chunk, onChunk); err != nil {
+			// The text collected so far travels with the error: a failed stream
+			// must not look like a short, complete answer.
+			return &ProviderResponse{Text: acc.text.String()}, err
 		}
 	}
 	if err := scanner.Err(); err != nil {
 		// audit H6: return both partial text and error so callers can detect
 		// truncation instead of silently treating partial output as complete.
-		return &ProviderResponse{Text: fullText.String()}, &ProviderError{Msg: "stream read error (partial result): " + err.Error()}
+		return &ProviderResponse{Text: acc.text.String()}, &ProviderError{Msg: "stream read error (partial result): " + err.Error()}
 	}
 
-	var toolCalls []ToolCall
-	for i := 0; i < len(toolCallMap); i++ {
-		entry := toolCallMap[i]
-		if entry == nil || entry.name == "" {
-			continue
-		}
-		var args map[string]any
-		if entry.argsBuf.Len() > 0 {
-			if err := json.Unmarshal([]byte(entry.argsBuf.String()), &args); err != nil {
-				log.Printf("WARN: openai_provider: malformed tool call args for %s: %v", entry.name, err)
-			}
-		}
-		toolCalls = append(toolCalls, ToolCall{
-			CallID:    entry.callID,
-			Name:      entry.name,
-			Arguments: args,
-		})
-	}
+	toolCalls := acc.finalizeToolCalls()
 
-	text := fullText.String()
+	text := acc.text.String()
 	if text == "" && len(toolCalls) == 0 {
 		log.Printf("WARN: openai_provider: streaming returned empty response, falling back to non-streaming Complete")
 		return p.Complete(ctx, req)
@@ -396,10 +320,10 @@ func (p *OpenAIProvider) StreamComplete(ctx context.Context, req CompleteRequest
 	return &ProviderResponse{
 		Text:             text,
 		ToolCalls:        toolCalls,
-		StopReason:       streamFinishReason,
-		PromptTokens:     streamPromptTokens,
-		CompletionTokens: streamCompletionTokens,
-		CacheReadTokens:  streamCachedTokens,
+		StopReason:       acc.finishReason,
+		PromptTokens:     acc.promptTokens,
+		CompletionTokens: acc.completion,
+		CacheReadTokens:  acc.cached,
 	}, nil
 }
 
@@ -496,6 +420,13 @@ func (p *OpenAIProvider) Complete(ctx context.Context, req CompleteRequest) (*Pr
 	}
 
 	var resp struct {
+		// Same embedded-error possibility as the stream: HTTP 200 with the
+		// failure inside the body. Handled below so the message survives
+		// instead of collapsing into "no choices in response".
+		Error *struct {
+			Message string `json:"message"`
+			Type    string `json:"type"`
+		} `json:"error"`
 		Choices []struct {
 			FinishReason string `json:"finish_reason"`
 			Message      struct {
@@ -521,6 +452,9 @@ func (p *OpenAIProvider) Complete(ctx context.Context, req CompleteRequest) (*Pr
 	if err := json.Unmarshal(respBody, &resp); err != nil {
 		return nil, &ProviderError{Msg: "failed to parse response: " + err.Error()}
 	}
+	if resp.Error != nil {
+		return nil, &ProviderError{Msg: "gateway error: " + streamErrorText(resp.Error.Message, resp.Error.Type)}
+	}
 	if len(resp.Choices) == 0 {
 		return nil, &ProviderError{Msg: "no choices in response"}
 	}
@@ -532,6 +466,13 @@ func (p *OpenAIProvider) Complete(ctx context.Context, req CompleteRequest) (*Pr
 			var args map[string]any
 			if err := json.Unmarshal([]byte(tc.Function.Arguments), &args); err != nil {
 				log.Printf("[openai] unmarshal tool call args: %v", err)
+				toolCalls = append(toolCalls, ToolCall{
+					CallID:          tc.ID,
+					Name:            tc.Function.Name,
+					ArgumentsRaw:    tc.Function.Arguments,
+					ArgumentsBroken: true,
+				})
+				continue
 			}
 			toolCalls = append(toolCalls, ToolCall{
 				CallID:    tc.ID,
