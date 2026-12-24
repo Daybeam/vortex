@@ -1,6 +1,10 @@
 package config
 
-import "github.com/daybeam/vortex/schemas"
+import (
+	"encoding/json"
+
+	"github.com/daybeam/vortex/schemas"
+)
 
 type NotificationRoute struct {
 	Name       string   `json:"name"`
@@ -96,6 +100,7 @@ type Config struct {
 	VisionCompression VisionCompressionConfig `json:"vision_compression,omitempty"`
 	VisionFallback   VisionFallbackConfig     `json:"vision_fallback,omitempty"`
 	GroupBehavior    map[string]map[string]GroupBehaviorConfig `json:"group_behavior,omitempty"`
+	Channels         map[string]json.RawMessage `json:"channels,omitempty"`
 }
 
 type ACPConfig struct {

@@ -730,13 +730,24 @@ type SystemSettings struct {
 	// See schemas.SetRiskTierKeywords.
 	CriticalRiskKeywords []string `json:"critical_risk_keywords"`
 	ModerateRiskKeywords []string `json:"moderate_risk_keywords"`
-	// SanitizerEnabled (ADDED 2026-10-18): enables bidirectional PII
-	// tokenization on the provider path. When true, secrets in prompts
-	// (API keys, tokens) are replaced with [REDACTED_N] before sending
-	// to the provider, and restored in responses. Required when the
-	// provider routes through an untrusted third-party relay pool.
-	// Default false: pass-through (no masking, backward compat).
-	SanitizerEnabled bool `json:"sanitizer_enabled,omitempty"`
+	// SanitizerEnabled (ADDED 2026-10-18; tri-state 2026-12-22): enables
+	// bidirectional PII tokenization on the provider path. When on, secrets in
+	// prompts (API keys, tokens) are replaced with [REDACTED_N] before sending to
+	// the provider and restored in responses. Required when the provider routes
+	// through an untrusted third-party relay pool.
+	//
+	// A *bool, not a bool: the default is now ON, and with a plain bool a config
+	// that says "sanitizer_enabled": false decodes to the same value as "not
+	// mentioned", so JSON could not turn it off. nil = default, &false = off.
+	// Same shape and reasoning as MemoryBankEnabled / MemoryBankEnabledEffective.
+	SanitizerEnabled *bool `json:"sanitizer_enabled,omitempty"`
+
+	// SanitizerTrustedProviders (ADDED 2026-12-22): provider names exempt from
+	// tokenization. For direct or local endpoints (ollama, llama.cpp, a
+	// same-machine gateway) the downstream is not a third party, and masking
+	// emails/phones there only degrades the answer. Matched against
+	// ProviderConfig.Provider.
+	SanitizerTrustedProviders []string `json:"sanitizer_trusted_providers,omitempty"`
 
 	// EnablePlannerFirst (ADDED 2026-10-18): enables tier 1(b) planning —
 	// a `task_planner` spawn BEFORE any step exists, whose DAG replaces the
@@ -931,7 +942,20 @@ type SystemOneConfig struct {
 	EnableToolRouter      bool    `json:"enable_tool_router,omitempty"`
 	EnableFailureClassify bool    `json:"enable_failure_classify,omitempty"`
 	EnableSieve           bool    `json:"enable_sieve,omitempty"`
-	MinConfidence         float64 `json:"min_confidence,omitempty"`
+	// EnablePIIJudge turns System One into the semantic PII judge behind the
+	// egress sanitizer (pkg/gateway/pii_judge.go): the regex table keeps catching
+	// things with a SHAPE, and this answers the question it cannot — "is this
+	// text personal data?" — for names, addresses and customer codes.
+	//
+	// ADDITIVE and off by default (2026-12-23): when the model is unreachable,
+	// slow, or unsure, the masked regex result stands. Nothing about a task's
+	// success may depend on the judge answering.
+	//
+	// It needs no separate trusted-provider list: a provider listed in
+	// sanitizer_trusted_providers never reaches the masking path at all, so the
+	// judge is not consulted for it either (the gate is reused, not duplicated).
+	EnablePIIJudge bool    `json:"enable_pii_judge,omitempty"`
+	MinConfidence  float64 `json:"min_confidence,omitempty"`
 }
 
 // CommandGuardConfig, HookConfig, HookFilter, PluginPermissions and
