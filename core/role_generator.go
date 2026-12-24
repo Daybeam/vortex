@@ -329,7 +329,11 @@ Generate the required JSON for this role. If the Cookbook is a complex resource 
 		"provider": providerCfg.Provider,
 	})
 
-	resp, err := provider.Complete(ctx, providers.CompleteRequest{
+	// Audit S4: role synthesis prompts embed the task description and the
+	// cookbook excerpt; they were the third path that skipped the sanitizer.
+	roleCtx, roleProvider := WrapEgressProvider(ctx, provider, g.registry, providerCfg, taskID)
+
+	resp, err := roleProvider.Complete(roleCtx, providers.CompleteRequest{
 		System:    systemPrompt,
 		User:      userPrompt,
 		Model:     providerCfg.Model,

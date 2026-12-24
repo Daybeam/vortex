@@ -118,79 +118,7 @@ func (re *ReflectionEngine) ReflectOnTask(lifecycleCtx context.Context, graph *s
 		stepResultBatch = nil
 	}
 
-	for _, step := range graph.Steps {
-		if step.Status == schemas.StepPending || step.Status == schemas.StepRunning {
-			continue
-		}
-
-		// Resolve capability and skills via registry
-		capability := "unknown"
-		skills := []string{}
-		re.registry.Mu.RLock()
-		if role, ok := re.registry.Roles[step.RoleID]; ok {
-			capability = role.BaseCapability
-			skills = append([]string{}, role.BoundSkills...)
-		}
-		re.registry.Mu.RUnlock()
-		skills = append(skills, step.AdditionalSkills...)
-		skills = creditExposedSkills(skills, re.expStore.TakeSkillExposures(graph.TaskID, step.ID))
-		conf := 0.0
-		if step.Confidence != nil {
-			conf = *step.Confidence
-		}
-
-		// Retrieve trace from TaskStore (audit P-H3: use batch-fetched results)
-		var trace []store.ToolInteraction
-		if step.Status == schemas.StepOK {
-			if res := stepResultBatch[step.ID]; res != nil {
-				trace = res.Trace
-			}
-		}
-
-		// ── JIT Auto-Promotion Capture (ADDED 2026-09-06) ────────────────
-		// Surface dynamically generated tools found in a successful trace so
-		// maybePromoteSkill's usage gate can see them (see
-		// captureTraceJITSkills).
-		if step.Status == schemas.StepOK {
-			skills = re.captureTraceJITSkills(ctx, capability, step.Task, trace, skills)
-		}
-
-		// P1: Set execution evidence. A step is "verified" when we have
-		// independent confirmation it actually worked — not just the
-		// scheduler's Status field. The simplest available signal is a
-		// recorded Trace (tool-call log): if we can see what tools were
-		// called and the step succeeded, that's execution evidence.
-		// Steps without Trace (e.g. pure-reasoning steps with no tool
-		// calls) are unverified — we have only the model's self-report.
-		// Spec: docs/completed/2026-11-27/MEMORY_TWO_TIER_KEY.md §5
-		verified := false
-		evidence := ""
-		if step.Status == schemas.StepOK && len(trace) > 0 {
-			verified = true
-			evidence = "trace_recorded"
-		}
-
-		records = append(records, store.StepRecord{
-			StepID:         step.ID,
-			RoleID:         step.RoleID,
-			ModelID:        step.ModelID,
-			Skills:         skills,
-			Capability:     capability,
-			Confidence:     conf,
-			Status:         string(step.Status),
-			RetryCount:     step.RetryCount,
-			MissingContext: step.MissingCtx,
-			TaskType:       taskType,
-			Task:           step.Task,
-			Trace:          trace,
-			LastError:      step.TriggerError,  // Pass the triggering signal (ADDED 2026-08-16)
-			StatesVisited:  step.StatesVisited, // PGPO (ADDED 2026-09-08)
-			Embedding:      step.Embedding,
-			EmbeddingModel: step.EmbeddingModel,
-			Verified:       verified,
-			Evidence:       evidence,
-		})
-	}
+	records = re.buildStepRecords(ctx, graph, taskType, stepResultBatch)
 
 	// 2. Reconstruct decisions
 	decisions := make([]map[string]any, 0)
@@ -245,6 +173,31 @@ func (re *ReflectionEngine) ReflectOnTask(lifecycleCtx context.Context, graph *s
 	}
 
 	// 3. Commit to Experience Store
+	//
+	// O61: the experience graph is written first, from the FULL record set, so
+	// failure steps become nodes too. It has to happen before the
+	// RecordTaskCompletion call below because that call is what kicks the
+	// debounced PersistAll goroutine — nodes written afterwards could miss the
+	// snapshot that is already in flight. Failure here is fail-soft: producing
+	// experience rows must never turn a completed task into a failed one.
+	if err := re.expStore.RecordExperienceGraph(ctx, graph.TaskID, records); err != nil {
+		re.logObservation("experience_graph_record_failed", graph.TaskID, err.Error())
+	}
+
+	// The task-level penalty gets the SAME complete set, for the same reason:
+	// the skills that failed live on steps the filtered slice below drops, so
+	// applying it from inside RecordTaskCompletion penalized the skills of
+	// steps that had just succeeded. Both calls pass the whole set once, so a
+	// skill that spanned a passing and a failing step is nudged exactly once
+	// (the dedup is per-call).
+	if graph.Status != schemas.GraphCompleted && attributableFailure {
+		re.expStore.ApplyTaskFailurePenalty(records)
+	}
+
+	// The aggregate path keeps its existing filter on purpose: TaskPattern,
+	// role profile, skill affinity, state potential and co-occurrence
+	// statistics are all derived from this slice, and their semantics were
+	// tuned on OK/Skipped-only input.
 	experienceRecords := make([]store.StepRecord, 0, len(records))
 	for _, rec := range records {
 		if rec.Status == string(schemas.StepOK) || rec.Status == string(schemas.StepSkipped) {
@@ -254,7 +207,7 @@ func (re *ReflectionEngine) ReflectOnTask(lifecycleCtx context.Context, graph *s
 	if err := re.expStore.RecordTaskCompletion(
 		ctx,
 		graph.TaskID,
-		experienceRecords,
+		remaskStepRecords(experienceRecords, graph.TaskID),
 		overallConf,
 		decisions,
 		graph.Status == schemas.GraphCompleted,
@@ -898,4 +851,93 @@ func appendUnique(list []string, item string, maxItems int) []string {
 		return list
 	}
 	return append(list, item)
+}
+
+// buildStepRecords turns the graph's terminal steps into the StepRecords the
+// aggregate experience path consumes. Split out of ReflectOnTask, which the
+// size ratchet caught at 306 lines: the seam is clean because everything here
+// is a projection from (step, trace, registry, store) to StepRecord, with no
+// state of its own and no side effects beyond the two store lookups it needs
+// (TakeSkillExposures, captureTraceJITSkills).
+func (re *ReflectionEngine) buildStepRecords(
+	ctx context.Context,
+	graph *schemas.TaskGraph,
+	taskType string,
+	stepResultBatch map[string]*store.StepResult,
+) []store.StepRecord {
+	records := make([]store.StepRecord, 0, len(graph.Steps))
+	for _, step := range graph.Steps {
+		if step.Status == schemas.StepPending || step.Status == schemas.StepRunning {
+			continue
+		}
+
+		// Resolve capability and skills via registry
+		capability := "unknown"
+		skills := []string{}
+		re.registry.Mu.RLock()
+		if role, ok := re.registry.Roles[step.RoleID]; ok {
+			capability = role.BaseCapability
+			skills = append([]string{}, role.BoundSkills...)
+		}
+		re.registry.Mu.RUnlock()
+		skills = append(skills, step.AdditionalSkills...)
+		skills = creditExposedSkills(skills, re.expStore.TakeSkillExposures(graph.TaskID, step.ID))
+		conf := 0.0
+		if step.Confidence != nil {
+			conf = *step.Confidence
+		}
+
+		// Retrieve trace from TaskStore (audit P-H3: use batch-fetched results)
+		var trace []store.ToolInteraction
+		if step.Status == schemas.StepOK {
+			if res := stepResultBatch[step.ID]; res != nil {
+				trace = res.Trace
+			}
+		}
+
+		// ── JIT Auto-Promotion Capture (ADDED 2026-09-06) ────────────────
+		// Surface dynamically generated tools found in a successful trace so
+		// maybePromoteSkill's usage gate can see them (see
+		// captureTraceJITSkills).
+		if step.Status == schemas.StepOK {
+			skills = re.captureTraceJITSkills(ctx, capability, step.Task, trace, skills)
+		}
+
+		// P1: Set execution evidence. A step is "verified" when we have
+		// independent confirmation it actually worked — not just the
+		// scheduler's Status field. The simplest available signal is a
+		// recorded Trace (tool-call log): if we can see what tools were
+		// called and the step succeeded, that's execution evidence.
+		// Steps without Trace (e.g. pure-reasoning steps with no tool
+		// calls) are unverified — we have only the model's self-report.
+		// Spec: docs/completed/2026-11-27/MEMORY_TWO_TIER_KEY.md §5
+		verified := false
+		evidence := ""
+		if step.Status == schemas.StepOK && len(trace) > 0 {
+			verified = true
+			evidence = "trace_recorded"
+		}
+
+		records = append(records, store.StepRecord{
+			StepID:         step.ID,
+			RoleID:         step.RoleID,
+			ModelID:        step.ModelID,
+			Skills:         skills,
+			Capability:     capability,
+			Confidence:     conf,
+			Status:         string(step.Status),
+			RetryCount:     step.RetryCount,
+			MissingContext: step.MissingCtx,
+			TaskType:       taskType,
+			Task:           step.Task,
+			Trace:          trace,
+			LastError:      step.TriggerError,  // Pass the triggering signal (ADDED 2026-08-16)
+			StatesVisited:  step.StatesVisited, // PGPO (ADDED 2026-09-08)
+			Embedding:      step.Embedding,
+			EmbeddingModel: step.EmbeddingModel,
+			Verified:       verified,
+			Evidence:       evidence,
+		})
+	}
+	return records
 }

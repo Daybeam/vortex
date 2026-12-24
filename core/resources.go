@@ -156,6 +156,17 @@ func (l *ResourceLoader) Fetch(ctx context.Context, source string) (string, erro
 	if _, statErr := os.Stat(source); statErr == nil {
 		content, err = os.ReadFile(source)
 	} else {
+		// Distinguish "there is no such file" from "this URL is not allowed".
+		//
+		// A relative template name that is not on disk (e.g. "base_role.md" when
+		// promptDir is empty) used to fall through to the URL branch, where
+		// url.Parse yields an empty scheme and validateFetchURL rejected it as
+		// `scheme "" not allowed (use https)`. That reads as a security policy
+		// firing at a missing file, and it sent two debugging sessions looking
+		// for an SSRF rule that was never involved. Say what actually happened.
+		if u, perr := url.Parse(source); perr != nil || u.Scheme == "" {
+			return "", fmt.Errorf("resource not found (and not a fetchable URL): %q", source)
+		}
 		// Handle URL — validate against SSRF before fetching
 		if err := validateFetchURL(source); err != nil {
 			return "", fmt.Errorf("resource URL rejected (SSRF protection): %w", err)
@@ -614,11 +625,10 @@ func extractTarGz(r io.Reader, targetDir string) error {
 			if err != nil {
 				return fmt.Errorf("creating file %s: %w", fullPath, err)
 			}
+			defer f.Close()
 			if _, err := io.Copy(f, tr); err != nil {
-				f.Close()
 				return fmt.Errorf("writing file %s: %w", fullPath, err)
 			}
-			f.Close()
 		}
 	}
 

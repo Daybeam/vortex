@@ -60,7 +60,6 @@ func (r *recordingTaskRegistry) last() string {
 func newAnswerTestEngine(t *testing.T) (*DirectedEngine, string) {
 	t.Helper()
 	lifecycleCtx, lifecycleCancel := context.WithCancel(context.Background())
-	t.Cleanup(lifecycleCancel)
 
 	outputBase := t.TempDir()
 	reg := &recordingTaskRegistry{}
@@ -78,6 +77,25 @@ func newAnswerTestEngine(t *testing.T) (*DirectedEngine, string) {
 		TaskRegistry:    reg,
 		registry:        &config.Registry{System: config.SystemSettings{}},
 	}
+
+	// Stop the engine BEFORE its output directory is removed.
+	//
+	// completeTerminalFinalization hands three jobs to goBackground (reflect,
+	// deliverArtifacts, dispatchNotifications), and deliverArtifacts re-persists
+	// the graph — so manifest.json is written again *after* the command that
+	// triggered it has returned. Removing the temp dir while that goroutine is
+	// still running fails with "directory not empty" intermittently, and the
+	// failure looks like a leak in the engine rather than an owner that stopped
+	// reading too early (Docker -race, 2026-12-24: 5/60 runs).
+	//
+	// Registered AFTER t.TempDir() so it runs BEFORE the temp dirs are removed
+	// (cleanups are LIFO). bgWg is exactly the set of goroutines that may still
+	// touch outputBase.
+	t.Cleanup(func() {
+		lifecycleCancel()
+		s.bgWg.Wait()
+	})
+
 	return s, outputBase
 }
 

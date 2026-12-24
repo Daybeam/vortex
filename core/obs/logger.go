@@ -61,6 +61,22 @@ const (
 	// made the 2026-10-26 AppWorld wedge take hours instead of minutes.
 	// ADDED (2026-10-26).
 	EventMountPolicyRejected EventType = "mount_policy_rejected"
+
+	// ── Task lease (2026-12-22, docs/plan/FRONTIER_GRILLING_LEASE_GLOSSARY.md §3) ──
+	//
+	// The lease is the time-bounded half of task ownership: the fence stops a
+	// second instance from WRITING a task, the lease stops it from RUNNING one.
+	// These five events are also the tuning surface — there is no numeric metric
+	// endpoint in this repo, so an operator tunes the TTL/heartbeat by counting
+	// them: task_lease_expired should be ~0 (non-zero ⇒ TTL too short or
+	// instances dying mid-task), task_lease_renew_failed ⇒ heartbeat too tight or
+	// the DB stalling, task_lease_held_elsewhere ⇒ two machines long-contending
+	// for the same tasks (that is an HA question, not a TTL one).
+	EventTaskLeaseAcquired         EventType = "task_lease_acquired"
+	EventTaskLeaseExpired          EventType = "task_lease_expired"
+	EventTaskLeaseRenewFailed      EventType = "task_lease_renew_failed"
+	EventTaskLeaseHeldElsewhere    EventType = "task_lease_held_elsewhere"
+	EventTaskLeaseIdentityConflict EventType = "task_lease_identity_conflict"
 	// EventCoreToolRefused is emitted when a core tool call is refused at
 	// dispatch by the Role.CoreTools policy (spawner_tool_exec.go). The
 	// refusal is an AUTHORIZATION outcome, not a tool-selection failure:

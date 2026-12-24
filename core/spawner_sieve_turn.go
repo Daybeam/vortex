@@ -44,7 +44,10 @@ func (s *Spawner) sieveGuardianTurn(
 		return turnOutcome{skip: true}
 	}
 	if noToolProvider, perr := providers.Get(currentPCfg, req.Hub.Registry.ExternalRuntimes); perr == nil {
-		noToolResp, nerr := noToolProvider.StreamComplete(ctx, providers.CompleteRequest{
+		// Audit S4: this fallback still carries the conversation (user blocks +
+		// the loop warning), so it must not be the one call that skips masking.
+		noToolCtx, noToolProviderWrapped := WrapEgressProvider(ctx, noToolProvider, req.Hub.Registry, currentPCfg, req.TaskID)
+		noToolResp, nerr := noToolProviderWrapped.StreamComplete(noToolCtx, providers.CompleteRequest{
 			UserBlocks: append(st.userBlocks, schemas.ContentBlock{
 				Text: SpawnerLoopPersistMsg,
 			}),

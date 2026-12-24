@@ -60,7 +60,9 @@ func (s *Spawner) taskStoreSet(ctx context.Context, taskID, stepID string, resul
 	if s.taskStore == nil {
 		return
 	}
-	s.taskStore.Set(ctx, taskID, stepID, result)
+	// Persistence boundary: whatever a tool was allowed to use in the clear is
+	// written back as the token the provider saw (persist_redaction.go).
+	s.taskStore.Set(ctx, taskID, stepID, remaskStepResult(result, taskID))
 }
 
 func (s *Spawner) resolveContextAttachments(ctx context.Context, taskID, stepID string) []providers.Attachment {

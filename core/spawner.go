@@ -203,7 +203,7 @@ func NewSpawner(reg *config.Registry, ts store.ITaskStore, es store.IExperienceS
 		cacheSentinel:     cost.NewCacheSentinel(),
 		allowedWorkspaces: reg.System.Sandbox.AllowedWorkspaces,
 	}
-	if reg.System.SanitizerEnabled {
+	if reg.System.SanitizerEnabledEffective() {
 		spawner.sanitizer = gateway.NewSanitizerProxy()
 	}
 
@@ -528,6 +528,7 @@ type SpawnResult struct {
 	StatesVisited []string // PGPO: Visited environment states (ADDED 2026-09-08)
 	TurnsUsed     int      // Actual tool-call turns consumed (ADDED 2026-09-13 IRT)
 	usageRecorded bool
+	turnsRecorded bool // step-level turn accounting already took TurnsUsed
 }
 
 type SpawnError struct {
