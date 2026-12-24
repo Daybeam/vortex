@@ -11,6 +11,7 @@ import (
 	"github.com/daybeam/vortex/config"
 	"github.com/daybeam/vortex/core"
 	"github.com/daybeam/vortex/core/sieve"
+	"github.com/daybeam/vortex/core/stream"
 	"github.com/daybeam/vortex/providers"
 	"github.com/daybeam/vortex/schemas"
 	"github.com/daybeam/vortex/store"
@@ -125,6 +126,45 @@ type ChatHarness struct {
 	WakeReserve      int
 	WakeReserveRatio float64
 	currentTurn      int
+	// RequestsUsedTotal is how many provider requests this session had already
+	// spent BEFORE this run — delegated children plus earlier turns, as reported
+	// by the handler at wake time. It exists because MaxTurns is a turn counter
+	// on the foreground loop while the pool is charged per outbound request:
+	// measured 2026-12-22, wake turns that died had a median of 47 delegated
+	// requests against a MaxTurns of 60, so the reserve was gone before the wake
+	// fired. See docs/plan/WAKE_RESERVE_REQUEST_ACCOUNTING_PLAN-2026-12-22.md.
+	// 0 = no accounting available; budget arithmetic then stays turn-scoped
+	// (legacy behavior, unchanged).
+	RequestsUsedTotal int
+	// RequestsByRole splits RequestsUsedTotal by the role that spent it, for
+	// [chat-turn-summary]. Keys are the pool's own labels: "chat_harness" and
+	// "role_step".
+	RequestsByRole map[string]int
+	// wakeReserveDegraded is set when a wake turn was started without enough
+	// remaining budget to be worth starting; reported in the run summary.
+	wakeReserveDegraded bool
+	// lastRunTurns is how many provider requests the most recent Run spent.
+	// Run resets currentTurn on exit (it is per-run state), so the count has to
+	// be captured before that reset: the handler reads it immediately after Run
+	// returns to charge the session's shared request pool.
+	lastRunTurns int
+	// EgressSanitizer resolves the provider this run should actually call,
+	// possibly wrapped for bidirectional tokenization, plus the context it needs.
+	//
+	// It exists because the chat turn is the one path in the product that still
+	// sent prompts through a bare provider: delegated work goes through the
+	// engine (sanitized), the planner/reflection/role-generation paths were
+	// closed in S4, and the chat foreground was left naked — the same prompt a
+	// turn delegates gets tokenized after the hand-off and not before it.
+	//
+	// A func rather than a stored provider: the wrapper is re-derived per
+	// provider, the decision depends on config that lives in the API layer, and
+	// nil must mean "exactly what we did before".
+	EgressSanitizer func(ctx context.Context, p providers.Provider, taskID string) (context.Context, providers.Provider)
+	// runTaskID is the id of the run in flight, used by EgressSanitizer so a
+	// token masked in this turn can be restored in a later one (the vault is
+	// keyed by it). Set by prepareRun; never read outside a run.
+	runTaskID string
 	// MaxOutputTokens caps the output tokens per LLM call. 0 = default 2048.
 	// (ADDED 2026-10-28: previously hardcoded to 2048 with no config wiring
 	// — harness-bench report §4.1.)
@@ -237,6 +277,20 @@ type ChatHarness struct {
 // prompt so that the prefix (system + history) stays byte-identical between
 // turns and the provider can reuse its KV cache. Retrieval is keyed on the
 // latest user message, so it can only ever be tail-stable, never prefix-stable.
+// SetProjectResolver injects the taskID→projectID resolver.
+// Nil-safe: when nil, ProjectOf returns "default".
+func (h *ChatHarness) SetProjectResolver(r func(taskID string) string) {
+	h.projectResolver = r
+}
+
+// ProjectOf returns the project space identifier for the given task.
+// Returns "default" when no resolver is wired.
+func (h *ChatHarness) ProjectOf(taskID string) string {
+	if h.projectResolver == nil {
+		return "default"
+	}
+	return h.projectResolver(taskID)
+}
 
 func (h *ChatHarness) buildTurnContext(query, taskID string) string {
 	if h.Archive == nil || strings.TrimSpace(query) == "" {
@@ -267,9 +321,10 @@ func (h *ChatHarness) Run(ctx context.Context, taskID string, history []ChatMess
 	}
 	run.initLoop()
 
-	// One structured line per run, on every loop exit path.
+	// One structured line per run, on every loop exit path, plus the
+	// machine-readable twin of its budget fields (chat_budget_event.go).
 	defer func() {
-		run.stats.emitSummary(h, taskID, err, &run.eg, run.contractSteers, run.contractDefectSteers)
+		run.emitRunSummary(h, taskID, err)
 	}()
 	defer func() {
 		if err == nil && run.finalText.Len() > 0 && run.query != "" {
@@ -278,6 +333,91 @@ func (h *ChatHarness) Run(ctx context.Context, taskID string, history []ChatMess
 	}()
 
 	return run.execute()
+}
+
+// streamTurn runs one provider call for Run: content is appended to finalText
+// and streamed as "delta" events, thinking is streamed as "thinking" events and
+// kept out of finalText (it is internal reasoning, not the response). The stream
+// is aborted when the chunk detector fires (handled by the caller as a steer) or
+// when the client disconnects. The thinking extractor is flushed afterwards so
+// the tail of the response is never lost.
+func (h *ChatHarness) streamTurn(ctx context.Context, req providers.CompleteRequest, finalText *strings.Builder, emit func(ChatEvent) error) (*providers.ProviderResponse, error) {
+	chunkDetector := stream.NewStreamChunkDetector()
+	thinkExtractor := &thinkingExtractor{}
+	var speechMode *SpeechMode
+	if h.SpeechModeEnabled {
+		speechMode = NewSpeechMode(true)
+	}
+	ctx, prov := h.egressProvider(ctx)
+	resp, err := prov.StreamComplete(ctx, req, func(chunk string) error {
+		if chunk != "" {
+			if e := chunkDetector.Check(chunk); e != nil {
+				return e
+			}
+			content, thinking := thinkExtractor.Process(chunk)
+			if content != "" {
+				finalText.WriteString(content)
+				if e := emit(ChatEvent{Type: "delta", Data: content}); e != nil {
+					return e
+				}
+				if speechMode != nil {
+					for _, s := range speechMode.ProcessDelta(content) {
+						ev := ChatEvent{Type: EvSpeech, Data: s, Meta: map[string]any{
+							"text":          s,
+							"interruptible": true,
+						}}
+						if e := emit(ev); e != nil {
+							return e
+						}
+						if h.AudioSink != nil {
+							h.AudioSink.Render(ctx, ev)
+						}
+					}
+				}
+			}
+			if thinking != "" {
+				if e := emit(ChatEvent{Type: "thinking", Data: thinking}); e != nil {
+					return e
+				}
+			}
+		}
+		return nil
+	})
+	if resp != nil {
+		content, thinking := thinkExtractor.Flush()
+		if content != "" {
+			finalText.WriteString(content)
+			emit(ChatEvent{Type: "delta", Data: content})
+			if speechMode != nil {
+				for _, s := range speechMode.ProcessDelta(content) {
+					ev := ChatEvent{Type: EvSpeech, Data: s, Meta: map[string]any{
+						"text":          s,
+						"interruptible": true,
+					}}
+					emit(ev)
+					if h.AudioSink != nil {
+						h.AudioSink.Render(ctx, ev)
+					}
+				}
+			}
+		}
+		if thinking != "" {
+			emit(ChatEvent{Type: "thinking", Data: thinking})
+		}
+		if speechMode != nil {
+			for _, s := range speechMode.Flush() {
+				ev := ChatEvent{Type: EvSpeech, Data: s, Meta: map[string]any{
+					"text":          s,
+					"interruptible": true,
+				}}
+				emit(ev)
+				if h.AudioSink != nil {
+					h.AudioSink.Render(ctx, ev)
+				}
+			}
+		}
+	}
+	return resp, err
 }
 
 func (h *ChatHarness) indexTurn(ctx context.Context, sessionID, userQuery, assistantResponse string) {

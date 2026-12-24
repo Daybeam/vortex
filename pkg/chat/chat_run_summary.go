@@ -90,6 +90,13 @@ func (s *runStats) histogram() string {
 // a new early return can never silently skip the measurement. Existing keys
 // keep their names and order; new state rides on the end of the line.
 func (s *runStats) emitSummary(h *ChatHarness, taskID string, err error, eg *exploreGuard, contractSteers, contractDefectSteers int) {
+	// Capture the count before anyone can reset it. Run clears currentTurn on
+	// exit, and the handler charges the session's request pool from
+	// LastRunTurns() right after Run returns: this is the only place that still
+	// knows how many requests the run actually spent.
+	if h != nil {
+		h.lastRunTurns = s.turns
+	}
 	reason := s.exitReason
 	if reason == "" {
 		if err != nil {
@@ -165,8 +172,9 @@ func (s *runStats) budgetObservation(h *ChatHarness, err error) string {
 	if errors.As(err, &budget) {
 		stopReason = "provider_budget"
 	}
-	return fmt.Sprintf("cap_scope=harness_turns requested_cap=%d effective_cap=%d used_turns=%d remaining=%d %s budget_stop_reason=%s",
-		h.MaxTurns, effective, s.turns, remaining, delegationETAObservation(h), stopReason)
+	return fmt.Sprintf("cap_scope=harness_turns requested_cap=%d effective_cap=%d used_turns=%d remaining=%d %s budget_stop_reason=%s %s",
+		h.MaxTurns, effective, s.turns, remaining, delegationETAObservation(h), stopReason,
+		h.requestUsageObservation(s.turns))
 }
 
 func delegationETAObservation(h *ChatHarness) string {

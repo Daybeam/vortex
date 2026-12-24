@@ -367,4 +367,19 @@ func (h *ChatHarness) SeedDelegatedTasks(ids []string) {
 	if n := h.pd.seedDelegatedTasks(ids); n > 0 {
 		log.Printf("[post-deleg] seeded %d delegated task(s) into the wake turn", n)
 	}
+	// Pre-wake budget check (WAKE_RESERVE_REQUEST_ACCOUNTING_PLAN §P1.2). This
+	// runs BEFORE the wake turn issues its first request, which is the only
+	// place the engine can still say something useful: once the pool is empty
+	// the turn dies on HTTP 400 with turns=1/tool_calls=0 and the trace reads
+	// like a broken mechanism rather than an exhausted budget.
+	//
+	// Degrading does not cancel the turn. The wake may still have something to
+	// do with a single request (read the result, write the artifact) — it just
+	// cannot be promised a reserve. Crossing the line inside the turn is still
+	// classified as provider_budget; the flag exists so the summary shows why.
+	if proceed, remaining, reserve := h.WakeReserveDecision(); !proceed {
+		h.MarkWakeReserveDegraded()
+		log.Printf("[wake-reserve] degraded: remaining=%d reserve=%d requests_used=%d (wake starts without reserve)",
+			remaining, reserve, h.RequestsUsedTotal)
+	}
 }

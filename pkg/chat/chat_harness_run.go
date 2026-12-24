@@ -68,6 +68,9 @@ func (h *ChatHarness) prepareRun(ctx context.Context, taskID string, history []C
 	if maxTurns <= 0 {
 		maxTurns = DefaultMaxTurns
 	}
+	// Published for the egress seam so a token masked during this run is
+	// recorded under the task that will need it restored later.
+	h.runTaskID = taskID
 	maxOutputTokens := h.MaxOutputTokens
 	if maxOutputTokens <= 0 {
 		maxOutputTokens = 2048
