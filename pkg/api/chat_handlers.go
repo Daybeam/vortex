@@ -53,6 +53,12 @@ type ChatHandler struct {
 
 	WakeStore store.IWakeStore
 
+	// runRequests accumulates the provider requests each session's foreground
+	// turn has consumed; reqMu serialises the read-modify-write on it (a
+	// sync.Map has no atomic increment).
+	runRequests sync.Map
+	reqMu       sync.Mutex
+
 	// hookRunner executes chat-track hooks (chat_habit, chat_pre_turn,
 	// chat_post_turn). Nil-safe: set in NewChatHandler when hooks are configured.
 	hookRunner *core.HookRunner

@@ -29,6 +29,12 @@ import (
 
 var harnessCloneExcluded = map[string]string{
 	"Delegate": "replaced per request with a session-scoped closure",
+	"wakeReserveDegraded": "a verdict about one wake turn, not a session property: " +
+		"carrying it forward would report last turn's starvation as this turn's state",
+	"runTaskID": "per-run state, rewritten by prepareRun at the start of every run: a carried value " +
+		"would tell the egress vault the wrong task and break token restoration",
+	"lastRunTurns": "an output of the run that already finished: a copy must start at 0, " +
+		"otherwise the handler would charge the previous run's requests to this one twice",
 	"OnTerminalTaskSeen": "replaced per request: a shared value would attribute " +
 		"one session's consumption to another",
 	"OnFileRead": "replaced per request for the same reason as OnTerminalTaskSeen: " +
@@ -61,6 +67,7 @@ var harnessCloneExcluded = map[string]string{
 var harnessCloneCarried = []string{
 	"Provider", "Model", "Role", "Archive", "MemoryBank", "Embed", "OutputBase",
 	"MaxTurns", "WakeReserve", "WakeReserveRatio", "MaxOutputTokens", "SessionRoot", "Sieve", "Memory", "Attachments",
+	"RequestsUsedTotal", "RequestsByRole", "EgressSanitizer",
 	"ReadinessGateSoft", "Segments", "DelegateStatus", "MaxContextWindow",
 	"SkillQuickPath",
 	"AudioSink", "SpeechModeEnabled",

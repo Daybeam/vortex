@@ -560,6 +560,10 @@ func (h *ChatHandler) cleanupSessionChatState(sessionID string) {
 	// the poll lever would otherwise keep locking checks for tasks the user has
 	// already walked away from.
 	h.forgetDelegatedTasks(sessionID)
+	// Same reason as the hand-off ledger above: a cleared conversation starts
+	// with a fresh budget, so the request count it spent before must not follow
+	// it into the next one.
+	h.forgetSessionRunRequests(sessionID)
 	h.forgetSessionHarness(sessionID)
 	h.lastSubmitterAdmin.Delete(sessionID)
 	h.lastSubmitterOwner.Delete(sessionID)

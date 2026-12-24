@@ -45,6 +45,18 @@ func cloneHarnessForRequest(src *chat.ChatHarness) *chat.ChatHarness {
 		MaxTurns:          src.MaxTurns,
 		WakeReserve:       src.WakeReserve,
 		WakeReserveRatio:  src.WakeReserveRatio,
+		// Session-level request accounting travels with the copy: it describes
+		// what the session already spent, which is a property of the session,
+		// not of the run about to start. wakeReserveDegraded is deliberately NOT
+		// carried (see harnessCloneExcluded) — it is a verdict about one wake
+		// turn, and leaking last turn's verdict into this one would be a lie.
+		RequestsUsedTotal: src.RequestsUsedTotal,
+		RequestsByRole:    src.RequestsByRole,
+		// The egress seam is installed once on the shared harness at boot and
+		// closes over the registry; dropping it on the copy would silently
+		// un-sanitize exactly the requests that go through the copy (which is
+		// all of them).
+		EgressSanitizer: src.EgressSanitizer,
 		MaxOutputTokens:   src.MaxOutputTokens,
 		SessionRoot:       src.SessionRoot,
 		Sieve:             src.Sieve,
@@ -55,10 +67,8 @@ func cloneHarnessForRequest(src *chat.ChatHarness) *chat.ChatHarness {
 		Segments:          src.Segments,
 		MaxContextWindow:  src.MaxContextWindow,
 		SkillQuickPath:    src.SkillQuickPath,
-		AudioSink:            src.AudioSink,
-		SpeechModeEnabled:    src.SpeechModeEnabled,
-		SystemStatusProvider: src.SystemStatusProvider,
-		UserTier:             src.UserTier,
+		AudioSink:         src.AudioSink,
+		SpeechModeEnabled: src.SpeechModeEnabled,
 	}
 	// projectResolver is unexported, so it cannot be copied field-by-field from
 	// this package. Forwarding through the base harness's public ProjectOf

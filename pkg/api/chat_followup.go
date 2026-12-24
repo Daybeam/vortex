@@ -215,6 +215,10 @@ func (h *ChatHandler) prepareWakeHarness(sessionID string, seed wakeSeed) *chat.
 	if mode := wakeContractMode(); mode != chat.WakeContractOff {
 		hCopy.SeedWakeContract(seed.contracts, mode)
 	}
+	// Request-scoped accounting before anything asks the harness what it can
+	// afford: hCopy is a fresh run with a full MaxTurns, but the pool it draws
+	// from has already been charged for the delegation that caused this wake.
+	h.applyDelegatedUsage(sessionID, hCopy)
 	hCopy.SeedDelegatedTasks(h.delegatedTasksFor(sessionID))
 	isAdmin, _ := h.lastSubmitterAdmin.Load(sessionID)
 	admin, _ := isAdmin.(bool)
@@ -383,6 +387,9 @@ func (h *ChatHandler) startFollowUpTurnWithTriggerSeed(sessionID, taskID, reason
 			session.AddEvent(ev)
 			return nil
 		})
+		// Charge the wake turn's own foreground spend to the session, including
+		// on failure: a wake that dies at the wall still spent what it spent.
+		h.noteSessionRunRequests(sessionID, hCopy.LastRunTurns())
 		if err != nil && !chat.IsPartialRun(err) {
 			fmt.Fprintf(os.Stderr, "[chat-followup] session=%s task=%s turn failed: %v\n", sessionID, taskID, err)
 			// Silence here is how 48 of 117 delegating runs in the archive

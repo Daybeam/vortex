@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"time"
@@ -18,9 +19,11 @@ import (
 func NewChatHandler(app *tools.App) *ChatHandler {
 	var chatBackend store.IChatBackend
 	var outbox store.IChatOutbox
+	var wakeStore store.IWakeStore
 	if app.DB != nil {
 		chatBackend = store.NewSQLiteChatBackend(app.DB)
 		outbox = store.NewSQLiteChatOutbox(app.DB)
+		wakeStore = store.NewSQLiteWakeStore(app.DB)
 	}
 	sessionDir := ""
 	if app.RootDir != "" {
@@ -120,14 +123,38 @@ func NewChatHandler(app *tools.App) *ChatHandler {
 			harness.MaxContextWindow = pc.MaxContextWindow
 		}
 	}
+	// The chat foreground sends prompts straight to a provider, so it needs the
+	// same egress seam the spawn loop and the side paths got in S4. Resolved by
+	// provider NAME rather than by this config: a role-bound harness runs on a
+	// different provider, and "trusted provider" has to mean the one actually
+	// being called. WrapEgressProviderByName is a no-op when sanitization is off,
+	// when the provider is trusted, or when no sanitizer was published.
+	harness.EgressSanitizer = func(ctx context.Context, p providers.Provider, taskID string) (context.Context, providers.Provider) {
+		return core.WrapEgressProviderByName(ctx, p, app.Registry, p.Name(), taskID)
+	}
 
 	handler := &ChatHandler{
-		App:            app,
-		Harness:        harness,
-		Store:          chatStore,
-		Outbox:         outbox,
-		hookRunner:     core.NewHookRunner(app.Registry.System.Hooks, app.Registry.ExternalRuntimes, app.Logger),
-		delegWatchStop: make(chan struct{}),
+		App:       app,
+		Harness:   harness,
+		Store:     chatStore,
+		Outbox:    outbox,
+		WakeStore: wakeStore,
+		hookRunner:      core.NewHookRunner(app.Registry.System.Hooks, app.Registry.ExternalRuntimes, app.Logger),
+		delegWatchStop:  make(chan struct{}),
+	}
+
+	// ChannelAuthGate (enterprise) removed in open-core; channels use
+	// whitelist-only auth.
+
+	if app.Scheduler != nil {
+		app.Scheduler.SetEmitEventFunc(func(sessionID, eventType, data string, meta map[string]any) error {
+			session := chatStore.Get(sessionID)
+			if session == nil {
+				return fmt.Errorf("chat session not found: %s", sessionID)
+			}
+			session.AddEvent(chat.ChatEvent{Type: eventType, Data: data, Meta: meta})
+			return nil
+		})
 	}
 
 	// Wire UserProfileIndexer for async preference extraction.
