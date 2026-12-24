@@ -105,6 +105,20 @@ func InitDB(dbPath string) (*sql.DB, error) {
 	_, _ = db.Exec(`ALTER TABLE tasks ADD COLUMN fence_seq INTEGER DEFAULT 0`)
 	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks(project_id)`)
 
+	// Migration (2026-12-22): task lease — the time-bounded half of ownership.
+	// The fence above stops a second instance from WRITING; it does not stop it
+	// from RUNNING (a claim is preemption, so both drive and only the loser's
+	// writes are refused after the side effects fired). These three columns let
+	// an instance see a live claim and not start at all. See store/task_lease.go.
+	// owner_instance is stable across restarts (<dataDir>/instance-id) so a
+	// restarted process recognises its own unfinished tasks; lease_nonce is per
+	// process so "same instance, different process" is detectable instead of
+	// silently double-running. DEFAULT 0 means "never leased" and reads as
+	// expired, so tasks written before this migration stay adoptable.
+	_, _ = db.Exec(`ALTER TABLE tasks ADD COLUMN owner_instance TEXT`)
+	_, _ = db.Exec(`ALTER TABLE tasks ADD COLUMN lease_nonce TEXT`)
+	_, _ = db.Exec(`ALTER TABLE tasks ADD COLUMN lease_expires_at INTEGER DEFAULT 0`)
+
 	// Migration (2026-11-22): add schema_hashes_json to anti_patterns for
 	// schema fingerprint binding (§C Expiry anti-corruption).
 	_, _ = db.Exec(`ALTER TABLE anti_patterns ADD COLUMN schema_hashes_json TEXT`)
@@ -157,6 +171,9 @@ func runMigrations(db *sql.DB) error {
 		graph_json BLOB,
 		fence_owner TEXT,
 		fence_seq  INTEGER DEFAULT 0,
+		owner_instance   TEXT,
+		lease_nonce      TEXT,
+		lease_expires_at INTEGER DEFAULT 0,
 		created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
 		updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 	);

@@ -25,6 +25,14 @@ type ExperienceNode struct {
 	SourceText     string    `json:"source_text,omitempty"`
 	Embedding      []float32 `json:"embedding,omitempty"`
 	EmbeddingModel string    `json:"embedding_model,omitempty"`
+
+	// P1 Evidence (ADDED 2026-12-22) — mirrors StepRecord.Verified/Evidence
+	// and TaskPattern.VerifiedSampleCount, so a node produced by the runtime
+	// writer carries the same "backed by execution evidence" signal its source
+	// step had. Additive + omitempty: existing persisted JSON still decodes.
+	// Spec: docs/completed/2026-11-27/MEMORY_TWO_TIER_KEY.md §5
+	Verified bool   `json:"verified,omitempty"`
+	Evidence string `json:"evidence,omitempty"`
 }
 
 // ExperienceEdge represents a directed relationship between two nodes.
