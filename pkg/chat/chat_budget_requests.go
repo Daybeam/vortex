@@ -130,17 +130,49 @@ func (h *ChatHarness) WakeReserveDecision() (proceed bool, remaining, reserve in
 // \"remaining = ceiling - spent before this run\", so the two numbers did not
 // add up to the ceiling and a reader could not tell 57-of-60 from 47-of-60.
 type budgetSnapshot struct {
+	// Total is the USED count, despite the name (kept for the event/text format).
 	Total     int
 	Remaining int
 	Reserve   int
 	Degraded  int
 	Scope     string
 	ByRole    map[string]int
+	// FloorRefusals is how many non-wake requests the hard floor rejected (P2). Zero on
+	// the pre-P2 path, where no floor exists.
+	FloorRefusals int
 }
 
 // snapshot folds this run's foreground requests into the session's reported
 // usage and produces the numbers every consumer sees.
 func (h *ChatHarness) snapshot(foregroundRequests int) budgetSnapshot {
+	// With a session ledger, all numbers come from ONE Snapshot. That is the M4b
+	// criterion, and it is not cosmetic: the earlier report mixed "spent before this
+	// run" with "remaining after it", so the two did not add up and a verifier read a
+	// divergence that was really two books (§10 of the wake-reserve plan).
+	if h.Budget != nil {
+		s := h.Budget.Snapshot()
+		byRole := make(map[string]int, len(s.ByRole))
+		for role, n := range s.ByRole {
+			if n > 0 {
+				byRole[role] = n
+			}
+		}
+		degraded := 0
+		if h.wakeReserveDegraded || s.Degraded {
+			degraded = 1
+		}
+		return budgetSnapshot{
+			// Total carries the USED count in this struct (see the field comment below);
+			// the ledger's own total is implicit in Used+Remaining.
+			Total:         s.Used,
+			Remaining:     s.Remaining,
+			Reserve:       s.WakeFloor,
+			Degraded:      degraded,
+			Scope:         "requests",
+			ByRole:        byRole,
+			FloorRefusals: s.FloorRefusals,
+		}
+	}
 	byRole := map[string]int{}
 	for role, n := range h.RequestsByRole {
 		if n > 0 {
@@ -183,6 +215,7 @@ func (h *ChatHarness) requestUsageObservation(foregroundRequests int) string {
 		" requests_remaining=" + strconv.Itoa(s.Remaining) +
 		" wake_reserve=" + strconv.Itoa(s.Reserve) +
 		" wake_reserve_degraded=" + strconv.Itoa(s.Degraded) +
+		" wake_floor_refusals=" + strconv.Itoa(s.FloorRefusals) +
 		" requests_scope=" + s.Scope
 }
 

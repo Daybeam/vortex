@@ -7,6 +7,8 @@ import (
 	"math/rand"
 	"strings"
 	"time"
+
+	"github.com/daybeam/vortex/pkg/sessionbudget"
 )
 
 // RetryingProvider wraps another provider and implements exponential backoff.
@@ -153,6 +155,12 @@ func (rp *RetryingProvider) CountTokens(ctx context.Context, text string) (int, 
 
 func isRetryable(err error) bool {
 	if err == nil {
+		return false
+	}
+	// Budget refusals are decisions, not failures: retrying one would either spin against
+	// the floor or spend the reserve the refusal protects. Checked first so no later
+	// string marker ("exhausted", "timeout") can ever capture them.
+	if errors.Is(err, sessionbudget.ErrWakeFloor) || errors.Is(err, sessionbudget.ErrExhausted) {
 		return false
 	}
 	// Check for rate limit errors

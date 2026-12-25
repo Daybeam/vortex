@@ -5,6 +5,7 @@ import (
 	"log"
 
 	"github.com/daybeam/vortex/pkg/chat"
+	"github.com/daybeam/vortex/pkg/sessionbudget"
 )
 
 // Session request accounting for wake turns.
@@ -64,6 +65,72 @@ func statusTurnsUsed(v any) int {
 		}
 	}
 	return 0
+}
+
+// ─── session request ledger (P2) ───────────────────────────────────────────
+//
+// One pool per conversation, shared by the front desk and every delegated step. The
+// numbers used to come from two places (turns at spawn end vs requests at the proxy),
+// which is why "44 left" was measured on an empty pool.
+
+// ensureSessionLedger returns the session's ledger, creating it with the chat pool size
+// on first use.
+func (h *ChatHandler) ensureSessionLedger(sessionID string) *sessionbudget.Ledger {
+	if h == nil || sessionID == "" {
+		return nil
+	}
+	if l, ok := sessionbudget.For(sessionID); ok {
+		return l
+	}
+	total := chat.DefaultMaxTurns
+	if h.Harness != nil && h.Harness.MaxTurns > 0 {
+		total = h.Harness.MaxTurns
+	}
+	return sessionbudget.Register(sessionID, total)
+}
+
+// armWakeFloor installs the reserve on a session that has just delegated.
+//
+// Idempotent and never shrinking (the ledger enforces that): re-arming on every
+// delegation must not let a later one shrink the reserve an earlier one established.
+func (h *ChatHandler) armWakeFloor(sessionID string) {
+	l := h.ensureSessionLedger(sessionID)
+	if l == nil {
+		return
+	}
+	floor := h.wakeReserveRequests()
+	if floor > 0 {
+		l.Arm(floor)
+	}
+}
+
+// wakeReserveRequests is the reserve in REQUESTS, which is the unit the pool spends.
+// Delegated to the harness so the config semantics stay in one place.
+func (h *ChatHandler) wakeReserveRequests() int {
+	if h.Harness == nil {
+		return 0
+	}
+	_, reserve := h.Harness.RequestsRemaining()
+	return reserve
+}
+
+// forgetSessionLedger drops the pool when the session is cleared, so a recycled id cannot
+// inherit another conversation's spend.
+func (h *ChatHandler) forgetSessionLedger(sessionID string) {
+	sessionbudget.Forget(sessionID)
+}
+
+// attachSessionLedger gives the harness the ledger for this session.
+//
+// Called per run, not once: the harness may be a per-request copy, and a copy without the
+// ledger would charge nothing and read a budget that never moves.
+func (h *ChatHandler) attachSessionLedger(sessionID string, harness *chat.ChatHarness) {
+	if harness == nil {
+		return
+	}
+	if l := h.ensureSessionLedger(sessionID); l != nil {
+		harness.Budget = l
+	}
 }
 
 // noteSessionRunRequests accumulates the provider requests one chat turn spent
