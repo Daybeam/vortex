@@ -42,7 +42,7 @@ func TestRequestPlanning_AcceptsOwnerID(t *testing.T) {
 	// Flag off → early return, but the ownerID parameter must still be
 	// accepted by the signature. If someone removes the parameter, this
 	// call won't compile.
-	steps, reason := s.RequestPlanning("task-x", "agent", "do thing", 0, true, "tenant-A")
+	steps, reason := s.RequestPlanning("task-x", "agent", "do thing", 0, true, "tenant-A", "")
 	if steps != nil {
 		t.Fatalf("flag off must not produce a plan")
 	}

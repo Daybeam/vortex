@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 
+	"github.com/daybeam/vortex/pkg/sessionbudget"
 	"github.com/daybeam/vortex/schemas"
 )
 
@@ -27,6 +28,13 @@ import (
 // (verifyExitCriteria and RequestPlanning are both frozen) and because the
 // accounting must not drift between the eight sites.
 func (s *DirectedEngine) spawnAux(ctx context.Context, req *SpawnRequest) (*SpawnResult, error) {
+	// Aux spawns (audit, critic, synthesize, rubric, decider, step-planner, fold) draw on
+	// the same pool as the steps but have no step of their own, so they were invisible to
+	// every "what did this cost" reader until turns_used covered them. They are invisible
+	// to the shared ledger for the same reason unless the ledger is attached here.
+	if l := s.sessionLedger(req.TaskID); l != nil {
+		ctx = sessionbudget.With(ctx, l, false, sessionbudget.RoleStep)
+	}
 	res, err := s.spawner.Spawn(ctx, req)
 	// Account even on error: a spawn that failed after three turns still spent
 	// three requests, and under-reporting is the failure mode being fixed.
@@ -34,6 +42,28 @@ func (s *DirectedEngine) spawnAux(ctx context.Context, req *SpawnRequest) (*Spaw
 		s.noteAuxSpawnTurns(req.TaskID, res)
 	}
 	return res, err
+}
+
+// sessionLedger resolves a task id to its conversation's ledger, if any.
+//
+// Reads the graph under the lock the engine already uses for lookups, because the ledger
+// is keyed by SessionID and only the graph knows it. A task with no session (submitted
+// outside chat) returns nil, and the caller then behaves exactly as before.
+func (s *DirectedEngine) sessionLedger(taskID string) *sessionbudget.Ledger {
+	if s == nil || taskID == "" {
+		return nil
+	}
+	s.Mu.RLock()
+	sessionID := ""
+	if g, ok := s.graphs[taskID]; ok && g != nil {
+		sessionID = g.SessionID
+	}
+	s.Mu.RUnlock()
+	if sessionID == "" {
+		return nil
+	}
+	l, _ := sessionbudget.For(sessionID)
+	return l
 }
 
 // noteAuxSpawnTurns adds an auxiliary spawn's requests to the task.

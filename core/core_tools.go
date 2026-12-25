@@ -489,8 +489,9 @@ func executeCode(ctx context.Context, code, lang, cwd string) (map[string]any, e
 	}
 
 	// Command guard: inspect code before execution (closes bypass path 1 —
-	// execute_code was previously completely unguarded).
-	guard := CheckAll(resolvedPath, []string{"-c", code}, code)
+	// execute_code was previously completely unguarded). The context matters: the
+	// destructive-command guard reads the user's per-turn authorization from it.
+	guard := CheckAllCtx(ctx, resolvedPath, []string{"-c", code}, code)
 	if guard.Block {
 		return nil, fmt.Errorf("blocked by command guard: %s", guard.Message)
 	}

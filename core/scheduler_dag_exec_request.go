@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/daybeam/vortex/pkg/observability"
+	"github.com/daybeam/vortex/pkg/sessionbudget"
 	"github.com/daybeam/vortex/schemas"
 	"github.com/daybeam/vortex/store"
 )
@@ -47,7 +48,16 @@ func (s *DirectedEngine) buildStepSpawnRequest(ctx context.Context, graph *schem
 	spanID := observability.NewSpanID()
 	ctx = observability.ContextWithTrace(ctx, traceID, spanID)
 
+	// Charge this step's requests to the conversation's shared pool (§P2). Looked up from
+	// the graph's SessionID because the ledger is created by the chat handler and cannot
+	// be passed down: the graph exists before any of these contexts do. No session (a task
+	// submitted outside chat) means no ledger, which means no behavioural change.
+	if l, ok := sessionbudget.For(graph.SessionID); ok {
+		ctx = sessionbudget.With(ctx, l, false, sessionbudget.RoleStep)
+	}
+
 	hub := NewContextHub(s.registry, graph, s.expStore)
+	hub.GrantRegistry = s.grantRegistry
 	var predecessorSkillID string
 	for _, depID := range step.DependsOn {
 		if dep, ok := graph.Steps[depID]; ok && (dep.Status == schemas.StepOK || dep.Status == schemas.StepPartial) {

@@ -18,6 +18,7 @@ import (
 	"github.com/daybeam/vortex/core/obs"
 	"github.com/daybeam/vortex/core/redact"
 	"github.com/daybeam/vortex/pkg/env"
+	"github.com/daybeam/vortex/pkg/sessionbudget"
 	"github.com/daybeam/vortex/providers"
 	"github.com/daybeam/vortex/schemas"
 	"github.com/daybeam/vortex/store"
@@ -84,6 +85,14 @@ func (re *ReflectionEngine) ReflectOnTask(lifecycleCtx context.Context, graph *s
 	// audit C3: derive from lifecycleCtx so reflection cancels on engine Stop()
 	ctx, cancel := context.WithTimeout(lifecycleCtx, 30*time.Second)
 	defer cancel()
+
+	// Reflection spends real provider requests after the task is done, on the same
+	// conversation's pool (§P2b). It resolves the ledger from the graph, like the aux
+	// spawn path, because lifecycleCtx carries no session — and an uncharged request here
+	// is exactly the kind of gap that made the engine's count disagree with the proxy.
+	if l, ok := sessionbudget.For(graph.SessionID); ok {
+		ctx = sessionbudget.With(ctx, l, false, sessionbudget.RoleStep)
+	}
 
 	// 1. Extract step records
 	records := make([]store.StepRecord, 0, len(graph.Steps))
