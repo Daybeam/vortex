@@ -15,10 +15,10 @@ import (
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/daybeam/vortex/config"
 	"github.com/daybeam/vortex/core"
-	"github.com/daybeam/vortex/core/redact"
 	"github.com/daybeam/vortex/core/cost"
 	"github.com/daybeam/vortex/core/jit"
 	"github.com/daybeam/vortex/core/obs"
+	"github.com/daybeam/vortex/core/redact"
 	"github.com/daybeam/vortex/core/sop"
 	"github.com/daybeam/vortex/pkg/bootmetrics"
 	ci "github.com/daybeam/vortex/pkg/codeintel/tools"
@@ -201,6 +201,10 @@ func (app *App) WireQualityTracker() func() {
 // orchestrator_context_search tool forces task_scope to the caller's task.
 func (app *App) InitArchive(outputBase string) {
 	app.Archive = core.NewContextArchive(filepath.Join(outputBase, "memory", "context.jsonl"))
+	// The constraint guard reads annotated instructions (§P4) out of this archive, so it
+	// is wired where the archive is created. RegisterOrReplace because this runs again in
+	// tests: a stale guard would hold a previous archive and quietly enforce nothing.
+	core.RegisterOrReplaceCommandGuard(core.NewConstraintGuard(app.Archive))
 	if app.Scheduler != nil {
 		app.Scheduler.SetArchive(app.Archive)
 	}

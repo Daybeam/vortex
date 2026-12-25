@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"log/slog"
 	"path/filepath"
 	"strings"
@@ -76,6 +77,18 @@ type CommandGuard interface {
 	Check(command string, args []string, body string) CommandGuardResult
 }
 
+// ContextGuard is a CommandGuard that needs request-scoped information.
+//
+// Added for the destructive-command guard, which must know whether the user authorized
+// this particular turn: a refusal the user explicitly lifted has to be liftable, and
+// that cannot be read from (command, args, body). Kept as a separate optional interface
+// rather than a fourth parameter on Check so that user-supplied guards — including the
+// script-based ones in config.CommandGuards — keep compiling unchanged.
+type ContextGuard interface {
+	CommandGuard
+	CheckContext(ctx context.Context, command string, args []string, body string) CommandGuardResult
+}
+
 // ─── Registry & chain ──────────────────────────────────────────────────────
 
 var commandGuards []CommandGuard
@@ -86,17 +99,47 @@ func RegisterCommandGuard(g CommandGuard) {
 	commandGuards = append(commandGuards, g)
 }
 
+// RegisterOrReplaceCommandGuard installs g, replacing any guard with the same Name.
+//
+// For guards bound to a resource rather than to configuration: the constraint guard holds
+// the archive, and wiring happens wherever the archive is created — which in tests is
+// more than once. Appending would leave stale guards pointing at an old archive.
+func RegisterOrReplaceCommandGuard(g CommandGuard) {
+	for i, existing := range commandGuards {
+		if existing.Name() == g.Name() {
+			commandGuards[i] = g
+			return
+		}
+	}
+	commandGuards = append(commandGuards, g)
+}
+
 // resetCommandGuards clears the guard chain. For testing only.
 func resetCommandGuards() {
 	commandGuards = nil
 }
 
-// CheckAll runs every registered guard in sequence. Rewrite accumulates:
-// later guards see earlier rewrites. First Block wins (fail-closed).
+// CheckAll runs the guard chain without request context. Prefer CheckAllCtx on paths
+// that have one — a context-aware guard cannot see per-turn state through this.
 func CheckAll(command string, args []string, body string) CommandGuardResult {
+	return CheckAllCtx(context.Background(), command, args, body)
+}
+
+// CheckAllCtx runs every registered guard in sequence, passing the request context to
+// guards that implement ContextGuard. Rewrite accumulates: later guards see earlier
+// rewrites. First Block wins (fail-closed).
+func CheckAllCtx(ctx context.Context, command string, args []string, body string) CommandGuardResult {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	result := CommandGuardResult{}
 	for _, g := range commandGuards {
-		r := g.Check(command, args, body)
+		var r CommandGuardResult
+		if cg, ok := g.(ContextGuard); ok {
+			r = cg.CheckContext(ctx, command, args, body)
+		} else {
+			r = g.Check(command, args, body)
+		}
 		if r.Block {
 			slog.Info("command_guard",
 				"guard", g.Name(),
@@ -191,6 +234,9 @@ func CheckCommand(command string, args []string) CommandGuardResult {
 func init() {
 	RegisterCommandGuard(BuiltinTuiGuard{})
 	RegisterCommandGuard(BuiltinGitPagerGuard{})
+	// Placed last so a rewrite from an earlier guard is already applied: the
+	// destructive rules should judge what will actually run.
+	RegisterCommandGuard(BuiltinDestructiveCommandGuard{})
 }
 
 // ─── Pager env helper ──────────────────────────────────────────────────────
