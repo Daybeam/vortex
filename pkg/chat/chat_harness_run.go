@@ -1,4 +1,4 @@
-package chat
+﻿package chat
 
 import (
 	"context"
@@ -54,9 +54,9 @@ type chatRun struct {
 
 	stats *runStats
 
-	execGuardMode   codeExecGuardMode
-	execStreakLimit int
-	eg              exploreGuard
+	execGuardMode     codeExecGuardMode
+	execStreakLimit   int
+	eg                exploreGuard
 	budgetTailSteered bool
 }
 
@@ -88,6 +88,10 @@ func (h *ChatHarness) prepareRun(ctx context.Context, taskID string, history []C
 	declaredArtifacts := h.initContract(query)
 	h.declaredArtifacts = declaredArtifacts
 	h.taskPrompt = query
+	// Per-run consent for the destructive-command guard. Reset from this run's user
+	// message, so a "yes, wipe it" in one turn does not become a standing permission
+	// (see the field comment in chat_harness.go).
+	h.destructiveAuthorized = core.UserConsentStated(query)
 	LogDelegationSpecOnce()
 	h.initDeclaredFields(query)
 

@@ -51,6 +51,13 @@ const DefaultUserProfileIndexerThreshold = 10
 // Spec §3 recommends 1h.
 const DefaultUserProfileIndexerInterval = time.Hour
 
+// DefaultChatMemoryItemTTL is how long an archived chat turn lives by default.
+//
+// 90 days is deliberately long: this is retention hygiene for a store that had none,
+// not a claim about when a conversation stops being useful. A deployment that wants
+// turns kept forever sets chat_memory_item_ttl to "0".
+const DefaultChatMemoryItemTTL = 90 * 24 * time.Hour
+
 // NewUserProfileIndexer creates an indexer with the given store and
 // configuration. Zero values fall back to defaults.
 func NewUserProfileIndexer(mbStore *store.MemoryBankStore, threshold int, interval time.Duration) *UserProfileIndexer {

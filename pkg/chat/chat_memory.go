@@ -27,11 +27,16 @@ type ChatMemoryManager interface {
 //   - Layer 3: Fact extraction (FactCache) — durable facts injected as system context
 //   - Token-budget trimming (MaxTokens) — drops oldest messages when over budget
 type RollingWindowMemory struct {
-	WindowSize   int                // recent N turns kept raw (default: 10)
-	SummaryModel providers.Provider // optional LLM for summarization (nil = rule-based)
-	FactCache    *FactCache         // optional fact extraction (nil = skip)
+	WindowSize   int                    // recent N turns kept raw (default: 10)
+	SummaryModel providers.Provider     // optional LLM for summarization (nil = rule-based)
+	FactCache    *FactCache             // optional fact extraction (nil = skip)
 	MemoryBank   *store.MemoryBankStore // optional: read settled preferences (replaces FactCache in production)
-	MaxTokens    int                // optional token budget (0 = no limit)
+	MaxTokens    int                    // optional token budget (0 = no limit)
+	// Segments, when set, supplies cached summaries for the sealed portion of the
+	// history (chat_memory_segments.go). Only that portion is re-summarised per turn;
+	// everything a sealed segment already covers is reused verbatim, which is what
+	// keeps the summary stable across turns instead of reshaped by a growing input.
+	Segments *core.SegmentManager
 }
 
 // NewRollingWindowMemory creates a RollingWindowMemory manager.
@@ -63,14 +68,16 @@ func (m *RollingWindowMemory) Process(ctx context.Context, sessionID string, his
 	recent := history[len(history)-m.WindowSize:]
 	older := history[:len(history)-m.WindowSize]
 
-	summary := m.summarize(ctx, older)
+	summary := m.summarize(ctx, sessionID, older)
 
 	result := make([]ChatMessage, 0, len(recent)+2)
-	result = append(result, ChatMessage{
-		ID:      fmt.Sprintf("msg_summary_%s", sessionID),
-		Role:    "system",
-		Content: "Prior Conversation Summary:\n" + summary,
-	})
+	if summary != "" {
+		result = append(result, ChatMessage{
+			ID:      fmt.Sprintf("msg_summary_%s", sessionID),
+			Role:    "system",
+			Content: "Prior Conversation Summary:\n" + summary,
+		})
+	}
 	if facts != "" {
 		result = append(result, ChatMessage{Role: "system", Content: facts})
 	}
@@ -79,7 +86,29 @@ func (m *RollingWindowMemory) Process(ctx context.Context, sessionID string, his
 	return m.enforceTokenBudget(result)
 }
 
-func (m *RollingWindowMemory) summarize(ctx context.Context, older []ChatMessage) string {
+func (m *RollingWindowMemory) summarize(ctx context.Context, sessionID string, older []ChatMessage) string {
+	// Sealed segments first: their summaries were computed once at seal time and are
+	// reused byte for byte, so this part of the prompt does not change between turns.
+	var sealed []string
+	covered := 0
+	if m.Segments != nil && sessionID != "" {
+		// Same normalisation as the writer (chatArchiveTaskID): a double prefix here
+		// would make the segment summaries invisible, silently, forever.
+		sealed, covered = m.Segments.SealedSummariesFor(chatArchiveTaskID(sessionID))
+	}
+	var parts []string
+	parts = append(parts, sealed...)
+	if body := m.summarizeText(ctx, olderAfterSealed(older, covered)); body != "" {
+		parts = append(parts, body)
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+// summarizeText compresses the turns not yet accounted for by a sealed segment.
+func (m *RollingWindowMemory) summarizeText(ctx context.Context, older []ChatMessage) string {
+	if len(older) == 0 {
+		return ""
+	}
 	var olderText strings.Builder
 	for _, msg := range older {
 		olderText.WriteString(msg.Role)
@@ -105,9 +134,36 @@ func (m *RollingWindowMemory) summarize(ctx context.Context, older []ChatMessage
 		} else if resp == nil || resp.Text == "" {
 			log.Printf("WARN: chat_memory: summary model returned empty response, using semantic pruning")
 		}
-		return core.ApplySemanticPruning(text)
+		return extractiveFallback(text)
+	}
+	// Fidelity gate (CHAT_LONG_CONTEXT_SEGMENTS_AND_FIDELITY.md §P2): a summary the
+	// model rewrote is not trusted to have kept the strings later turns depend on.
+	// Paths must all survive, numbers mostly. When they do not, the extractive path
+	// is used instead — it copies from the input, so it cannot invent anything, and a
+	// slightly less fluent summary beats one that turned a path into "the config
+	// file".
+	if ok, missing := core.VerifySummaryFidelity(text, resp.Text); !ok {
+		log.Printf("WARN: chat_memory: summary lost fidelity anchor(s) after compression: %v; "+
+			"using semantic pruning", missing)
+		return extractiveFallback(text)
 	}
 	return resp.Text
+}
+
+// extractiveFallback prunes by construction and then reports when the prune lost
+// something too.
+//
+// The second check is not paranoia: ApplySemanticPruning keeps the head and tail
+// paragraphs and DROPS low-density middle ones, so it is extractive but not lossless.
+// Without this line the operator sees "degraded to pruning" and assumes the anchors
+// survived; with it, a conversation whose anchor sat in a dropped paragraph says so.
+func extractiveFallback(text string) string {
+	pruned := core.ApplySemanticPruning(text)
+	if ok, missing := core.VerifySummaryFidelity(text, pruned); !ok {
+		log.Printf("WARN: chat_memory: extractive fallback also lost anchor(s) %v — the context "+
+			"window is too small for this conversation's content", missing)
+	}
+	return pruned
 }
 
 func (m *RollingWindowMemory) enforceTokenBudget(msgs []ChatMessage) []ChatMessage {
@@ -196,7 +252,10 @@ type FactCache struct {
 }
 
 var (
-	factPathRe   = regexp.MustCompile(`(?:/[a-zA-Z0-9_./-]{3,}|[A-Za-z]:\\[a-zA-Z0-9_\\.-]{3,})`)
+	// One definition of "looks like a path" for this package and for the summary
+	// fidelity anchors in core: the two used to be separate literals, which is the
+	// drift S5 spent a commit undoing for the secret regexes.
+	factPathRe   = core.PathLikeRe
 	factPreferRe = regexp.MustCompile(`(?i)(?:I (?:prefer|use|like|need)|using)\s+([a-zA-Z0-9_-]{2,20})`)
 )
 

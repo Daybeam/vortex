@@ -12,6 +12,7 @@ import (
 	"github.com/daybeam/vortex/core"
 	"github.com/daybeam/vortex/core/sieve"
 	"github.com/daybeam/vortex/core/stream"
+	"github.com/daybeam/vortex/pkg/sessionbudget"
 	"github.com/daybeam/vortex/providers"
 	"github.com/daybeam/vortex/schemas"
 	"github.com/daybeam/vortex/store"
@@ -37,7 +38,7 @@ type ChatMessage struct {
 	// message down to this one.
 	ForkedFrom string    `json:"forked_from,omitempty"`
 	SenderID   string    `json:"sender_id,omitempty"` // individual sender in group chats
-	Role       string    `json:"role"` // "user" | "assistant" | "tool"
+	Role       string    `json:"role"`                // "user" | "assistant" | "tool"
 	Content    string    `json:"content"`
 	CreatedAt  time.Time `json:"created_at,omitempty"`
 }
@@ -165,6 +166,12 @@ type ChatHarness struct {
 	// token masked in this turn can be restored in a later one (the vault is
 	// keyed by it). Set by prepareRun; never read outside a run.
 	runTaskID string
+	// destructiveAuthorized records that the user's own message in THIS run asked for
+	// a destructive command, which is the only thing that lifts the guard
+	// (core.DestructiveGuardMessage). Rewritten by prepareRun from the last user
+	// message on every run: carrying the previous turn's consent into this one would
+	// turn a one-time "yes, wipe it" into a standing permission.
+	destructiveAuthorized bool
 	// MaxOutputTokens caps the output tokens per LLM call. 0 = default 2048.
 	// (ADDED 2026-10-28: previously hardcoded to 2048 with no config wiring
 	// — harness-bench report §4.1.)
@@ -219,6 +226,15 @@ type ChatHarness struct {
 	// user-driven turn, reported as "na"). Set by prepareWakeHarness.
 	WakeSource string
 
+	// Budget is the session's shared request pool (pkg/sessionbudget). Non-nil in a chat
+	// session; nil everywhere else (tests, non-chat callers), which makes every charge a
+	// no-op and keeps the old behaviour byte for byte.
+	//
+	// It is charged at the provider boundary by providers.BudgetProvider, not here: this
+	// field only says which ledger the turn belongs to. See
+	// docs/plan/WAKE_RESERVE_REQUEST_ACCOUNTING_PLAN-2026-12-22.md §9.
+	Budget *sessionbudget.Ledger
+
 	// PendingSteer (ADDED 2026-10-10): non-blocking plan-drift correction
 	// message. When non-empty, it is appended to the last tool result in
 	// the current batch so the model sees it on the next turn.
@@ -250,6 +266,19 @@ type ChatHarness struct {
 	// for topic segmentation (STAY/SEAL decisions). See CONTEXT_ARCHIVE_TOPIC_SEGMENTATION_DESIGN.md §3.1.
 	Segments       *core.SegmentManager
 	SkillQuickPath func(query string) *QuickPathMatch // verified-skill quick path hook
+
+	// MemoryItemTTL is how long an archived chat turn may live before the archive's
+	// TTL sweep removes it (0 = keep forever). Chat turns are the least precious
+	// thing in the archive and the only kind nobody ever asked for a retention
+	// policy on, so they were the only kind that never expired: the sweep exists
+	// (tools.InitArchive's 10-minute ticker) and had no chat-side producer.
+	//
+	// Absolute, not sliding: a turn that is recalled every day still expires this
+	// far after it was written. Making recall extend it needs a LastSeen semantics
+	// that does not exist yet (MEMORY_BELIEF_RECEIPTS P-B); until then, an absolute
+	// TTL that is honest about itself beats a "recently used" promise the archive
+	// cannot keep.
+	MemoryItemTTL time.Duration
 
 	// SpeechModeEnabled enables automatic sentence splitting and EvSpeech
 	// emission from the delta stream (design §2.1(b)). When true, each
@@ -296,11 +325,17 @@ func (h *ChatHarness) buildTurnContext(query, taskID string) string {
 	if h.Archive == nil || strings.TrimSpace(query) == "" {
 		return ""
 	}
+	// Standing constraints first: they are rules, not context, and they must appear
+	// even when nothing in the query resembles them (§P4). Rendered verbatim every
+	// turn, so a rule stated once keeps applying without being re-stated.
+	constraints := constraintReminder(h.Archive.PinnedFor(taskID))
+
 	forest, err := h.Archive.SearchForest(query, h.Embed, 5, 0.9, "", h.ProjectOf(taskID), taskID)
 	if err != nil || len(forest.Nodes) == 0 {
-		return ""
+		return constraints
 	}
 	var b strings.Builder
+	b.WriteString(constraints)
 	b.WriteString("\n\n## Relevant prior context\n")
 	for _, n := range forest.Nodes {
 		if n.Summary != "" {
@@ -349,6 +384,13 @@ func (h *ChatHarness) streamTurn(ctx context.Context, req providers.CompleteRequ
 		speechMode = NewSpeechMode(true)
 	}
 	ctx, prov := h.egressProvider(ctx)
+	// Charge this request to the session pool (§P2). Set here rather than in the provider
+	// because only the harness knows the two things the provider cannot derive: which
+	// session's ledger applies, and whether this turn is a wake (which is exempt from the
+	// floor — otherwise the reserve it protects could never be spent).
+	if h.Budget != nil {
+		ctx = sessionbudget.With(ctx, h.Budget, h.WakeSource != "", sessionbudget.RoleChatHarness)
+	}
 	resp, err := prov.StreamComplete(ctx, req, func(chunk string) error {
 		if chunk != "" {
 			if e := chunkDetector.Check(chunk); e != nil {
@@ -420,6 +462,65 @@ func (h *ChatHarness) streamTurn(ctx context.Context, req providers.CompleteRequ
 	return resp, err
 }
 
+// archivedTurn builds the MemoryItem a chat turn is archived as, including its TTL.
+//
+// One place so the retention policy cannot drift between the item and its
+// timestamp: both are taken from the same `now`, and a zero MemoryItemTTL means "no
+// expiry" (the pre-existing behaviour) rather than "expire immediately".
+func (h *ChatHarness) archivedTurn(sessionID, userQuery, assistantResponse string, vec []float32) core.MemoryItem {
+	now := time.Now()
+	archiveID := chatArchiveTaskID(sessionID)
+	item := core.MemoryItem{
+		TaskID:    archiveID,
+		NodeID:    archiveID + "_" + strconv.FormatInt(now.UnixNano(), 36),
+		Intent:    userQuery,
+		Summary:   assistantResponse,
+		Embedding: vec,
+		Timestamp: now,
+	}
+	if h.MemoryItemTTL > 0 {
+		expires := now.Add(h.MemoryItemTTL)
+		item.TTL = &expires
+	}
+	// A behavioural instruction is pinned and carries the predicate it governs, so it
+	// outlives the TTL that applies to ordinary turns and can be rendered every turn
+	// instead of waiting to be recalled by similarity (§P4).
+	if spec, isConstraint := core.AnnotateConstraint(userQuery); isConstraint {
+		item.Pinned = true
+		item.Constraint = &spec
+		// The flat key exists so two instructions about the same action retire each
+		// other. A spec with no pattern (process/style, or a whole-surface prohibition)
+		// has no shared key and therefore never supersedes anything — correct: those
+		// accumulate as standing rules rather than replacing one another.
+		if spec.Tool != "" && spec.Pattern != "" {
+			item.AppliesTo = spec.Tool + ":" + spec.Pattern
+		}
+	}
+	return item
+}
+
+// chatArchiveTaskID normalises a session or task id to the archive key the READ side
+// queries with.
+//
+// The bug this replaces: indexTurn blindly prefixed "chat_", while its caller passes an
+// id that already has it (chat_handlers.go builds taskID := "chat_" + sessionID), so
+// every chat turn was archived under "chat_chat_<session>" while buildTurnContext and
+// search_archive queried "chat_<session>". The read filter is TaskID equality, so chat
+// memory had been a write-only log — 203 rows in this workspace's real archive, not one
+// of them reachable by recall.
+//
+// Prefixing only when absent keeps direct callers (and the tests) working while making
+// production write what production reads.
+func chatArchiveTaskID(id string) string {
+	if id == "" {
+		return ""
+	}
+	if strings.HasPrefix(id, "chat_") {
+		return id
+	}
+	return "chat_" + id
+}
+
 func (h *ChatHarness) indexTurn(ctx context.Context, sessionID, userQuery, assistantResponse string) {
 	if h.Archive == nil || h.Embed == nil {
 		return
@@ -430,15 +531,17 @@ func (h *ChatHarness) indexTurn(ctx context.Context, sessionID, userQuery, assis
 	if embErr != nil {
 		return
 	}
-	if err := h.Archive.Append(core.MemoryItem{
-		TaskID:    "chat_" + sessionID,
-		NodeID:    "chat_" + sessionID + "_" + strconv.FormatInt(time.Now().UnixNano(), 36),
-		Intent:    userQuery,
-		Summary:   assistantResponse,
-		Embedding: vec,
-		Timestamp: time.Now(),
-	}); err != nil {
+	item := h.archivedTurn(sessionID, userQuery, assistantResponse, vec)
+	if err := h.Archive.Append(item); err != nil {
 		log.Printf("WARN: chat_harness: failed to archive memory item: %v", err)
+	} else if item.AppliesTo != "" {
+		// Retire older constraints on the same predicate, newest wins. After a
+		// successful append, so the new item exists and can be named as the superseder.
+		if n, err := h.Archive.SupersedePinned(item.TaskID, item.AppliesTo, item.NodeID); err != nil {
+			log.Printf("WARN: chat_harness: failed to supersede older constraints: %v", err)
+		} else if n > 0 {
+			log.Printf("[chat] superseded %d older constraint(s) on %s", n, item.AppliesTo)
+		}
 	}
 
 	// P1-8 (2026-10-10): Path A — feed the turn into the core.SegmentManager
@@ -446,12 +549,13 @@ func (h *ChatHarness) indexTurn(ctx context.Context, sessionID, userQuery, assis
 	// stays in the current segment or seals it and starts a new one.
 	// See docs/completed/CONTEXT_ARCHIVE_TOPIC_SEGMENTATION_DESIGN.md §3.1.
 	if h.Segments != nil {
+		scope := chatArchiveTaskID(sessionID)
 		h.Segments.AddItem(core.MemoryItem{
-			TaskID:    "chat_" + sessionID,
-			NodeID:    "chat_" + sessionID + "_" + strconv.FormatInt(time.Now().UnixNano(), 36),
+			TaskID:    scope,
+			NodeID:    scope + "_" + strconv.FormatInt(time.Now().UnixNano(), 36),
 			Intent:    userQuery,
 			Summary:   assistantResponse,
 			Timestamp: time.Now(),
-		}, "chat_"+sessionID)
+		}, scope)
 	}
 }

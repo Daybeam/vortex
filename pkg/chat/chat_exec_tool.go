@@ -71,6 +71,22 @@ func (h *ChatHarness) delegateReceipt(id string) string {
 }
 
 func (h *ChatHarness) execTool(ctx context.Context, name string, args map[string]any, taskID string) (string, error) {
+	// Destructive-command consent (§P4b). The refusal itself lives in the command-guard
+	// chain (core.BuiltinDestructiveCommandGuard), which every execution path already
+	// runs through; what only this layer knows is whether the USER asked for it in this
+	// turn. Carried on the context so the chain can honour it without a second check
+	// here that would drift from the first.
+	if h.destructiveAuthorized {
+		ctx = core.WithUserConsent(ctx, true)
+	}
+	// Scope for the constraint guard (§P4): which conversation's instructions apply, and
+	// against which root. Only this layer knows both — the session from the run, and the
+	// workspace the user actually works in (SessionRoot), not the per-task output dir.
+	// "This repo, not that one" is a prefix question that can only be answered here.
+	ctx = core.WithConstraintScope(ctx, core.ConstraintScopeContext{
+		SessionTaskID: taskID,
+		WorkspaceRoot: h.SessionRoot,
+	})
 	if name == "say" {
 		text, ok := args["text"].(string)
 		if !ok || text == "" {
@@ -216,8 +232,7 @@ func (h *ChatHarness) execTool(ctx context.Context, name string, args map[string
 	return out, err
 }
 
-// noteFileRead reports a successful read_file, by base name, to the API layer.
-//
+// noteFileRead reports a successful read_file, by base name, to the API layer.//
 // Only success counts: a read that failed showed the model an error message, not
 // the file, and telling the wake rule otherwise would drop a wake the turn
 // needed. Only read_file counts: execute_code can read anything through a shell
