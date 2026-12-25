@@ -219,6 +219,9 @@ func (h *ChatHandler) prepareWakeHarness(sessionID string, seed wakeSeed) *chat.
 	// afford: hCopy is a fresh run with a full MaxTurns, but the pool it draws
 	// from has already been charged for the delegation that caused this wake.
 	h.applyDelegatedUsage(sessionID, hCopy)
+	// The wake turn charges the same pool as the turn that caused it (§P2). Without this
+	// the wake would read a budget no one is spending from.
+	h.attachSessionLedger(sessionID, hCopy)
 	hCopy.SeedDelegatedTasks(h.delegatedTasksFor(sessionID))
 	isAdmin, _ := h.lastSubmitterAdmin.Load(sessionID)
 	admin, _ := isAdmin.(bool)

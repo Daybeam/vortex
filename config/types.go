@@ -98,9 +98,9 @@ const (
 // VisionCompressionConfig controls server-side image compression for VLM
 // attachments. See docs/completed/2026-12-02/HYBRID_VLM_STRATEGY_DESIGN.md §3, §5.
 type VisionCompressionConfig struct {
-	MaxEdge     int  `json:"max_edge,omitempty"`     // default 1568
-	MinEdge     int  `json:"min_edge,omitempty"`     // default 512
-	JPEGQuality int  `json:"jpeg_quality,omitempty"` // default 85
+	MaxEdge     int `json:"max_edge,omitempty"`     // default 1568
+	MinEdge     int `json:"min_edge,omitempty"`     // default 512
+	JPEGQuality int `json:"jpeg_quality,omitempty"` // default 85
 }
 
 // VisionFallbackConfig controls VLM captioning fallback when the primary
@@ -573,6 +573,12 @@ type SystemSettings struct {
 	// When > 0, oldest messages are dropped when the budget is exceeded.
 	// 0 = no token budget (disabled).
 	ChatMemoryMaxTokens int `json:"chat_memory_max_tokens,omitempty"`
+	// ChatMemoryItemTTL is how long an archived chat turn survives, as a Go duration
+	// string ("2160h" = 90 days, "0" = keep forever). Empty means the default.
+	//
+	// The archive's TTL sweep has always existed; before this field nothing on the
+	// chat side produced a TTL, so chat memory was the one kind that never expired.
+	ChatMemoryItemTTL string `json:"chat_memory_item_ttl,omitempty"`
 	// ChatMaxOutputTokens sets the max output tokens per LLM call in the chat
 	// agent loop. 0 = default 2048. (ADDED 2026-10-28: previously hardcoded
 	// to 2048 with no config wiring — harness-bench report §4.1.)
@@ -934,14 +940,14 @@ type RerankerConfig struct {
 //	  }
 //	}
 type SystemOneConfig struct {
-	BaseURL               string  `json:"base_url,omitempty"`
-	Model                 string  `json:"model,omitempty"`
-	APIKey                string  `json:"api_key,omitempty"`
-	Envelope              string  `json:"envelope,omitempty"` // "" | "cloudflare" | "gemini" (Gemini Decisions API, 2026-11-18)
-	EnableDecisionGate    bool    `json:"enable_decision_gate,omitempty"`
-	EnableToolRouter      bool    `json:"enable_tool_router,omitempty"`
-	EnableFailureClassify bool    `json:"enable_failure_classify,omitempty"`
-	EnableSieve           bool    `json:"enable_sieve,omitempty"`
+	BaseURL               string `json:"base_url,omitempty"`
+	Model                 string `json:"model,omitempty"`
+	APIKey                string `json:"api_key,omitempty"`
+	Envelope              string `json:"envelope,omitempty"` // "" | "cloudflare" | "gemini" (Gemini Decisions API, 2026-11-18)
+	EnableDecisionGate    bool   `json:"enable_decision_gate,omitempty"`
+	EnableToolRouter      bool   `json:"enable_tool_router,omitempty"`
+	EnableFailureClassify bool   `json:"enable_failure_classify,omitempty"`
+	EnableSieve           bool   `json:"enable_sieve,omitempty"`
 	// EnablePIIJudge turns System One into the semantic PII judge behind the
 	// egress sanitizer (pkg/gateway/pii_judge.go): the regex table keeps catching
 	// things with a SHAPE, and this answers the question it cannot — "is this

@@ -35,16 +35,16 @@ import (
 // what they already wanted.
 func cloneHarnessForRequest(src *chat.ChatHarness) *chat.ChatHarness {
 	h := chat.ChatHarness{
-		Provider:          src.Provider,
-		Model:             src.Model,
-		Role:              src.Role,
-		Archive:           src.Archive,
-		MemoryBank:        src.MemoryBank,
-		Embed:             src.Embed,
-		OutputBase:        src.OutputBase,
-		MaxTurns:          src.MaxTurns,
-		WakeReserve:       src.WakeReserve,
-		WakeReserveRatio:  src.WakeReserveRatio,
+		Provider:         src.Provider,
+		Model:            src.Model,
+		Role:             src.Role,
+		Archive:          src.Archive,
+		MemoryBank:       src.MemoryBank,
+		Embed:            src.Embed,
+		OutputBase:       src.OutputBase,
+		MaxTurns:         src.MaxTurns,
+		WakeReserve:      src.WakeReserve,
+		WakeReserveRatio: src.WakeReserveRatio,
 		// Session-level request accounting travels with the copy: it describes
 		// what the session already spent, which is a property of the session,
 		// not of the run about to start. wakeReserveDegraded is deliberately NOT
@@ -56,7 +56,7 @@ func cloneHarnessForRequest(src *chat.ChatHarness) *chat.ChatHarness {
 		// closes over the registry; dropping it on the copy would silently
 		// un-sanitize exactly the requests that go through the copy (which is
 		// all of them).
-		EgressSanitizer: src.EgressSanitizer,
+		EgressSanitizer:   src.EgressSanitizer,
 		MaxOutputTokens:   src.MaxOutputTokens,
 		SessionRoot:       src.SessionRoot,
 		Sieve:             src.Sieve,
@@ -65,6 +65,10 @@ func cloneHarnessForRequest(src *chat.ChatHarness) *chat.ChatHarness {
 		ReadinessGateSoft: src.ReadinessGateSoft,
 		DelegateStatus:    src.DelegateStatus,
 		Segments:          src.Segments,
+		MemoryItemTTL:     src.MemoryItemTTL,
+		// The pool is a property of the session, not of the run: a copy without it would
+		// charge nothing and read a budget that never moves.
+		Budget:            src.Budget,
 		MaxContextWindow:  src.MaxContextWindow,
 		SkillQuickPath:    src.SkillQuickPath,
 		AudioSink:         src.AudioSink,
