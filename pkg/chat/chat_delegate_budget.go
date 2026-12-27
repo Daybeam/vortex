@@ -5,6 +5,17 @@ const (
 	DefaultWakeReserveRatio = 0.10
 )
 
+// wakeReserveDisabled reports whether the wake reserve is switched off.
+//
+// Knob contract: 0 = package default (unchanged behavior), a NEGATIVE value on
+// either knob = reserve disabled outright (reserve 0). Before this there was no
+// way to express "off": chat_handler_init only forwarded v > 0, so 0 silently
+// fell back to DefaultWakeReserve (E5_STRESS_TEST_DESIGN §"已知限制": the off
+// arm had to use 1/0.01 instead of a true off).
+func (h *ChatHarness) wakeReserveDisabled() bool {
+	return h != nil && (h.WakeReserve < 0 || h.WakeReserveRatio < 0)
+}
+
 func (h *ChatHarness) CurrentTurn() int {
 	if h == nil {
 		return 0
@@ -46,6 +57,10 @@ func (h *ChatHarness) SubAgentBudgetCap() int {
 	ratio := h.WakeReserveRatio
 	if ratio <= 0 {
 		ratio = DefaultWakeReserveRatio
+	}
+	if h.wakeReserveDisabled() {
+		reserve = 0
+		ratio = 0
 	}
 	ratioReserve := int(float64(maxTurns) * ratio)
 	if ratioReserve > reserve {

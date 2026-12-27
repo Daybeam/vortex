@@ -8,6 +8,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/daybeam/vortex/core/obs"
 	"github.com/daybeam/vortex/pkg/observability"
+	"github.com/daybeam/vortex/pkg/sessionbudget"
 	"github.com/daybeam/vortex/schemas"
 	"github.com/daybeam/vortex/store"
 )
@@ -171,6 +172,17 @@ func (s *DirectedEngine) submitFastPath(inputs []schemas.StepInput, requireRevie
 		}
 
 		s.Mu.Unlock()
+
+		// Charge this step's requests to the conversation's shared pool (§P2).
+		// A single-step task skips buildStepSpawnRequest, which is where the DAG path
+		// attaches the ledger — so before this line a chat-delegated task
+		// (delegate_to_orchestrator always submits one step) charged NOTHING: the
+		// ledger read chat_harness:17 role_step:0 while the proxy attributed
+		// role_step:44 (wres-p2-on-r1, M4b gap=44). No session means no ledger
+		// (sessionbudget.For is a miss), so tasks submitted outside chat are unchanged.
+		if l, ok := sessionbudget.For(sessionID); ok {
+			ctx = sessionbudget.With(ctx, l, false, sessionbudget.RoleStep)
+		}
 
 		s.persistGraph(graph) // Re-enabled: needed for task visibility after restart (loadGraphs)
 		s.pinBaseline(taskID, inputs)

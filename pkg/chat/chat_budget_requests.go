@@ -63,6 +63,11 @@ func (h *ChatHarness) effectiveMaxTurns() int {
 // empirical floor for producing artifacts); that is a config choice, not a
 // silent default change.
 func (h *ChatHarness) wakeReserveRequests(maxTurns int) int {
+	// Off switch: a negative knob disables the reserve outright (see
+	// wakeReserveDisabled). 0 stays "use the package default".
+	if h.wakeReserveDisabled() {
+		return 0
+	}
 	reserve := DefaultWakeReserve
 	ratio := DefaultWakeReserveRatio
 	if h != nil {

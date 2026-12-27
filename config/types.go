@@ -584,7 +584,9 @@ type SystemSettings struct {
 	// to 2048 with no config wiring — harness-bench report §4.1.)
 	ChatMaxOutputTokens int `json:"chat_max_output_tokens,omitempty"`
 	// ChatMaxTurns caps the chat loop alone; 0 falls back to max_tool_turns, then 50.
-	// Wake reserve fields keep parent turns available; 0 uses package defaults.
+	// Wake reserve fields keep parent turns available; 0 uses package defaults,
+	// and a NEGATIVE value on either knob disables the reserve outright
+	// (off switch — before this, 0 silently meant "use default").
 	ChatMaxTurns     int     `json:"chat_max_turns,omitempty"`
 	WakeReserve      int     `json:"wake_reserve,omitempty"`
 	WakeReserveRatio float64 `json:"wake_reserve_ratio,omitempty"`
