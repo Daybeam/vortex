@@ -70,7 +70,14 @@ func (s *DirectedEngine) finishSuccessfulStep(ctx context.Context, graph *schema
 	// gate even when ExitCriteria is empty. O66: the condition now lives in
 	// auditGateNeeded (shared with the fast path) so a new verification field
 	// cannot be added at one site and forgotten at the other.
-	if step.Status == schemas.StepOK && auditGateNeeded(step) {
+	//
+	// Status is read under s.Mu: FulfillStep (delegation mode, another goroutine)
+	// writes step.Status under s.Mu, so an unlocked read here is a data race
+	// (caught by race CI in TestDelegationMode_DependencyChain).
+	s.Mu.RLock()
+	stepOK := step.Status == schemas.StepOK
+	s.Mu.RUnlock()
+	if stepOK && auditGateNeeded(step) {
 		if ok, reason, failType := s.verifyExitCriteria(ctx, graph, step, result); !ok {
 			if step.AutoRefineCount < step.MaxAutoRefine {
 				step.AutoRefineCount++
