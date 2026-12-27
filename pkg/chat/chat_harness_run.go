@@ -61,8 +61,9 @@ type chatRun struct {
 }
 
 // prepareRun performs the work that precedes the measured agent loop. A Tier-3
-// auto-delegation returns before loop statistics and archival defers are armed,
-// exactly as the original inline ordering did.
+// auto-delegation returns delegated=true before loop statistics are taken and
+// before Run arms its indexTurn defer; the run comes back too so Run can archive
+// the delegation receipt itself with the query it captured from history.
 func (h *ChatHarness) prepareRun(ctx context.Context, taskID string, history []ChatMessage, emit func(ChatEvent) error) (*chatRun, string, bool) {
 	maxTurns := h.MaxTurns
 	if maxTurns <= 0 {
@@ -129,7 +130,7 @@ func (h *ChatHarness) prepareRun(ctx context.Context, taskID string, history []C
 	appendTimeContext(r.messages, history)
 
 	if result, delegated := r.mountOversizedInput(); delegated {
-		return nil, result, true
+		return r, result, true
 	}
 	return r, "", false
 }

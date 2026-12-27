@@ -334,9 +334,17 @@ func (h *ChatHandler) submitChatTask(steps []schemas.StepInput, sessionID, owner
 	if err := h.validateSessionOwner(sessionID, ownerID); err != nil {
 		return "", err
 	}
-	return h.App.Scheduler.SubmitWithSessionIR(
+	id, err := h.App.Scheduler.SubmitWithSessionIR(
 		steps, nil, nil, nil, "", sessionID, chatWorkspaceRoot(h.Harness), 0, 0, ownerID,
 	)
+	// A successful hand-off is the session's first delegation, which arms the wake
+	// reserve floor (WAKE_RESERVE_REQUEST_ACCOUNTING_PLAN §9.5). Before this call the
+	// floor stays 0 and delegated steps can consume the whole pool — the starvation
+	// P2 exists to stop. Only on success: a rejected submit handed nothing off.
+	if err == nil {
+		h.armWakeFloor(sessionID)
+	}
+	return id, err
 }
 
 func (h *ChatHandler) validateSessionOwner(sessionID, ownerID string) error {
@@ -859,30 +867,11 @@ func (h *ChatHandler) ProcessMessage(ctx context.Context, req ChatRequest) ChatR
 			session.ClearAwaitingReply()
 			h.persistSession(session)
 
-			// ── Semantic Recall: index this turn in ContextArchive ───
-			// buildSystem's SearchForest already scopes by taskID =
-			// "chat_"+sessionID, so indexing here makes past turns
-			// retrievable for in-session semantic recall.
-			// Q5-3: a ceiling-truncated partial stays in the transcript but must
-			// never become retrievable knowledge.
-			if err == nil && !chat.IsTruncated(final) && harness.Archive != nil && harness.Embed != nil {
-				emb, embErr := harness.Embed.Embed(runCtx, req.Content)
-				if embErr != nil {
-					fmt.Fprintf(os.Stderr, "[chat] WARN: embedding failed for turn %s: %v\n", req.MessageID, embErr)
-				}
-				// audit fix L3: surface Archive.Append failure — previously swallowed,
-				// so semantic recall silently missed this turn with no signal.
-				if aerr := harness.Archive.Append(core.MemoryItem{
-					TaskID:    taskID,
-					NodeID:    req.MessageID,
-					Intent:    req.Content,
-					Summary:   final,
-					Embedding: emb,
-					Timestamp: time.Now(),
-				}); aerr != nil {
-					fmt.Fprintf(os.Stderr, "[chat] WARN: failed to index turn in ContextArchive: %v\n", aerr)
-				}
-			}
+			// Semantic Recall indexing is owned by ChatHarness.indexTurn — the single
+			// archival point (TTL, pin, constraints, Segments). The handler used to
+			// append a second, plain row per turn, which doubled context.jsonl and
+			// bypassed the TTL; that append was removed in
+			// CHAT_TURN_DOUBLE_ARCHIVE_APPEND §3 P1.
 		} else if err != nil {
 			// Non-partial error (e.g. context deadline exceeded, provider
 			// failure). Previously this was silently dropped — the turn

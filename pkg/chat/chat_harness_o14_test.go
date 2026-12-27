@@ -141,8 +141,13 @@ func TestChatHarnessO14TierThreeReturnSkipsLoopDefers(t *testing.T) {
 	if h.currentTurn != 0 {
 		t.Fatalf("currentTurn = %d after Tier-3 return, want 0", h.currentTurn)
 	}
-	if items := archiveItems(t, archive); len(items) != 0 {
-		t.Fatalf("Tier-3 early return indexed %d turns; want none", len(items))
+	// CHAT_TURN_DOUBLE_ARCHIVE_APPEND §3 P1 (2026-12-26) changed the archive half of
+	// this pin. The Tier-3 return still skips the loop's summary/index defers, but
+	// Run now archives the delegation receipt explicitly in its delegated branch:
+	// the handler's own Semantic Recall append that used to cover this turn is gone,
+	// so a 0 here would silently drop the receipt from the index.
+	if items := archiveItems(t, archive); len(items) != 1 {
+		t.Fatalf("Tier-3 delegated turn indexed %d turn(s); want exactly the 1 receipt row", len(items))
 	}
 	var got []string
 	for _, ev := range events {

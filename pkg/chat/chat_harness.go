@@ -352,6 +352,15 @@ func (h *ChatHarness) Run(ctx context.Context, taskID string, history []ChatMess
 
 	run, earlyOutput, delegated := h.prepareRun(ctx, taskID, history, emit)
 	if delegated {
+		// Tier-3 auto-delegation returns before the loop — and therefore before the
+		// indexTurn defer below is armed — but the receipt is still this turn's
+		// output. Archive it here so a delegated turn yields its one row through the
+		// same path as every other turn (archivedTurn: TTL, constraints, Segments);
+		// the handler's own Semantic Recall append that used to cover this turn is
+		// gone (CHAT_TURN_DOUBLE_ARCHIVE_APPEND §3 P1).
+		if run != nil && earlyOutput != "" && run.query != "" {
+			h.indexTurn(ctx, taskID, run.query, earlyOutput)
+		}
 		return earlyOutput, nil
 	}
 	run.initLoop()
@@ -522,14 +531,35 @@ func chatArchiveTaskID(id string) string {
 }
 
 func (h *ChatHarness) indexTurn(ctx context.Context, sessionID, userQuery, assistantResponse string) {
-	if h.Archive == nil || h.Embed == nil {
+	if h.Archive == nil {
 		return
 	}
-	embCtx, embCancel := context.WithTimeout(ctx, 30*time.Second) // audit L-MED-7: derive timeout from parent context to avoid goroutine leak
-	defer embCancel()
-	vec, embErr := h.Embed.Embed(embCtx, userQuery)
-	if embErr != nil {
+	// The single archival point, so the content-level vetoes live here too
+	// (CHAT_TURN_DOUBLE_ARCHIVE_APPEND §3 P1 moved the handler's gate in):
+	//   - a marked truncated partial is a half answer — indexing it would let it
+	//     outrank the complete answer that would have followed (Q5-3);
+	//   - [NO_REPLY] is a decision not to speak, not knowledge to recall.
+	if IsTruncated(assistantResponse) || IsNoReply(assistantResponse) {
 		return
+	}
+	// The embedding vector is an enhancer (vector recall), not a precondition. A
+	// deployment with no embedding provider configured — the eval harness is one —
+	// gets an error from Embed; this used to return right here, silently skipping
+	// Archive.Append, the TTL / pin / constraint annotation in archivedTurn, and
+	// Segments.AddItem (topic segmentation received no items at all). The handler
+	// path in pkg/api/chat_handlers.go already appends without a vector on an embed
+	// error; indexTurn must do the same. Segmentation is unaffected by the vector:
+	// AddItem never receives an Embedding and decides by Jaccard.
+	var vec []float32
+	if h.Embed != nil {
+		embCtx, embCancel := context.WithTimeout(ctx, 30*time.Second) // audit L-MED-7: derive timeout from parent context to avoid goroutine leak
+		defer embCancel()
+		v, embErr := h.Embed.Embed(embCtx, userQuery)
+		if embErr != nil {
+			log.Printf("WARN: chat_harness: embedding failed for turn; indexing without vector: %v", embErr)
+		} else {
+			vec = v
+		}
 	}
 	item := h.archivedTurn(sessionID, userQuery, assistantResponse, vec)
 	if err := h.Archive.Append(item); err != nil {
