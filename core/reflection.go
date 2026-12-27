@@ -193,6 +193,15 @@ func (re *ReflectionEngine) ReflectOnTask(lifecycleCtx context.Context, graph *s
 		re.logObservation("experience_graph_record_failed", graph.TaskID, err.Error())
 	}
 
+	// Belief receipts (MEMORY_BELIEF_RECEIPTS P-C): the CCR events emitted during the
+	// run name which existing nodes were injected into each step's prompt. Align them
+	// with the step's outcome and write the belief update back. After
+	// RecordExperienceGraph (so same-task nodes exist) and before RecordTaskCompletion
+	// (which kicks the debounced PersistAll that snapshots the node map).
+	if applied := re.applyInjectionAttribution(graph.TaskID, graph, records); applied > 0 {
+		re.logObservation("injection_attribution_applied", graph.TaskID, fmt.Sprintf("nodes=%d", applied))
+	}
+
 	// The task-level penalty gets the SAME complete set, for the same reason:
 	// the skills that failed live on steps the filtered slice below drops, so
 	// applying it from inside RecordTaskCompletion penalized the skills of

@@ -121,6 +121,9 @@ func (f *fakeExperienceStore) QueryDecisionPrecedents(ctx context.Context, inten
 }
 func (f *fakeExperienceStore) RecordSchemaRotQuarantine(id string) int { return 0 }
 func (f *fakeExperienceStore) ClearSchemaRotQuarantine(id string) int  { return 0 }
+func (f *fakeExperienceStore) RecordInjectionOutcome(nodeID string, success bool, evidence float64) bool {
+	return false
+}
 func (f *fakeExperienceStore) QueryJITCandidates(ctx context.Context, taskText string, minSamples int, minConfidence float64, limit int) []store.TaskPattern {
 	return nil
 }
@@ -136,14 +139,14 @@ func (f *fakeExperienceStore) GetFamilyStatsSnapshot() map[string]*store.FamilyS
 	}
 	return nil
 }
-func (f *fakeExperienceStore) GetTelemetrySnapshot(detailed bool) map[string]any      { return nil }
+func (f *fakeExperienceStore) GetTelemetrySnapshot(detailed bool) map[string]any { return nil }
 func (f *fakeExperienceStore) GetCompoundCandidates(ctx context.Context, minCount int, minSuccessRate float64) ([]*store.CooccurrenceEntry, error) {
 	return nil, nil
 }
 func (f *fakeExperienceStore) GetCooccurrencePartners(ctx context.Context, toolA string, minCount int) ([]*store.CooccurrenceEntry, error) {
 	return nil, nil
 }
-func (f *fakeExperienceStore) PruneByMetabolicROI() []string { return nil }
+func (f *fakeExperienceStore) PruneByMetabolicROI() []string       { return nil }
 func (f *fakeExperienceStore) MaybePromoteTerm(termID string) bool { return false }
 func (f *fakeExperienceStore) ScanForTermMerge() []string          { return nil }
 func (f *fakeExperienceStore) WaitAsyncSaves()                     {}

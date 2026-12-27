@@ -68,6 +68,9 @@ func InitDB(dbPath string) (*sql.DB, error) {
 	// MEMORY_BELIEF_RECEIPTS P-B (2026-12-26): last retrieval hit, so eviction
 	// orders by "last touched" instead of "last written".
 	_, _ = db.Exec(`ALTER TABLE experience_nodes ADD COLUMN last_seen DATETIME`)
+	// MEMORY_BELIEF_RECEIPTS P-C (2026-12-27): CCR injection attribution counters.
+	_, _ = db.Exec(`ALTER TABLE experience_nodes ADD COLUMN injected_count INTEGER DEFAULT 0`)
+	_, _ = db.Exec(`ALTER TABLE experience_nodes ADD COLUMN injected_failure_count INTEGER DEFAULT 0`)
 	_, _ = db.Exec(`ALTER TABLE generated_skills ADD COLUMN token_cost_total INTEGER DEFAULT 0`)
 	_, _ = db.Exec(`ALTER TABLE generated_skills ADD COLUMN avg_latency_ms REAL DEFAULT 0`)
 	_, _ = db.Exec(`ALTER TABLE generated_skills ADD COLUMN metabolic_roi REAL DEFAULT 1.0`)
@@ -413,7 +416,9 @@ func runMigrations(db *sql.DB) error {
 		embedding     BLOB,
 		embedding_model TEXT,
 		timestamp     DATETIME DEFAULT CURRENT_TIMESTAMP,
-		last_seen     DATETIME
+		last_seen     DATETIME,
+		injected_count INTEGER DEFAULT 0,
+		injected_failure_count INTEGER DEFAULT 0
 	);
 	CREATE INDEX IF NOT EXISTS idx_exp_nodes_task ON experience_nodes(task_id);
 	CREATE INDEX IF NOT EXISTS idx_exp_nodes_capability ON experience_nodes(capability);

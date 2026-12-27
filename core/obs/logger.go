@@ -193,8 +193,10 @@ type LogEvent struct {
 }
 
 type Logger struct {
-	logDir   string
-	ch       chan LogEvent
+	logDir string
+	ch     chan LogEvent
+	// flushCh carries Flush barriers to the writer goroutine (see Flush).
+	flushCh  chan chan struct{}
 	Mu       sync.Mutex
 	wg       sync.WaitGroup
 	closed   bool
@@ -233,6 +235,7 @@ func NewLogger(logDir string, sys *config.SystemSettings) (*Logger, error) {
 	l := &Logger{
 		logDir:                  logDir,
 		ch:                      make(chan LogEvent, 512),
+		flushCh:                 make(chan chan struct{}, 1),
 		System:                  sys,
 		dirCache:                make(map[string]bool),
 		fileSizeCache:           make(map[string]int64),
@@ -373,9 +376,59 @@ func (l *Logger) writer() {
 		}
 	}()
 	defer l.wg.Done()
-	for ev := range l.ch {
-		l.write(ev)
+	for {
+		select {
+		case ev, ok := <-l.ch:
+			if !ok {
+				return
+			}
+			l.write(ev)
+		case done := <-l.flushCh:
+			// Drain whatever was already queued before acknowledging, so a
+			// caller that logs then Flush then reads sees its own events.
+			for {
+				select {
+				case ev, ok := <-l.ch:
+					if !ok {
+						close(done)
+						return
+					}
+					l.write(ev)
+				default:
+					close(done)
+					goto waitNext
+				}
+			}
+		}
+	waitNext:
 	}
+}
+
+// Flush blocks until every event queued before the call has been written to disk.
+//
+// Log() enqueues to the writer goroutine and returns; a reader that wants to see
+// what was just logged (reflection reading the CCR events of the task that just
+// finished) needs this barrier first. A nil/closed logger, or one built without
+// NewLogger (no writer), returns immediately.
+func (l *Logger) Flush() {
+	if l == nil || l.flushCh == nil {
+		return
+	}
+	l.closedMu.RLock()
+	if l.closed {
+		l.closedMu.RUnlock()
+		return
+	}
+	done := make(chan struct{})
+	select {
+	case l.flushCh <- done:
+	default:
+		// Another Flush is already in flight; nothing more to wait for.
+		l.closedMu.RUnlock()
+		return
+	}
+	l.closedMu.RUnlock()
+	<-done
 }
 
 // recordFileSizeCacheEntry looks up or inserts a file size cache entry,

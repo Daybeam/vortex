@@ -39,6 +39,15 @@ type ExperienceNode struct {
 	// "old" means untouched rather than written long ago; node eviction orders by
 	// the later of LastSeen and Timestamp. Additive + omitempty.
 	LastSeen time.Time `json:"last_seen,omitempty"`
+
+	// Belief receipts (MEMORY_BELIEF_RECEIPTS P-C, 2026-12-27): CCR injection
+	// attribution. A node whose text was injected into a step prompt that then
+	// SUCCEEDED is corroborated — InjectedCount is both the counter and the sample
+	// size of the confidence sliding average. A step that FAILED only bumps the
+	// soft counter: a failed step is not proof the injected belief caused it.
+	// Additive + omitempty.
+	InjectedCount        int `json:"injected_count,omitempty"`
+	InjectedFailureCount int `json:"injected_failure_count,omitempty"`
 }
 
 // nodeLastTouched is the ordering time node eviction should use: the last

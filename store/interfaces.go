@@ -227,6 +227,9 @@ type IExperienceStore interface {
 	// (suspend, never delete).
 	RecordSchemaRotQuarantine(id string) int
 	ClearSchemaRotQuarantine(id string) int
+	// Belief receipts (MEMORY_BELIEF_RECEIPTS P-C): CCR injection attribution —
+	// corroborate on success (slide Confidence), soft-count on failure.
+	RecordInjectionOutcome(nodeID string, success bool, evidence float64) bool
 
 	// JIT & Maintenance
 	QueryJITCandidates(ctx context.Context, taskText string, minSamples int, minConfidence float64, limit int) []TaskPattern
