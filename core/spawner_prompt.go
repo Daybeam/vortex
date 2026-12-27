@@ -109,6 +109,12 @@ func (s *Spawner) buildSystemPrompt(
 	if s.archive != nil {
 		s.pa.SetArchive(s.archive)
 	}
+	// G7: SetFoldEngine ran at init, when this lazily-created assembler did not exist
+	// yet — mirror what SetArchive does above, or the injected fold engine would never
+	// reach the one Build path production uses.
+	if s.foldEngine != nil {
+		s.pa.SetFoldEngine(s.foldEngine)
+	}
 	s.pa.SetOutputBase(s.outputBase) // D4: enable workspace path injection
 	s.pa.SetRecentInteractions(trace)
 	return s.pa.Build(ctx, hub, role, skillIDs, capability, providerCfg, toolConstraints, mergedContext, fewShots, isolation, precedents, taskText, latestError, taskID, stepID)

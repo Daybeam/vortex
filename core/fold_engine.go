@@ -54,8 +54,16 @@ type FoldBlock struct {
 
 // FoldState tracks the fold state for one taskScope.
 type FoldState struct {
-	Blocks       []*FoldBlock `json:"blocks"`
-	FoldBaseline int          `json:"fold_baseline"` // sealed segment count at last fold
+	Blocks []*FoldBlock `json:"blocks"`
+	// FoldBaseline is the manager-wide sealed count at the last fold. Diagnostic only:
+	// the decision "what is new" is made by Folded (see below), because the task-side
+	// manager is shared by every task and that count moves when ANOTHER task seals.
+	FoldBaseline int `json:"fold_baseline"`
+	// Folded is the set of segment IDs of THIS scope that have become FoldBlocks.
+	// Keyed by ID rather than an index: a baseline index into a list shared with other
+	// scopes would fold task A's segments into task B's prompt (and a broken loop that
+	// advanced the baseline past unprocessed segments could never fold them later).
+	Folded map[string]bool `json:"folded,omitempty"`
 }
 
 // FoldEngine manages incremental fold compression for chat context.
@@ -101,46 +109,64 @@ func (f *FoldEngine) SetSummarizer(fn func(*MemorySegment) string) {
 // a fold summary block into the prompt blocks. It should be called BEFORE
 // PromptBudgetEnforcer.EnforceBudget.
 //
+// "New" means: sealed segments of taskScope whose SegmentID is not yet in this scope's
+// Folded set — NOT "sealed since a baseline index", because the manager is shared by
+// every task on the task side and a manager-wide index would fold another task's
+// segments into this task's prompt (G7).
+//
 // If the total estimated tokens are within budget, blocks are returned
-// unchanged (no folding needed). Otherwise, sealed segments since
-// foldBaseline are folded into FoldBlocks and a summary block is inserted.
+// unchanged (no folding needed). Otherwise the new sealed segments are folded
+// into FoldBlocks, oldest first, until the budget is met, and a summary block is
+// inserted after the first block.
+//
+// The whole pass holds f.mu: steps of one DAG run concurrently and may build prompts
+// for the same task at the same time — the earlier code mutated state after unlocking.
 func (f *FoldEngine) FoldSealedSegments(
 	blocks []schemas.ContentBlock,
 	taskScope string,
 	budgetTokens int,
 ) []schemas.ContentBlock {
-	if f == nil || f.segMgr == nil {
+	if f == nil || f.segMgr == nil || taskScope == "" {
 		return blocks
 	}
 
 	f.mu.Lock()
+	defer f.mu.Unlock()
+
 	state := f.states[taskScope]
 	if state == nil {
 		state = &FoldState{}
 		f.states[taskScope] = state
 	}
-	f.mu.Unlock()
+	if state.Folded == nil {
+		state.Folded = make(map[string]bool)
+	}
 
-	sealedCount := f.segMgr.SealedCount()
-	if sealedCount <= state.FoldBaseline {
+	// Only this scope's sealed segments, and only those not folded already.
+	var newSealed []MemorySegment
+	for _, seg := range f.segMgr.SealedForScope(taskScope) {
+		if !state.Folded[seg.SegmentID] {
+			newSealed = append(newSealed, seg)
+		}
+	}
+	if len(newSealed) == 0 {
 		return blocks // no new sealed segments to fold
 	}
 
 	// Estimate current total tokens.
-	totalTokens := estimateFoldTokens(blocks)
-	if totalTokens <= budgetTokens {
+	baseTokens := estimateFoldTokens(blocks)
+	if baseTokens <= budgetTokens {
 		return blocks // within budget, no fold needed
 	}
 
-	// Get sealed segments since baseline.
-	newSealed := f.segMgr.GetSealedSince(state.FoldBaseline)
-	if len(newSealed) == 0 {
-		return blocks
-	}
-
-	// Fold from oldest new sealed segment until within budget.
+	// Fold from oldest new sealed segment until within budget. Only the segments
+	// actually folded are marked: an early break must leave the rest foldable on a
+	// later call (the old baseline advance skipped them permanently).
 	for i := range newSealed {
 		seg := &newSealed[i]
+		if state.Folded[seg.SegmentID] {
+			continue
+		}
 		summary := f.generateSummary(seg)
 
 		block := &FoldBlock{
@@ -154,17 +180,18 @@ func (f *FoldEngine) FoldSealedSegments(
 			CreatedAt:  time.Now(),
 		}
 		state.Blocks = append(state.Blocks, block)
+		state.Folded[seg.SegmentID] = true
 
 		// Check if we're now within budget after folding this segment.
 		// The fold summary is much smaller than the original messages,
 		// so each fold reduces the total.
 		foldText := f.buildFoldSummaryBlock(state.Blocks, taskScope)
-		if len(foldText.Text)/charsPerToken+estimateFoldTokens(blocks) <= budgetTokens {
+		if len(foldText.Text)/charsPerToken+baseTokens <= budgetTokens {
 			break
 		}
 	}
 
-	state.FoldBaseline = sealedCount
+	state.FoldBaseline = f.segMgr.SealedCount()
 
 	// Tier-2 merge if too many tier-1 blocks.
 	if len(state.Blocks) > tier2Trigger {

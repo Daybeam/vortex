@@ -1,8 +1,6 @@
 package chat
 
 import (
-	"strings"
-
 	"github.com/daybeam/vortex/core"
 )
 
@@ -24,43 +22,15 @@ import (
 // paths and numbers appear in the summary because they are appended to it, not because
 // a model remembered to copy them.
 
-const (
-	// segmentSummaryBodyMaxChars bounds the extractive part. The anchors are
-	// appended AFTER this cut, so truncation can never drop one.
-	segmentSummaryBodyMaxChars = 600
-	// maxAnchorsInSegmentSummary keeps one busy segment from turning its summary
-	// into a wall of identifiers.
-	maxAnchorsInSegmentSummary = 12
-)
-
 // SegmentSummarizer is the seal-time summarizer for chat topic segments.
 //
 // Deterministic for a given segment: the same items always produce the same bytes, so
 // a segment that does not change yields a summary that does not change — which is what
-// keeps the head of the prompt cacheable across turns.
+// keeps the head of the prompt cacheable across turns. The implementation lives in core
+// (core.SegmentSummarizer) because the task-side FoldEngine injects the same summarizer
+// (G7); this wrapper keeps the chat-side name and its tests.
 func SegmentSummarizer(seg *core.MemorySegment) string {
-	if seg == nil {
-		return ""
-	}
-	texts := seg.Texts()
-	text := strings.Join(texts, "\n\n")
-
-	body := strings.TrimSpace(core.ApplySemanticPruning(text))
-	if body == "" {
-		body = seg.TopicTitle
-	}
-	if len(body) > segmentSummaryBodyMaxChars {
-		body = strings.TrimSpace(body[:segmentSummaryBodyMaxChars]) + "…"
-	}
-
-	anchors := core.ExtractSummaryAnchors(text)
-	if len(anchors) == 0 {
-		return body
-	}
-	if len(anchors) > maxAnchorsInSegmentSummary {
-		anchors = anchors[:maxAnchorsInSegmentSummary]
-	}
-	return body + "\nAnchors: " + strings.Join(anchors, ", ")
+	return core.SegmentSummarizer(seg)
 }
 
 // olderAfterSealed drops the turns a set of sealed summaries already accounts for.

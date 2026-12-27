@@ -205,6 +205,53 @@ func (m *SegmentManager) GetSealedSince(n int) []MemorySegment {
 	return result
 }
 
+// SealedForScope returns the sealed segments of one taskScope, oldest first.
+//
+// This is what a shared manager must be asked when folding (G7): the task-side manager
+// serves every task in the process, and GetSealedSince counts manager-wide, so asking
+// "what sealed since my baseline" would hand task B the segments task A produced.
+func (m *SegmentManager) SealedForScope(taskScope string) []MemorySegment {
+	if m == nil || taskScope == "" {
+		return nil
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var out []MemorySegment
+	for i := range m.sealed {
+		if m.sealed[i].TaskScope == taskScope {
+			out = append(out, m.sealed[i])
+		}
+	}
+	return out
+}
+
+// DiscardScope drops every segment of one taskScope — the active one and its sealed
+// entries — after the task has terminated.
+//
+// Only the task-side manager uses this (see DirectedEngine.clearTaskFold): fold state for
+// a finished task is useless, and without dropping, the shared sealed list would grow
+// with every task ever run. sealedTotal stays monotonic; on a manager that discards,
+// GetSealedSince indices are no longer meaningful and nothing on the task side uses them
+// (FoldEngine keys folded work by segment ID per scope).
+func (m *SegmentManager) DiscardScope(taskScope string) {
+	if m == nil || taskScope == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.active, taskScope)
+	if len(m.sealed) == 0 {
+		return
+	}
+	kept := make([]MemorySegment, 0, len(m.sealed))
+	for _, seg := range m.sealed {
+		if seg.TaskScope != taskScope {
+			kept = append(kept, seg)
+		}
+	}
+	m.sealed = kept
+}
+
 // SealedSummariesFor returns the cached summaries of one scope's sealed segments,
 // oldest first, plus how many items they cover.
 //

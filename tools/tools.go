@@ -207,6 +207,16 @@ func (app *App) InitArchive(outputBase string) {
 	core.RegisterOrReplaceCommandGuard(core.NewConstraintGuard(app.Archive))
 	if app.Scheduler != nil {
 		app.Scheduler.SetArchive(app.Archive)
+		// Task-side fold (G7 of docs/completed/CHAT_LONG_CONTEXT_SEGMENTS_AND_FIDELITY.md):
+		// per-step archive items are fed to one in-memory segment manager keyed by
+		// taskID; FoldEngine folds a task's sealed segments into its prompt blocks and
+		// answers the decompress tool. No sealed file: a finished task's segments are
+		// discarded at terminal cleanup and the archive is the durable store decompress
+		// reads back from. The deterministic summarizer is injected so sealed segments
+		// and fold blocks carry real text, not the title placeholder.
+		taskSegments := core.NewSegmentManager("")
+		taskSegments.SetSummarizer(core.SegmentSummarizer)
+		app.Scheduler.SetTaskFold(taskSegments, core.NewFoldEngine(taskSegments, app.Archive, app.Logger))
 	}
 	if app.Registry != nil {
 		hub := core.NewContextHub(app.Registry, nil, app.ExpStore)

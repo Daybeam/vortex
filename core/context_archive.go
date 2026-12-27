@@ -76,7 +76,7 @@ type MemoryItem struct {
 	// A compact predicate rather than free-form scope: the read side must be able to
 	// match it against a concrete tool call, and a semantic description ("be careful
 	// with git") cannot be matched deterministically. See
-	// docs/plan/CHAT_LONG_CONTEXT_SEGMENTS_AND_FIDELITY.md §P4.
+	// docs/completed/CHAT_LONG_CONTEXT_SEGMENTS_AND_FIDELITY.md §P4.
 	//
 	// Derived from Constraint below and kept as the flat key the supersede path
 	// compares on, so two instructions about the same action can retire each other.
