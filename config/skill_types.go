@@ -85,6 +85,21 @@ type Skill struct {
 	// Zero value means the skill was not staged (native or already promoted).
 	StagedAt time.Time `json:"staged_at,omitempty"`
 
+	// ContentDigest is the SHA-256 hex of the skill's content-bearing bytes
+	// (SKILL.md / prompt body + manifest file list). Computed by importers via
+	// core.ComputeSkillContentDigest; empty means "not yet computed" and
+	// core.SkillDigest falls back to computing it on the fly.
+	// Approved content is what gets promoted — see P1 of
+	// docs/plan/SKILL_PROVENANCE_AND_SEP2640.md.
+	ContentDigest string `json:"content_digest,omitempty"`
+
+	// ApprovedDigest is the ContentDigest recorded when a human promoted the
+	// skill via promote_skill (P3 of docs/plan/SKILL_PROVENANCE_AND_SEP2640.md).
+	// Approval binds content, not the name: if the discovery syncer later sees
+	// a different digest for this ID, it demotes the skill back to PendingSkills
+	// for re-approval. Empty for skills never promoted through the gate.
+	ApprovedDigest string `json:"approved_digest,omitempty"`
+
 	Filter filters.ToolFilter `json:"-"`
 }
 
@@ -94,4 +109,9 @@ type SkillManifest struct {
 	References []string `json:"references,omitempty"` // "references/xxx.md"
 	Scripts    []string `json:"scripts,omitempty"`    // "scripts/xxx.sh"
 	Assets     []string `json:"assets,omitempty"`     // "assets/xxx.png"
+
+	// FileDigests maps each manifest file (relative path, forward slashes) to
+	// its SHA-256 hex. Filled by scanSkillDir; feeds ContentDigest so a changed
+	// reference/script/asset changes the skill's content identity.
+	FileDigests map[string]string `json:"file_digests,omitempty"`
 }

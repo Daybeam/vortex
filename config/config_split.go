@@ -59,6 +59,12 @@ func loadSplitFiles(configPath string, sl *SplitLayout, cfg *Config) {
 	loadSection(filepath.Join(dir, sl.MCPs), &cfg.MCPs)
 	loadSection(filepath.Join(dir, sl.Roles), &cfg.Roles)
 	loadSection(filepath.Join(dir, sl.RoleGroups), &cfg.RoleGroups)
+	// V4 restart path (REAL_MODEL_VERIFICATION_MATRIX §7.2): writeSplit has
+	// always written sl.Skills, but the read side never loaded it. That only
+	// worked by coincidence when sl.Skills was the default workspace/skills/,
+	// which loadSkillsLocked scans separately; any other split skills dir lost
+	// every skill (and its content_digest/approved_digest) on restart.
+	loadSection(filepath.Join(dir, sl.Skills), &cfg.Skills)
 	loadSection(filepath.Join(dir, sl.SOPs), &cfg.SOPs)
 }
 

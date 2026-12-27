@@ -235,6 +235,8 @@ func (d *DiscoverySyncer) SyncAll() {
 func (d *DiscoverySyncer) ingestSkills(items []DiscoveredItem, source DiscoverySource) {
 	skillCount := 0
 	pendingCount := 0
+	collisionCount := 0
+	reapprovalCount := 0
 
 	for _, item := range items {
 		if item.Kind != DiscoveryKindSkill {
@@ -260,7 +262,64 @@ func (d *DiscoverySyncer) ingestSkills(items []DiscoveredItem, source DiscoveryS
 				// have the full path.
 				skill.Source = config.SourceExternalDynamic
 			}
+			// G2 (docs/plan/SKILL_PROVENANCE_AND_SEP2640.md P2): this direct-write
+			// branch used to be last-wins with zero trace. Approval binds content:
+			// an existing definition with the same digest is an idempotent
+			// refresh; a different digest is refused (existing kept) and announced
+			// via EventSkillIDCollision so the conflict is visible.
 			d.registry.Mu.Lock()
+			existing, exists := d.registry.Skills[skill.ID]
+			if exists && existing != nil {
+				oldDigest := SkillDigest(existing)
+				newDigest := SkillDigest(skill)
+				// P3 (docs/plan/SKILL_PROVENANCE_AND_SEP2640.md): approval binds
+				// content, not the name. A skill that went through promote_skill
+				// (ApprovedDigest set) whose incoming content no longer matches
+				// the approved digest is demoted back to staging and announced
+				// for re-approval instead of being refreshed.
+				if existing.ApprovedDigest != "" && existing.ApprovedDigest != newDigest {
+					delete(d.registry.Skills, skill.ID)
+					if d.registry.PendingSkills == nil {
+						d.registry.PendingSkills = make(map[string]*config.Skill)
+					}
+					skill.ApprovedDigest = ""
+					skill.StagedAt = time.Now()
+					d.registry.PendingSkills[skill.ID] = skill
+					d.registry.Mu.Unlock()
+					reapprovalCount++
+					if d.logger != nil {
+						d.logger.Log(EventSkillReapprovalRequired, source.Name(), skill.ID, map[string]any{
+							"skill_id":        skill.ID,
+							"approved_digest": existing.ApprovedDigest,
+							"incoming_digest": newDigest,
+							"existing_source": string(existing.Source),
+							"incoming_source": string(skill.Source),
+							"action":          "demoted from Skills to PendingSkills; re-approval required",
+						})
+					}
+					continue
+				}
+				if oldDigest == newDigest {
+					// Same content: keep the approval marker on the refreshed copy
+					// (the incoming item never went through promote_skill).
+					skill.ApprovedDigest = existing.ApprovedDigest
+				}
+				if oldDigest != newDigest {
+					d.registry.Mu.Unlock()
+					collisionCount++
+					if d.logger != nil {
+						d.logger.Log(EventSkillIDCollision, source.Name(), skill.ID, map[string]any{
+							"skill_id":        skill.ID,
+							"existing_digest": oldDigest,
+							"incoming_digest": newDigest,
+							"existing_source": string(existing.Source),
+							"incoming_source": string(skill.Source),
+							"action":          "refused incoming definition; existing skill kept",
+						})
+					}
+					continue
+				}
+			}
 			d.registry.Skills[skill.ID] = skill
 			d.registry.Mu.Unlock()
 			skillCount++
@@ -275,11 +334,18 @@ func (d *DiscoverySyncer) ingestSkills(items []DiscoveredItem, source DiscoveryS
 		}
 	}
 
-	if d.logger != nil && (skillCount > 0 || pendingCount > 0) {
-		d.logger.Log("EventDiscoverySkillsIngested", source.Name(), "", map[string]any{
+	if d.logger != nil && (skillCount > 0 || pendingCount > 0 || collisionCount > 0 || reapprovalCount > 0) {
+		detail := map[string]any{
 			"direct_count":  skillCount,
 			"pending_count": pendingCount,
-		})
+		}
+		if collisionCount > 0 {
+			detail["collision_count"] = collisionCount
+		}
+		if reapprovalCount > 0 {
+			detail["reapproval_count"] = reapprovalCount
+		}
+		d.logger.Log("EventDiscoverySkillsIngested", source.Name(), "", detail)
 	}
 }
 

@@ -219,5 +219,8 @@ func discoveredItemToSkill(item DiscoveredItem) *config.Skill {
 		skill.SkillDir = item.SkillDir
 		skill.Manifest = scanSkillDir(item.SkillDir)
 	}
+	// P1 (docs/plan/SKILL_PROVENANCE_AND_SEP2640.md): content identity for the
+	// promote_skill / syncer collision gates.
+	skill.ContentDigest = ComputeSkillContentDigest(skill)
 	return skill
 }
