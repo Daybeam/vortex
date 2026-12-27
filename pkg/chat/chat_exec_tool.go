@@ -81,11 +81,12 @@ func (h *ChatHarness) execTool(ctx context.Context, name string, args map[string
 	}
 	// Scope for the constraint guard (§P4): which conversation's instructions apply, and
 	// against which root. Only this layer knows both — the session from the run, and the
-	// workspace the user actually works in (SessionRoot), not the per-task output dir.
-	// "This repo, not that one" is a prefix question that can only be answered here.
+	// workspace the user actually works in: this request's declared WorkingDir (§P4c)
+	// when the client supplied one, else SessionRoot. "This repo, not that one" is a path
+	// question that can only be answered here, at action time.
 	ctx = core.WithConstraintScope(ctx, core.ConstraintScopeContext{
 		SessionTaskID: taskID,
-		WorkspaceRoot: h.SessionRoot,
+		WorkspaceRoot: h.constraintWorkspaceRoot(),
 	})
 	if name == "say" {
 		text, ok := args["text"].(string)

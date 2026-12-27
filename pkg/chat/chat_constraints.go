@@ -21,10 +21,18 @@ import (
 
 // constraintReminder renders pinned constraints as the tail block the model reads before
 // planning. Empty when there is nothing to say.
-func constraintReminder(items []core.MemoryItem) string {
+//
+// scope is the turn's own place (session id + working root). A workspace-scoped rule is
+// rendered only where it applies (§P4c): showing repo A's rule while the user works in
+// repo B is the opposite of the "这个仓库可以、那个不行" the scope exists for — the model
+// would follow a rule that the guard will not even enforce there.
+func constraintReminder(items []core.MemoryItem, scope core.ConstraintScopeContext) string {
 	var lines []string
 	for _, it := range items {
 		if it.Constraint == nil {
+			continue
+		}
+		if !core.ConstraintAppliesTo(*it.Constraint, scope) {
 			continue
 		}
 		lines = append(lines, renderConstraint(*it.Constraint))

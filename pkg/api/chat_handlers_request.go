@@ -66,6 +66,9 @@ func cloneHarnessForRequest(src *chat.ChatHarness) *chat.ChatHarness {
 		DelegateStatus:    src.DelegateStatus,
 		Segments:          src.Segments,
 		MemoryItemTTL:     src.MemoryItemTTL,
+		// Repetition counts belong to the conversation, not the request: the tracker
+		// keys by sessionID, so sharing the pointer keeps counts across turns.
+		PatternCandidates: src.PatternCandidates,
 		// The pool is a property of the session, not of the run: a copy without it would
 		// charge nothing and read a budget that never moves.
 		Budget:            src.Budget,
@@ -104,6 +107,7 @@ func harnessForResolvedProvider(src *chat.ChatHarness, p providers.Provider, mod
 		Sieve:             src.Sieve,
 		Memory:            src.Memory,
 		ReadinessGateSoft: src.ReadinessGateSoft,
+		PatternCandidates: src.PatternCandidates,
 		MaxContextWindow:  maxContextWindow,
 	}
 }

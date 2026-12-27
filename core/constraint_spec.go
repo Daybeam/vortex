@@ -159,6 +159,12 @@ var (
 	// "stop using raw commands". The spec gets no pattern, so it renders every turn but
 	// enforces nothing — a rule that cannot be matched must not be allowed to block.
 	wholeToolPhrases = []string{"命令行", "裸命令", "裸写", "shell", "cli", "command line", "raw command", "raw shell"}
+
+	// workspaceScopeCues: wording that pins an instruction to ONE working root
+	// ("这个仓库里…", "in this repo…"). Deliberately narrow — an instruction without a
+	// cue stays session-scoped like every other, because a workspace rule nobody stated
+	// as one would silently stop applying the moment the user opens another folder.
+	workspaceScopeCues = regexp.MustCompile(`(?i)(?:这个|该|本|此|当前)\s*(?:仓库|项目|工程|工作区|代码库|repo(?:sitory)?)|this\s+(?:repo|repository|project|workspace|codebase)|in\s+(?:this|the current)\s+(?:repo|repository|workspace)`)
 )
 
 // AnnotateConstraint turns one instruction into a spec, or reports that the text is not
@@ -256,6 +262,34 @@ func AnnotateConstraint(text string) (ConstraintSpec, bool) {
 		return ConstraintSpec{Quote: quote, Kind: ConstraintProcess, Scope: ConstraintScopeSession, Confidence: 0.6}, true
 	}
 	return ConstraintSpec{}, false
+}
+
+// AnnotateConstraintInWorkspace is AnnotateConstraint plus the answer to "where does
+// this hold?" (§P4c): when the instruction itself names a working root ("这个仓库里…",
+// "in this repo…") AND the caller knows which directory the user is in, the spec is
+// stamped workspace-scoped with that root (canonicalised), so it stops applying in
+// another repository instead of following the conversation everywhere.
+//
+// Two fallbacks, both deliberate:
+//   - no workspace cue → session scope, exactly as before;
+//   - cue but no usable root (unknown, relative, missing) → session scope as well. A
+//     workspace spec with an empty root is treated as session-wide by the guard, so
+//     stamping it would be a lie in the data for no behavioural gain.
+func AnnotateConstraintInWorkspace(text, workspaceRoot string) (ConstraintSpec, bool) {
+	spec, ok := AnnotateConstraint(text)
+	if !ok {
+		return ConstraintSpec{}, false
+	}
+	if !workspaceScopeCues.MatchString(strings.TrimSpace(text)) {
+		return spec, true
+	}
+	root, ok := CanonicalWorkspaceRoot(workspaceRoot)
+	if !ok {
+		return spec, true
+	}
+	spec.Scope = ConstraintScopeWorkspace
+	spec.WorkspaceRoot = root
+	return spec, true
 }
 
 // MatchText reports whether text satisfies the spec's pattern, honouring its exceptions.

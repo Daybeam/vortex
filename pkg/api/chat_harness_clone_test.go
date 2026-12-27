@@ -64,6 +64,8 @@ var harnessCloneExcluded = map[string]string{
 	"pd":         "per-run state (arm, task id, block count), resolved and accumulated inside Run",
 	"UserTier":   "per-request state, set by ProcessMessage after cloning to gate TierPublic tool filtering",
 	"WakeSource": "per-request state, set by prepareWakeHarness after cloning to label the wake turn origin",
+	"WorkingDir": "per-request state, set by ProcessMessage after cloning from ChatRequest.WorkingDir: " +
+		"carrying it would let one request's folder scope the next request's constraints",
 }
 
 var harnessCloneCarried = []string{
@@ -71,7 +73,7 @@ var harnessCloneCarried = []string{
 	"MaxTurns", "WakeReserve", "WakeReserveRatio", "MaxOutputTokens", "SessionRoot", "Sieve", "Memory", "Attachments",
 	"RequestsUsedTotal", "RequestsByRole", "EgressSanitizer",
 	"ReadinessGateSoft", "Segments", "DelegateStatus", "MaxContextWindow",
-	"SkillQuickPath", "MemoryItemTTL", "Budget",
+	"SkillQuickPath", "MemoryItemTTL", "Budget", "PatternCandidates",
 	"AudioSink", "SpeechModeEnabled",
 	// Unexported — reflection cannot set a sentinel on it, so
 	// TestCloneHarnessForRequest_CarriesEveryField skips it by way of IsZero.

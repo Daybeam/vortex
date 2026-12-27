@@ -692,6 +692,18 @@ func (h *ChatHandler) ProcessMessage(ctx context.Context, req ChatRequest) ChatR
 	// shared pointer fields and a fresh mutex (vet-safe: avoids copying
 	// the sync.Mutex in ChatHarness.SteerLock).
 	hCopy := cloneHarnessForRequest(harness)
+	// Per-request working directory (§P4c): the root workspace-scoped constraints are
+	// stamped with and evaluated against for this turn. Canonicalised here and dropped
+	// when the value is not an existing absolute directory — an unusable path must fall
+	// back to SessionRoot, not become a root no real folder matches. Never used for path
+	// validation: SessionRoot stays the boundary of what chat tools may touch.
+	if wd := strings.TrimSpace(req.WorkingDir); wd != "" {
+		if canon, ok := core.CanonicalWorkspaceRoot(wd); ok {
+			hCopy.WorkingDir = canon
+		} else {
+			log.Printf("[chat] ignoring working_dir %q: not an existing absolute directory", wd)
+		}
+	}
 	// Remember WHICH harness answered this turn (role-bound or default) so the
 	// wake turn that this turn may schedule resumes as the same agent. Set
 	// before Run: the completion callback can fire while the turn is still

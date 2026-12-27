@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/daybeam/vortex/config"
@@ -123,7 +124,8 @@ type ChatHarness struct {
 	ScheduleExec func(action string, args map[string]any) (string, error)
 	MaxTurns     int
 	// WakeReserve and WakeReserveRatio keep part of the parent turn budget out
-	// of delegated work. Zero values use the package defaults.
+	// of delegated work. Zero values use the package defaults; a NEGATIVE value
+	// on either knob disables the reserve outright (see wakeReserveDisabled).
 	WakeReserve      int
 	WakeReserveRatio float64
 	currentTurn      int
@@ -182,6 +184,21 @@ type ChatHarness struct {
 	// When empty, behavior is unchanged (backward compatible).
 	// (ADDED 2026-10-28: harness-bench report §4.2.)
 	SessionRoot string
+	// WorkingDir is the directory the client declared the user is working in for THIS
+	// request (ChatRequest.WorkingDir, canonicalised by the API layer). It is the source
+	// for workspace-scoped constraints (§P4c): the root a "这个仓库里…" instruction is
+	// stamped with at write time, the root the guard evaluates at call time, and the root
+	// the turn context filters standing constraints by.
+	//
+	// Declared scope, NOT a permission: it is never used for path validation or
+	// resolution — SessionRoot stays the boundary of what chat tools may touch. Empty
+	// when the client did not supply one (Telegram and other channels never do); the
+	// scope then falls back to SessionRoot, which is the pre-P4c behaviour.
+	//
+	// Per-request state, set by ProcessMessage after cloning; not carried by
+	// cloneHarnessForRequest — a carried value would leak one request's folder into the
+	// next one's constraints.
+	WorkingDir string
 	// declaredArtifacts is the prompt's completion contract, parsed once at the
 	// start of Run. nil = no contract. Per-request state; harness is per request.
 	declaredArtifacts []string
@@ -280,6 +297,13 @@ type ChatHarness struct {
 	// cannot keep.
 	MemoryItemTTL time.Duration
 
+	// PatternCandidates counts repeated normalised query shapes per session and
+	// publishes EventChatPatternCandidate once per key at the threshold
+	// (CHAT_LONG_CONTEXT P5, observation only — never creates a skill). Shared by
+	// the per-request clones: the counts belong to the conversation, not the request,
+	// and the tracker keys them by session id. Nil = observation off.
+	PatternCandidates *PatternCandidateTracker
+
 	// SpeechModeEnabled enables automatic sentence splitting and EvSpeech
 	// emission from the delta stream (design §2.1(b)). When true, each
 	// streamTurn creates a fresh SpeechMode that buffers delta text,
@@ -321,14 +345,35 @@ func (h *ChatHarness) ProjectOf(taskID string) string {
 	return h.projectResolver(taskID)
 }
 
+// constraintWorkspaceRoot is the root workspace-scoped constraints are stamped with and
+// evaluated against: this request's declared WorkingDir when the client supplied one,
+// else SessionRoot — the process-level fallback every other channel gets, so deployments
+// that only ever set SessionRoot keep the pre-P4c behaviour byte for byte.
+//
+// Canonicalised whenever the path exists, so two spellings (or a symlink) of the same
+// directory compare equal on both the write and the read side.
+func (h *ChatHarness) constraintWorkspaceRoot() string {
+	for _, p := range []string{h.WorkingDir, h.SessionRoot} {
+		if c, ok := core.CanonicalWorkspaceRoot(p); ok {
+			return c
+		}
+	}
+	return strings.TrimSpace(h.SessionRoot)
+}
+
 func (h *ChatHarness) buildTurnContext(query, taskID string) string {
 	if h.Archive == nil || strings.TrimSpace(query) == "" {
 		return ""
 	}
 	// Standing constraints first: they are rules, not context, and they must appear
 	// even when nothing in the query resembles them (§P4). Rendered verbatim every
-	// turn, so a rule stated once keeps applying without being re-stated.
-	constraints := constraintReminder(h.Archive.PinnedFor(taskID))
+	// turn, so a rule stated once keeps applying without being re-stated. Workspace-
+	// scoped rules are filtered to the root this turn works in (§P4c): "这个仓库可以、
+	// 那个不行" must not show repo A's rule while the user is in repo B.
+	constraints := constraintReminder(h.Archive.PinnedFor(taskID), core.ConstraintScopeContext{
+		SessionTaskID: taskID,
+		WorkspaceRoot: h.constraintWorkspaceRoot(),
+	})
 
 	forest, err := h.Archive.SearchForest(query, h.Embed, 5, 0.9, "", h.ProjectOf(taskID), taskID)
 	if err != nil || len(forest.Nodes) == 0 {
@@ -471,6 +516,10 @@ func (h *ChatHarness) streamTurn(ctx context.Context, req providers.CompleteRequ
 	return resp, err
 }
 
+// chatArchiveNodeSeq disambiguates archived-turn NodeIDs minted in the same clock tick
+// (see archivedTurn).
+var chatArchiveNodeSeq atomic.Uint64
+
 // archivedTurn builds the MemoryItem a chat turn is archived as, including its TTL.
 //
 // One place so the retention policy cannot drift between the item and its
@@ -479,9 +528,14 @@ func (h *ChatHarness) streamTurn(ctx context.Context, req providers.CompleteRequ
 func (h *ChatHarness) archivedTurn(sessionID, userQuery, assistantResponse string, vec []float32) core.MemoryItem {
 	now := time.Now()
 	archiveID := chatArchiveTaskID(sessionID)
+	// The monotonic suffix: two turns archived within one clock tick (time.Now
+	// granularity on Windows is well above a nanosecond) would otherwise get the same
+	// NodeID, and SupersedePinned skips a "new" rule whose NodeID equals the old one's —
+	// the superseded rule then stayed active beside its replacement (flaky
+	// TestIndexTurn_LaterConstraintSupersedesEarlier, seen 2026-12-27).
 	item := core.MemoryItem{
 		TaskID:    archiveID,
-		NodeID:    archiveID + "_" + strconv.FormatInt(now.UnixNano(), 36),
+		NodeID:    archiveID + "_" + strconv.FormatInt(now.UnixNano(), 36) + "_" + strconv.FormatUint(chatArchiveNodeSeq.Add(1), 36),
 		Intent:    userQuery,
 		Summary:   assistantResponse,
 		Embedding: vec,
@@ -494,7 +548,7 @@ func (h *ChatHarness) archivedTurn(sessionID, userQuery, assistantResponse strin
 	// A behavioural instruction is pinned and carries the predicate it governs, so it
 	// outlives the TTL that applies to ordinary turns and can be rendered every turn
 	// instead of waiting to be recalled by similarity (§P4).
-	if spec, isConstraint := core.AnnotateConstraint(userQuery); isConstraint {
+	if spec, isConstraint := core.AnnotateConstraintInWorkspace(userQuery, h.constraintWorkspaceRoot()); isConstraint {
 		item.Pinned = true
 		item.Constraint = &spec
 		// The flat key exists so two instructions about the same action retire each
@@ -573,6 +627,10 @@ func (h *ChatHarness) indexTurn(ctx context.Context, sessionID, userQuery, assis
 			log.Printf("[chat] superseded %d older constraint(s) on %s", n, item.AppliesTo)
 		}
 	}
+
+	// CHAT_LONG_CONTEXT P5: the same shape of question asked repeatedly is a curation
+	// candidate — observed (log + event), never auto-promoted to a skill.
+	h.observePatternCandidate(sessionID, userQuery)
 
 	// P1-8 (2026-10-10): Path A — feed the turn into the core.SegmentManager
 	// for topic segmentation. The core.SegmentManager decides whether the item

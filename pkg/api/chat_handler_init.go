@@ -80,10 +80,12 @@ func NewChatHandler(app *tools.App) *ChatHandler {
 	wakeReserve := chat.DefaultWakeReserve
 	wakeReserveRatio := chat.DefaultWakeReserveRatio
 	if app.Registry != nil {
-		if v := app.Registry.System.WakeReserve; v > 0 {
+		// 0 = package default; negative = reserve disabled (off switch).
+		// Forward anything non-zero, not just positive values.
+		if v := app.Registry.System.WakeReserve; v != 0 {
 			wakeReserve = v
 		}
-		if v := app.Registry.System.WakeReserveRatio; v > 0 {
+		if v := app.Registry.System.WakeReserveRatio; v != 0 {
 			wakeReserveRatio = v
 		}
 	}
@@ -105,6 +107,7 @@ func NewChatHandler(app *tools.App) *ChatHandler {
 		Memory:            chatMem,
 		Segments:          segments,
 		MemoryItemTTL:     chatMemoryItemTTL(app.Registry),
+		PatternCandidates: chat.NewPatternCandidateTracker(),
 		ReadinessGateSoft: app.Registry.System.ReadinessGateSoft,
 		SkillQuickPath: func(query string) *chat.QuickPathMatch {
 			if app.ExpStore == nil || query == "" {

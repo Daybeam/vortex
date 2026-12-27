@@ -3,6 +3,8 @@ package core
 import (
 	"context"
 	"log"
+	"os"
+	"path/filepath"
 	"strings"
 )
 
@@ -89,7 +91,7 @@ func (g *ConstraintGuard) CheckContext(ctx context.Context, command string, args
 		if spec == nil || !spec.Enforceable() || spec.Kind != ConstraintActionDeny {
 			continue
 		}
-		if !specAppliesHere(*spec, scope) {
+		if !ConstraintAppliesTo(*spec, scope) {
 			continue
 		}
 		if !spec.MatchText(text) {
@@ -105,13 +107,20 @@ func (g *ConstraintGuard) CheckContext(ctx context.Context, command string, args
 	return CommandGuardResult{}
 }
 
-// specAppliesHere evaluates the scope against the call's own context.
+// ConstraintAppliesTo evaluates the scope against the call's own context.
 //
-// workspace specs are a path-prefix test against the root the call runs in: "this repo,
-// not that one" is exactly a prefix question. A spec whose root is unset is treated as
-// session-wide rather than silently global, because an annotation that failed to capture
-// the root should not become the widest possible rule.
-func specAppliesHere(spec ConstraintSpec, scope ConstraintScopeContext) bool {
+// Workspace specs are a containment test against the root the call runs in: "this repo,
+// not that one" is exactly a path question, and a call made in a subdirectory the user
+// opened from that repo is still in that repo. Containment is per path component, not a
+// string prefix: /a/repo does not cover /a/repo2. A spec whose root is unset — or a call
+// whose root is unknown — is treated as session-wide rather than silently global, because
+// an annotation that failed to capture the root should not become the widest possible
+// rule.
+//
+// Exported because the chat turn context asks the same question when deciding which
+// standing constraints to render: a rule that would not be enforced here should not be
+// shown here either.
+func ConstraintAppliesTo(spec ConstraintSpec, scope ConstraintScopeContext) bool {
 	switch spec.Scope {
 	case ConstraintScopeGlobal:
 		return true
@@ -119,18 +128,52 @@ func specAppliesHere(spec ConstraintSpec, scope ConstraintScopeContext) bool {
 		if spec.WorkspaceRoot == "" || scope.WorkspaceRoot == "" {
 			return true
 		}
-		return sameRoot(spec.WorkspaceRoot, scope.WorkspaceRoot)
+		return workspaceCovers(spec.WorkspaceRoot, scope.WorkspaceRoot)
 	default:
 		return true
 	}
 }
 
-func sameRoot(a, b string) bool {
+// workspaceCovers reports whether the call's root lies at or below the spec's root.
+func workspaceCovers(specRoot, callRoot string) bool {
 	norm := func(p string) string {
+		p = strings.TrimSpace(p)
 		p = strings.ReplaceAll(p, `\`, "/")
-		return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(p)), "/")
+		p = strings.TrimRight(p, "/")
+		return strings.ToLower(p)
 	}
-	return norm(a) == norm(b)
+	s, c := norm(specRoot), norm(callRoot)
+	if s == "" {
+		// The filesystem root ("/" or a bare drive) covers everything below it.
+		return true
+	}
+	if c == "" {
+		return false
+	}
+	return c == s || strings.HasPrefix(c, s+"/")
+}
+
+// CanonicalWorkspaceRoot turns a client-declared working directory into the one form
+// compared against workspace-scoped constraints: absolute, cleaned, symlink-resolved.
+//
+// Returns false for empty, relative, missing or non-directory input: a root that is not
+// a directory the process can see cannot be "where the user is", and a client-supplied
+// path that fails this check must fall back, not become a scope no real folder matches.
+// This is scope input only — it never widens what chat tools may read or write.
+func CanonicalWorkspaceRoot(path string) (string, bool) {
+	p := strings.TrimSpace(path)
+	if p == "" || !filepath.IsAbs(p) {
+		return "", false
+	}
+	real, err := filepath.EvalSymlinks(filepath.Clean(p))
+	if err != nil {
+		return "", false
+	}
+	info, err := os.Stat(real)
+	if err != nil || !info.IsDir() {
+		return "", false
+	}
+	return real, true
 }
 
 // ConstraintRefusal renders the block, quoting the instruction so a misread is visible.
