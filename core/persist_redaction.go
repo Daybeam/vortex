@@ -180,12 +180,23 @@ func persistenceRedactionActive() bool {
 //   - RootCause: summarised from failures, same class as LastError.
 //   - PendingDecisions[].Context: the payload a decision shows a human; it can
 //     embed step data.
+//   - Step.Task: on the delegated/fastpath submit path this is the caller's
+//     prompt, which can carry a credential restored on the chat side (A5
+//     delegated probe, 2026-12-26); it reached manifest.json in the clear.
+//   - ContextNode.Intent/Goal/Summary/Metadata: context_tree.root.intent is
+//     seeded from the same prompt, so the same restored value lands here.
 //
-// Deliberately NOT walked: DecisionNode.Reasoning/Outcome, ContextNode intents and
-// summaries, and SessionRoles/Skills/Providers. The first two are model-authored
-// text, which carries the tokens the provider saw rather than restored values; the
-// last is configuration, which has no vault entries. If either stops being true,
-// this is the list to revisit.
+// Deliberately NOT walked: DecisionNode.Reasoning/Outcome, and
+// SessionRoles/Skills/Providers. Reasoning/Outcome is model-authored text,
+// which carries the tokens the provider saw rather than restored values;
+// configuration has no vault entries. If either stops being true, this is the
+// list to revisit.
+//
+// Note: the FIRST persistGraph on submit runs before any provider call has
+// created the task's vault, so it cannot remask Step.Task yet; the terminal
+// persist overwrites manifest.json once the vault exists. A task that never
+// reaches a terminal persist can therefore still leave its initial manifest in
+// the clear.
 //
 // The copy is shallow on purpose: Steps and PendingDecisions get fresh maps and
 // structs because their fields are rewritten, while the pointer/slice fields that
@@ -210,10 +221,33 @@ func remaskGraphForPersistence(graph *schemas.TaskGraph, taskID string) *schemas
 				continue
 			}
 			copied := *step
+			copied.Task = remaskForPersistence(taskID, step.Task)
 			copied.LastError = remaskForPersistence(taskID, step.LastError)
 			steps[id] = &copied
 		}
 		out.Steps = steps
+	}
+
+	if len(graph.ContextTree) > 0 {
+		nodes := make(map[string]*schemas.ContextNode, len(graph.ContextTree))
+		for id, node := range graph.ContextTree {
+			if node == nil {
+				nodes[id] = nil
+				continue
+			}
+			copied := *node
+			copied.Intent = remaskForPersistence(taskID, node.Intent)
+			copied.Goal = remaskForPersistence(taskID, node.Goal)
+			copied.Summary = remaskForPersistence(taskID, node.Summary)
+			if node.Metadata != nil {
+				copied.Metadata = remaskValue(node.Metadata, taskID).(map[string]any)
+			}
+			if node.LocalSymbolIndex != nil {
+				copied.LocalSymbolIndex = remaskValue(node.LocalSymbolIndex, taskID).(map[string]any)
+			}
+			nodes[id] = &copied
+		}
+		out.ContextTree = nodes
 	}
 
 	if len(graph.PendingDecisions) > 0 {
