@@ -78,6 +78,12 @@ const (
 	// precedentsTopN is the hard cap on injected precedents (§4.2).
 	precedentsTopN = 2
 
+	// schemaRotSuspendThreshold is how many consecutive schema-gate refusals
+	// suspend a decision precedent from candidate selection (MEMORY_BELIEF_RECEIPTS
+	// P-A: suspend, never delete — the counter resets when the recorded schema
+	// matches again, e.g. after a tool rollback).
+	schemaRotSuspendThreshold = 3
+
 	// treePathActiveWindow is the number of recent Active/Running nodes
 	// kept fully expanded (§4.5). Older resolved nodes collapse to ASSERT.
 	treePathActiveWindow = 3
@@ -182,6 +188,12 @@ func (e *PromptBudgetEnforcer) CompressRoleInstruction(text string) string {
 // TopNPrecedents returns at most n precedents. Per §4.2, the hard cap is
 // precedentsTopN (2). The caller passes n=precedentsTopN in the normal path;
 // exposing n as a parameter makes the cap testable.
+//
+// Candidate selection also skips suspended precedents (MEMORY_BELIEF_RECEIPTS P-A):
+// a precedent whose SchemaRotCount has reached schemaRotSuspendThreshold is not
+// eligible, so a refused entry frees its slot for the next-best candidate
+// instead of occupying one until the gate drops it. Revival (clearing the
+// counter when the schema matches again) happens before this call.
 func (e *PromptBudgetEnforcer) TopNPrecedents(precedents []*schemas.DecisionNode, n int) []*schemas.DecisionNode {
 	if len(precedents) == 0 || n <= 0 {
 		return nil
@@ -189,10 +201,20 @@ func (e *PromptBudgetEnforcer) TopNPrecedents(precedents []*schemas.DecisionNode
 	if n > precedentsTopN {
 		n = precedentsTopN
 	}
-	if len(precedents) <= n {
-		return precedents
+	out := make([]*schemas.DecisionNode, 0, n)
+	for _, p := range precedents {
+		if p == nil || p.SchemaRotCount >= schemaRotSuspendThreshold {
+			continue
+		}
+		out = append(out, p)
+		if len(out) == n {
+			break
+		}
 	}
-	return precedents[:n]
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // SummarizePrecedent produces a single-sentence summary of a DecisionNode

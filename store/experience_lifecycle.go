@@ -250,7 +250,9 @@ func (es *ExperienceStore) load() {
 		}
 		times := make([]nodeTime, 0, len(es.Nodes))
 		for id, n := range es.Nodes {
-			times = append(times, nodeTime{id, n.Timestamp})
+			// Order by last touch (write or retrieval hit), not just write time —
+			// MEMORY_BELIEF_RECEIPTS P-B.
+			times = append(times, nodeTime{id, nodeLastTouched(n)})
 		}
 		sort.Slice(times, func(i, j int) bool { return times[i].ts.Before(times[j].ts) })
 		evict := len(es.Nodes) - maxExperienceNodes

@@ -396,6 +396,14 @@ type DecisionNode struct {
 	Domain     string  `json:"domain,omitempty"`     // topic facet (design §4: frozen at write time)
 
 	SchemaHashes map[string]string `json:"schema_hashes,omitempty"`
+
+	// Belief receipts (MEMORY_BELIEF_RECEIPTS P-A, 2026-12-26): every time the
+	// schema gate refuses this precedent is a free disconfirmation. SchemaRotCount
+	// counts them; at core.schemaRotSuspendThreshold the precedent is suspended
+	// from candidate selection (not deleted) and revives when its recorded schema
+	// matches again (counter cleared). Additive + omitempty: old JSON still decodes.
+	SchemaRotCount  int       `json:"schema_rot_count,omitempty"`
+	LastQuarantined time.Time `json:"last_quarantined,omitempty"`
 }
 
 // ─── OutputFile ───────────────────────────────────────────────────────────

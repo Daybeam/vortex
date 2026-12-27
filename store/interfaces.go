@@ -222,6 +222,11 @@ type IExperienceStore interface {
 	// Semantic Precedent Retrieval (Priority 6)
 	UpsertDecisionPrecedent(ctx context.Context, node *schemas.DecisionNode) error
 	QueryDecisionPrecedents(ctx context.Context, intent string, limit int) []*schemas.DecisionNode
+	// Belief receipts (MEMORY_BELIEF_RECEIPTS P-A): schema-quarantine write-back
+	// — counter bump on a refused retrieval, reset when the schema matches again
+	// (suspend, never delete).
+	RecordSchemaRotQuarantine(id string) int
+	ClearSchemaRotQuarantine(id string) int
 
 	// JIT & Maintenance
 	QueryJITCandidates(ctx context.Context, taskText string, minSamples int, minConfidence float64, limit int) []TaskPattern

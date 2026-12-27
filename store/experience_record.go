@@ -318,29 +318,7 @@ func (es *ExperienceStore) upsertTaskPattern(taskID, taskType string, records []
 	patternID := "pat_" + uuid.New().String()[:8]
 	// audit P-MED-12: cap TaskPatterns to prevent unbounded growth + cache stampede.
 	if len(es.TaskPatterns) >= 5000 {
-		type patTime struct {
-			id string
-			ts time.Time
-		}
-		all := make([]patTime, 0, len(es.TaskPatterns))
-		for id, p := range es.TaskPatterns {
-			all = append(all, patTime{id, p.LastSeen})
-		}
-		sort.Slice(all, func(i, j int) bool { return all[i].ts.Before(all[j].ts) })
-		evict := len(all) / 4
-		for i := 0; i < evict; i++ {
-			// audit L-MED-5: also clean up sequenceKeyIndex for evicted
-			// patterns — stale index entries cause lookups to find evicted
-			// IDs, creating zero-value patterns and losing accumulated history.
-			if p, ok := es.TaskPatterns[all[i].id]; ok && p.SequenceKey != "" {
-				delete(es.sequenceKeyIndex, p.SequenceKey)
-			}
-			delete(es.TaskPatterns, all[i].id)
-		}
-		es.patternTokensCache = nil // invalidate cache
-		// audit H9: also invalidate BM25 stats cache.
-		es.bm25TermDocFreqsCache = nil
-		es.bm25AvgdlCache = 0
+		es.evictOldestTaskPatterns()
 	}
 	newPattern := TaskPattern{
 		ID:             patternID,
@@ -369,6 +347,36 @@ func (es *ExperienceStore) upsertTaskPattern(taskID, taskType string, records []
 	// audit P-5: invalidate BM25 token cache — new/updated pattern changes tokens.
 	// audit H9: also invalidate BM25 stats cache.
 	es.patternTokensCache = nil
+	es.bm25TermDocFreqsCache = nil
+	es.bm25AvgdlCache = 0
+}
+
+// evictOldestTaskPatterns drops the oldest quarter of TaskPatterns when the cap
+// is reached (audit P-MED-12). "Oldest" is LastSeen, which since
+// MEMORY_BELIEF_RECEIPTS P-B is "last touched (written or hit)" — a pattern
+// retrieval keeps surfacing survives one that was merely written recently.
+func (es *ExperienceStore) evictOldestTaskPatterns() {
+	type patTime struct {
+		id string
+		ts time.Time
+	}
+	all := make([]patTime, 0, len(es.TaskPatterns))
+	for id, p := range es.TaskPatterns {
+		all = append(all, patTime{id, p.LastSeen})
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].ts.Before(all[j].ts) })
+	evict := len(all) / 4
+	for i := 0; i < evict; i++ {
+		// audit L-MED-5: also clean up sequenceKeyIndex for evicted patterns —
+		// stale index entries cause lookups to find evicted IDs, creating
+		// zero-value patterns and losing accumulated history.
+		if p, ok := es.TaskPatterns[all[i].id]; ok && p.SequenceKey != "" {
+			delete(es.sequenceKeyIndex, p.SequenceKey)
+		}
+		delete(es.TaskPatterns, all[i].id)
+	}
+	es.patternTokensCache = nil // invalidate cache
+	// audit H9: also invalidate BM25 stats cache.
 	es.bm25TermDocFreqsCache = nil
 	es.bm25AvgdlCache = 0
 }

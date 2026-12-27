@@ -65,6 +65,9 @@ func InitDB(dbPath string) (*sql.DB, error) {
 	// needs. Errors are ignored: on a fresh DB these tables do not exist yet and
 	// the CREATE defines the columns anyway.
 	_, _ = db.Exec(`ALTER TABLE experience_nodes ADD COLUMN domain TEXT`)
+	// MEMORY_BELIEF_RECEIPTS P-B (2026-12-26): last retrieval hit, so eviction
+	// orders by "last touched" instead of "last written".
+	_, _ = db.Exec(`ALTER TABLE experience_nodes ADD COLUMN last_seen DATETIME`)
 	_, _ = db.Exec(`ALTER TABLE generated_skills ADD COLUMN token_cost_total INTEGER DEFAULT 0`)
 	_, _ = db.Exec(`ALTER TABLE generated_skills ADD COLUMN avg_latency_ms REAL DEFAULT 0`)
 	_, _ = db.Exec(`ALTER TABLE generated_skills ADD COLUMN metabolic_roi REAL DEFAULT 1.0`)
@@ -409,7 +412,8 @@ func runMigrations(db *sql.DB) error {
 		source_text   TEXT,
 		embedding     BLOB,
 		embedding_model TEXT,
-		timestamp     DATETIME DEFAULT CURRENT_TIMESTAMP
+		timestamp     DATETIME DEFAULT CURRENT_TIMESTAMP,
+		last_seen     DATETIME
 	);
 	CREATE INDEX IF NOT EXISTS idx_exp_nodes_task ON experience_nodes(task_id);
 	CREATE INDEX IF NOT EXISTS idx_exp_nodes_capability ON experience_nodes(capability);

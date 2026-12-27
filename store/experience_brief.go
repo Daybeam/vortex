@@ -376,6 +376,10 @@ func (es *ExperienceStore) QueryRelevantAntiPatterns(intent string, limit int) [
 		}
 		results := es.AntiPatternStore.QueryByKeyword(keyword, limit)
 		if len(results) > 0 {
+			// Belief receipts (MEMORY_BELIEF_RECEIPTS P-B): the returned precedents
+			// were hit by retrieval — refresh LastSeen (and persist via the store's
+			// backend) instead of discarding the evidence.
+			es.touchAntiPatternHits(results)
 			return results
 		}
 	}
@@ -388,4 +392,29 @@ func (es *ExperienceStore) QueryRelevantAntiPatterns(intent string, limit int) [
 	// injected into an unrelated task that shares no keywords with it. Now
 	// returns nil: if no keywords match, the anti-pattern is not relevant.
 	return nil
+}
+
+// touchAntiPatternHits writes a retrieval hit back to the matched anti-pattern
+// precedents (MEMORY_BELIEF_RECEIPTS P-B). Best-effort and bounded: the hit list
+// is the query's result page. The returned copies are refreshed too, so callers
+// reading LastSeen see the hit they just earned.
+func (es *ExperienceStore) touchAntiPatternHits(results []AntiPatternPrecedent) {
+	ids := make([]string, 0, len(results))
+	for _, p := range results {
+		if p.ID != "" {
+			ids = append(ids, p.ID)
+		}
+	}
+	if len(ids) == 0 {
+		return
+	}
+	now := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	es.AntiPatternStore.TouchLastSeen(ctx, ids, now)
+	for i := range results {
+		if results[i].ID != "" {
+			results[i].LastSeen = now
+		}
+	}
 }

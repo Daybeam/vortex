@@ -251,7 +251,9 @@ func (es *ExperienceStore) RecordExperienceGraph(ctx context.Context, taskID str
 		}
 		all := make([]aged, 0, len(es.Nodes))
 		for id, n := range es.Nodes {
-			all = append(all, aged{id: id, ts: n.Timestamp})
+			// Order by last touch (write or retrieval hit), not just write time —
+			// MEMORY_BELIEF_RECEIPTS P-B.
+			all = append(all, aged{id: id, ts: nodeLastTouched(n)})
 		}
 		sort.Slice(all, func(i, j int) bool { return all[i].ts.Before(all[j].ts) })
 		evict := len(all) / 4

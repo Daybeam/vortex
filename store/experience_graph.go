@@ -33,6 +33,26 @@ type ExperienceNode struct {
 	// Spec: docs/completed/2026-11-27/MEMORY_TWO_TIER_KEY.md §5
 	Verified bool   `json:"verified,omitempty"`
 	Evidence string `json:"evidence,omitempty"`
+
+	// Belief receipts (MEMORY_BELIEF_RECEIPTS P-B, 2026-12-26): a retrieval hit is
+	// evidence the node is still useful. LastSeen moves on write and on hit, so
+	// "old" means untouched rather than written long ago; node eviction orders by
+	// the later of LastSeen and Timestamp. Additive + omitempty.
+	LastSeen time.Time `json:"last_seen,omitempty"`
+}
+
+// nodeLastTouched is the ordering time node eviction should use: the last
+// retrieval hit when there has been one, else the write Timestamp
+// (MEMORY_BELIEF_RECEIPTS P-B: an untouched node goes before one retrieval keeps
+// surfacing).
+func nodeLastTouched(n *ExperienceNode) time.Time {
+	if n == nil {
+		return time.Time{}
+	}
+	if n.LastSeen.After(n.Timestamp) {
+		return n.LastSeen
+	}
+	return n.Timestamp
 }
 
 // ExperienceEdge represents a directed relationship between two nodes.

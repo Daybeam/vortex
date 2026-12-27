@@ -350,6 +350,22 @@ func (es *ExperienceStore) QuerySimilarPatterns(ctx context.Context, capabilitie
 	if len(results) > limit {
 		results = results[:limit]
 	}
+
+	// Belief receipts (MEMORY_BELIEF_RECEIPTS P-B, 2026-12-26): a returned pattern
+	// is a retrieval hit. LastSeen becomes "last touched (written or hit)" so the
+	// 5000-cap eviction in experience_record.go drops the never-retrieved instead
+	// of the useful-but-old — the eviction direction flips without touching the
+	// eviction itself. (The write lock is already held here.)
+	now := time.Now()
+	for i := range results {
+		stored, ok := es.TaskPatterns[results[i].ID]
+		if !ok {
+			continue
+		}
+		stored.LastSeen = now
+		es.TaskPatterns[results[i].ID] = stored
+		results[i].LastSeen = now
+	}
 	return results
 }
 

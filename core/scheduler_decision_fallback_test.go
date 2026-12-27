@@ -119,6 +119,8 @@ func (f *fakeExperienceStore) UpsertDecisionPrecedent(ctx context.Context, node 
 func (f *fakeExperienceStore) QueryDecisionPrecedents(ctx context.Context, intent string, limit int) []*schemas.DecisionNode {
 	return nil
 }
+func (f *fakeExperienceStore) RecordSchemaRotQuarantine(id string) int { return 0 }
+func (f *fakeExperienceStore) ClearSchemaRotQuarantine(id string) int  { return 0 }
 func (f *fakeExperienceStore) QueryJITCandidates(ctx context.Context, taskText string, minSamples int, minConfidence float64, limit int) []store.TaskPattern {
 	return nil
 }
