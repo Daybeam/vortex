@@ -106,6 +106,9 @@ func (s *DirectedEngine) GetStatus(taskID string, view ...string) (map[string]an
 		// Q5-5: same for a step_failed decision nobody has answered in a day.
 		s.attachStaleDecisionReportLocked(result, graph, now)
 		attachTurnsUsed(result, graph, v)
+		// P-A (docs/plan/PROCESS_DATAFLOW_BRIDGE.md §2): pointer to the
+		// terminal dataflow artifact — never the rendered graph (§5).
+		s.attachDataflowArtifact(result, graph)
 		s.Mu.RUnlock()
 		return result, true
 	}
@@ -149,6 +152,7 @@ func (s *DirectedEngine) GetStatus(taskID string, view ...string) (map[string]an
 			s.attachDelegationWaitLocked(status, &g, now)
 			s.attachStaleDecisionReportLocked(status, &g, now)
 			attachTurnsUsed(status, &g, v)
+			s.attachDataflowArtifact(status, &g)
 			s.Mu.RUnlock()
 		}
 	}

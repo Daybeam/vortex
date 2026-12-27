@@ -328,6 +328,14 @@ func (s *DirectedEngine) persistGraph(graph *schemas.TaskGraph) {
 		}
 		statusStr = string(graph.Status)
 	}
+	// P-A (docs/plan/PROCESS_DATAFLOW_BRIDGE.md §2): the human-face dataflow
+	// view is rendered once at terminal state from the coordination ledger
+	// (same source as the manifest) — skipped for non-terminal persists and
+	// for tasks with no handoffs (buildDataflowArtifact returns "").
+	var dataflowData string
+	if terminal {
+		dataflowData = buildDataflowArtifact(graph)
+	}
 	graph.UnlockDecisionHistory()
 	s.Mu.RUnlock()
 
@@ -367,6 +375,11 @@ func (s *DirectedEngine) persistGraph(graph *schemas.TaskGraph) {
 	if len(artifactsData) > 0 {
 		if werr := os.WriteFile(filepath.Join(outDir, "artifacts.json"), artifactsData, 0644); werr != nil {
 			log.Printf("WARN: persistGraph: failed to write artifacts.json for task %s: %v", graph.TaskID, werr)
+		}
+	}
+	if dataflowData != "" {
+		if werr := os.WriteFile(filepath.Join(outDir, dataflowArtifactName), []byte(dataflowData), 0644); werr != nil {
+			log.Printf("WARN: persistGraph: failed to write dataflow.md for task %s: %v", graph.TaskID, werr)
 		}
 	}
 	if tr := s.taskRegistry(); !terminal && tr != nil && len(statusData) > 0 {
