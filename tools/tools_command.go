@@ -141,7 +141,8 @@ func registerCommandList(s *server.MCPServer, app *App) {
 	app.registerTier2(s, mcp.NewTool("orchestrator_run_command",
 		mcp.WithDescription("[Admin] Execute a single, direct shell command with timeout & tracking. Use this for atomic operations (e.g., checking a file version, running a build script). For multi-step work involving judgment or coordination, use orchestrator_submit_task instead."),
 		mcp.WithString("command", mcp.Required(), mcp.Description("The executable to run (e.g. 'git', 'go', 'powershell')")),
-		mcp.WithAny("args", mcp.Description("Arguments for the command. JSON array preferred: [\"arg1\", \"arg2\"]. Example for powershell: [\"-NoProfile\", \"-Command\", \"Get-Date\"]")),
+		mcp.WithAny("args", mcp.Description("Arguments for the command. JSON array preferred: [\"arg1\", \"arg2\"]. Example for powershell: [\"-NoProfile\", \"-Command\", \"Get-Date\"]. On Windows, a cmd.exe payload after /c or /k is escaped by default so `& | < > ^ ( )` stay literal — set shell_payload=true to have cmd interpret them (pipelines, redirection).")),
+		mcp.WithBoolean("shell_payload", mcp.Description("Windows cmd.exe only: treat the text after /c or /k as a shell command line (so `|`, `&`, `>` are syntax) instead of as literal arguments. Default false — args is documented as arguments, and silent interpretation is both a correctness bug and an injection surface.")),
 		mcp.WithString("_reason", mcp.Required(), mcp.Description("Audit reason for this direct execution")),
 		mcp.WithString("cwd", mcp.Description("Working directory for the command")),
 		mcp.WithString("input_encoding", mcp.Description("Output encoding: 'utf8' (default) or 'gbk' (Windows Chinese output)")),
@@ -176,6 +177,23 @@ func registerCommandList(s *server.MCPServer, app *App) {
 
 		// PowerShell special-case: auto-inject execution flags so expressions actually evaluate
 		lowerCmd := strings.ToLower(strings.TrimSuffix(strings.ToLower(cmdName), ".exe"))
+
+		// cmd.exe special-case: everything after /c or /k is a command line that cmd
+		// parses itself, while `args` is documented as a list of ARGUMENTS. Left alone, a
+		// `|` in an argument silently becomes a pipe (observed: ["/c","echo A|B"] ran
+		// `echo A` piped into a command named `B`) — a correctness bug and an injection
+		// surface. Escaped by default; shell_payload=true asks for the shell reading.
+		if lowerCmd == "cmd" && argMap["shell_payload"] != true {
+			var escaped int
+			cmdArgs, escaped = maybeEscapeCmdPayload(cmdName, cmdArgs, false)
+			if escaped > 0 && app.Logger != nil {
+				app.Logger.Log("EventCommandPayloadEscaped", "", "", map[string]any{
+					"command": "cmd", "args_escaped": escaped,
+					"note": "cmd syntax characters were made literal; pass shell_payload=true for shell semantics",
+				})
+			}
+		}
+
 		isPowerShell := lowerCmd == "powershell" || lowerCmd == "pwsh"
 		if isPowerShell {
 			// Only inject if user hasn't already passed -Command or -EncodedCommand
@@ -460,6 +478,50 @@ func jsonOKGated(v any, hint string) (*mcp.CallToolResult, error) {
 
 // parseRunCommandArgs parses the "args" parameter for orchestrator_run_command.
 // It accepts either a JSON array ["arg1", "arg2"] or a legacy CSV string "arg1,arg2".
+// maybeEscapeCmdPayload applies the argv rule to a cmd.exe invocation.
+//
+// Returns the (possibly rewritten) args and how many were changed, so the caller can log
+// that it altered what was sent. A caller that asked for shell_payload keeps cmd's own
+// reading of `| & > < ^ ( )`, which is what a real pipeline needs.
+func maybeEscapeCmdPayload(cmdName string, args []string, shellPayload bool) ([]string, int) {
+	if shellPayload {
+		return args, 0
+	}
+	base := strings.ToLower(strings.TrimSuffix(strings.ToLower(cmdName), ".exe"))
+	base = strings.TrimSuffix(base, ".bat")
+	if base != "cmd" {
+		return args, 0
+	}
+	at := indexOfCmdSwitch(args, "/c", "/k")
+	if at < 0 {
+		return args, 0
+	}
+	changed := 0
+	out := make([]string, len(args))
+	copy(out, args)
+	for i := at + 1; i < len(out); i++ {
+		if core.CmdPayloadNeedsEscaping(out[i]) {
+			out[i] = core.EscapeCmdPayload(out[i])
+			changed++
+		}
+	}
+	return out, changed
+}
+
+// indexOfCmdSwitch returns the position of the first cmd switch matching one of names,
+// or -1. Used only to find where the payload starts: everything after /c or /k is a
+// command line to cmd, and that boundary is the whole reason escaping has to know about it.
+func indexOfCmdSwitch(args []string, names ...string) int {
+	for i, a := range args {
+		for _, n := range names {
+			if strings.EqualFold(a, n) {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
 func parseRunCommandArgs(rawArgs any) []string {
 	args, _ := rawArgs.(map[string]any)
 	if args == nil {
