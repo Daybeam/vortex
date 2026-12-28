@@ -3,7 +3,7 @@ module github.com/daybeam/vortex
 go 1.26.0
 
 require (
-	github.com/bits-and-blooms/bloom/v3 v3.7.2
+	github.com/bits-and-blooms/bloom/v3 v3.7.3
 	github.com/dop251/goja v0.0.0-20260911104922-fabc3b8078ad
 	github.com/google/uuid v1.6.0
 	github.com/mark3labs/mcp-go v1.8.0
