@@ -198,6 +198,24 @@ func (es *ExperienceStore) RetrieveRelevantExperience(
 		"total_ms", totalDur.Milliseconds(),
 	)
 
+	// Belief receipts (MEMORY_BELIEF_RECEIPTS P-B, 2026-12-26): a retrieved node is
+	// a hit. LastSeen moves on hit (not only on write), so "stale" means "never
+	// touched" and node eviction stops dropping what retrieval keeps surfacing.
+	// Batched under the write lock after the read pass — never while iterating it.
+	if len(results) > 0 {
+		es.Mu.Lock()
+		now := time.Now()
+		for _, node := range results {
+			if node == nil {
+				continue
+			}
+			if stored, ok := es.Nodes[node.NodeID]; ok {
+				stored.LastSeen = now
+			}
+		}
+		es.Mu.Unlock()
+	}
+
 	return results
 }
 

@@ -257,7 +257,14 @@ type Step struct {
 	// capped loop and hitting the wall again. ADDED (2026-09-07).
 	TurnsBudgetBonus int       `json:"turns_budget_bonus,omitempty"`
 	MaxTurnsCap      int       `json:"max_turns_cap,omitempty"`
-	LastError        string    `json:"last_error,omitempty"`
+	// TurnsUsed is how many provider requests this step actually spent, summed
+	// across retry attempts. Written by the engine only; read by the parent chat
+	// session so a wake turn can tell how much of a shared request pool the
+	// delegation already consumed (WAKE_RESERVE_REQUEST_ACCOUNTING_PLAN §3.1).
+	// SpawnResult.TurnsUsed has carried this number since 2026-09-13, but it was
+	// only ever fed to the capability profile and never reached the step.
+	TurnsUsed   int       `json:"turns_used,omitempty"`
+	LastError   string    `json:"last_error,omitempty"`
 	TriggerError     string    `json:"trigger_error,omitempty"`  // First error that led to successful retry (ADDED 2026-08-16)
 	PartialOutput    string    `json:"partial_output,omitempty"` // B1: model's last output before Sieve interception; passed to auditor/next step as context
 	ResultRef        string    `json:"result_ref,omitempty"`
@@ -353,9 +360,12 @@ type Decision struct {
 	ID      string         `json:"id"`
 	StepID  string         `json:"step_id"`
 	Type    DecisionType   `json:"type"`
-	Kind    DecisionKind   `json:"kind,omitempty"`
+	Kind    DecisionKind   `json:"kind,omitempty"` // answer shape: choice (default) | form | free_text | edit
 	Context map[string]any `json:"context"`
 	Options []string       `json:"options"`
+	// ResponseSchema defines the expected structure for non-choice answers
+	// (kind=form). A JSON Schema object; nil means no schema constraint.
+	// See docs/plan/mcp-interaction-boundary-revision.md §6 v1.3.
 	ResponseSchema map[string]any `json:"response_schema,omitempty"`
 	Created        time.Time      `json:"created_at"`
 }
@@ -386,6 +396,14 @@ type DecisionNode struct {
 	Domain     string  `json:"domain,omitempty"`     // topic facet (design §4: frozen at write time)
 
 	SchemaHashes map[string]string `json:"schema_hashes,omitempty"`
+
+	// Belief receipts (MEMORY_BELIEF_RECEIPTS P-A, 2026-12-26): every time the
+	// schema gate refuses this precedent is a free disconfirmation. SchemaRotCount
+	// counts them; at core.schemaRotSuspendThreshold the precedent is suspended
+	// from candidate selection (not deleted) and revives when its recorded schema
+	// matches again (counter cleared). Additive + omitempty: old JSON still decodes.
+	SchemaRotCount  int       `json:"schema_rot_count,omitempty"`
+	LastQuarantined time.Time `json:"last_quarantined,omitempty"`
 }
 
 // ─── OutputFile ───────────────────────────────────────────────────────────
@@ -494,6 +512,14 @@ type TaskGraph struct {
 	// items. Defaults to "default" when unspecified (backward-compatible).
 	ProjectID string           `json:"project_id,omitempty"`
 	Steps     map[string]*Step `json:"steps"`
+	// AuxTurnsUsed is the provider requests spent by auxiliary spawns (audit,
+	// critic, synthesize, rubric, decider, step-planner, fold). They draw on the
+	// same shared pool as the steps but have no step of their own, so they were
+	// invisible to every "what did this task cost" reader until 2026-12-23.
+	// Kept separate from the per-step TurnsUsed on purpose: a step's number must
+	// keep meaning "what this step cost". Spend that happens before the graph
+	// exists (the first planning call) is not attributable and is not counted.
+	AuxTurnsUsed int `json:"aux_turns_used,omitempty"`
 	Status    GraphStatus      `json:"status"`
 	// SubmitterIsAdmin is the authoritative mount-gate source: read via
 	// core/mount_gate.go's effectiveSubmitterIsAdmin, enforced in

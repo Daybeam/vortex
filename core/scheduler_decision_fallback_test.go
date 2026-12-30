@@ -31,6 +31,10 @@ var _ store.IExperienceStore = (*fakeExperienceStore)(nil)
 func (f *fakeExperienceStore) RecordTaskCompletion(ctx context.Context, taskID string, records []store.StepRecord, overallConf float64, decisions []map[string]any, success bool, attributableFailure bool) error {
 	return nil
 }
+func (f *fakeExperienceStore) RecordExperienceGraph(ctx context.Context, taskID string, records []store.StepRecord) error {
+	return nil
+}
+func (f *fakeExperienceStore) ApplyTaskFailurePenalty(records []store.StepRecord) {}
 func (f *fakeExperienceStore) UpdateRouteWeight(ctx context.Context, roleID, modelID, skill, capability string, score float64, success bool) error {
 	return nil
 }
@@ -115,6 +119,11 @@ func (f *fakeExperienceStore) UpsertDecisionPrecedent(ctx context.Context, node 
 func (f *fakeExperienceStore) QueryDecisionPrecedents(ctx context.Context, intent string, limit int) []*schemas.DecisionNode {
 	return nil
 }
+func (f *fakeExperienceStore) RecordSchemaRotQuarantine(id string) int { return 0 }
+func (f *fakeExperienceStore) ClearSchemaRotQuarantine(id string) int  { return 0 }
+func (f *fakeExperienceStore) RecordInjectionOutcome(nodeID string, success bool, evidence float64) bool {
+	return false
+}
 func (f *fakeExperienceStore) QueryJITCandidates(ctx context.Context, taskText string, minSamples int, minConfidence float64, limit int) []store.TaskPattern {
 	return nil
 }
@@ -130,14 +139,14 @@ func (f *fakeExperienceStore) GetFamilyStatsSnapshot() map[string]*store.FamilyS
 	}
 	return nil
 }
-func (f *fakeExperienceStore) GetTelemetrySnapshot(detailed bool) map[string]any      { return nil }
+func (f *fakeExperienceStore) GetTelemetrySnapshot(detailed bool) map[string]any { return nil }
 func (f *fakeExperienceStore) GetCompoundCandidates(ctx context.Context, minCount int, minSuccessRate float64) ([]*store.CooccurrenceEntry, error) {
 	return nil, nil
 }
 func (f *fakeExperienceStore) GetCooccurrencePartners(ctx context.Context, toolA string, minCount int) ([]*store.CooccurrenceEntry, error) {
 	return nil, nil
 }
-func (f *fakeExperienceStore) PruneByMetabolicROI() []string { return nil }
+func (f *fakeExperienceStore) PruneByMetabolicROI() []string       { return nil }
 func (f *fakeExperienceStore) MaybePromoteTerm(termID string) bool { return false }
 func (f *fakeExperienceStore) ScanForTermMerge() []string          { return nil }
 func (f *fakeExperienceStore) WaitAsyncSaves()                     {}

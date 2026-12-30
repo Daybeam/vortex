@@ -144,7 +144,10 @@ func (p *AnthropicProvider) StreamComplete(ctx context.Context, req CompleteRequ
 
 	resp, err := p.client.Do(httpReq)
 	if err != nil {
-		return nil, err
+		// sanitizeError strips a ?key=... query parameter and the API key from the
+		// URL/error text before it reaches a log line or a step's LastError
+		// (audit U2, 2026-12-22: this path returned the raw *url.Error).
+		return nil, sanitizeError(err)
 	}
 	defer resp.Body.Close()
 
@@ -160,76 +163,48 @@ func (p *AnthropicProvider) StreamComplete(ctx context.Context, req CompleteRequ
 	}
 
 	var fullText strings.Builder
-	var toolCalls []ToolCall
 	var stopReason string
-	var currentToolCall *ToolCall
-	var currentInput strings.Builder
 	var cacheWrite, cacheRead int
 	var promptTokens, completionTokens int
+	toolAcc := &anthropicToolAccum{}
 
-	reader := bufio.NewReader(resp.Body)
-	for {
-		line, err := reader.ReadBytes('\n')
-		if err != nil {
-			if err == io.EOF {
-				break
-			}
-			return nil, err
-		}
-		lineStr := string(line)
-		if !strings.HasPrefix(lineStr, "data: ") {
+	// Bounded line scanning (audit U2, 2026-12-22). This used to be
+	// bufio.Reader.ReadBytes('\n'), which grows without limit: a relay that opens
+	// the stream and never emits a newline drove the reader to allocate until the
+	// process died. 1 MB per SSE line is far above any real frame; anything larger
+	// is a broken or hostile stream, and the scanner reports it as an error rather
+	// than an OOM.
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	sawTerminal := false
+	for scanner.Scan() {
+		line := scanner.Bytes()
+		if !bytes.HasPrefix(line, []byte("data:")) {
 			continue
 		}
-		dataStr := strings.TrimSpace(lineStr[6:])
-		if dataStr == "[DONE]" {
+		// SSE allows an optional space after "data:". Relays in front of Anthropic
+		// emit both forms; requiring "data: " dropped every frame and looked like
+		// an empty response.
+		payload := bytes.TrimSpace(bytes.TrimPrefix(line, []byte("data:")))
+		if len(payload) == 0 {
+			continue
+		}
+		if bytes.Equal(payload, []byte("[DONE]")) {
+			sawTerminal = true
 			break
 		}
 		var event map[string]any
-		if err := json.Unmarshal([]byte(dataStr), &event); err != nil {
+		if err := json.Unmarshal(payload, &event); err != nil {
 			continue
+		}
+		if event["type"] == "message_stop" {
+			sawTerminal = true
 		}
 
 		switch event["type"] {
-		case "content_block_start":
-			if block, ok := event["content_block"].(map[string]any); ok {
-				if block["type"] == "tool_use" {
-					currentToolCall = &ToolCall{}
-					if id, ok := block["id"].(string); ok {
-						currentToolCall.CallID = id
-					}
-					if name, ok := block["name"].(string); ok {
-						currentToolCall.Name = name
-					}
-					currentInput.Reset()
-				}
-			}
-		case "content_block_delta":
-			if delta, ok := event["delta"].(map[string]any); ok {
-				if delta["type"] == "text_delta" {
-					if text, ok := delta["text"].(string); ok {
-						fullText.WriteString(text)
-						if err := onChunk(text); err != nil {
-							return nil, err
-						}
-					}
-				} else if delta["type"] == "input_json_delta" {
-					if partial, ok := delta["partial_json"].(string); ok {
-						currentInput.WriteString(partial)
-					}
-				}
-			}
-		case "content_block_stop":
-			if currentToolCall != nil {
-				var args map[string]any
-				if err := json.Unmarshal([]byte(currentInput.String()), &args); err != nil {
-					fmt.Fprintf(os.Stderr, "[anthropic] unmarshal tool call args: %v\n", err)
-				}
-				if args == nil {
-					args = make(map[string]any)
-				}
-				currentToolCall.Arguments = args
-				toolCalls = append(toolCalls, *currentToolCall)
-				currentToolCall = nil
+		case "content_block_start", "content_block_delta", "content_block_stop":
+			if err := toolAcc.handleBlockEvent(event, onChunk, &fullText); err != nil {
+				return nil, err
 			}
 		case "message_delta":
 			if delta, ok := event["delta"].(map[string]any); ok {
@@ -237,60 +212,150 @@ func (p *AnthropicProvider) StreamComplete(ctx context.Context, req CompleteRequ
 					stopReason = sr
 				}
 			}
+			// A stop_reason means the model finished its answer, whatever the
+			// transport does next. Relays routinely end the stream right after this
+			// frame without emitting message_stop, so treating message_stop as the
+			// only valid terminator would flag every such turn as truncated.
+			// Truncation is specifically "ended before any stop_reason".
+			if stopReason != "" {
+				sawTerminal = true
+			}
 			if usage, ok := event["usage"].(map[string]any); ok {
-				// input/output tokens arrive on the same message_delta event as
-				// the cache counters. Before 2026-10-20 only the cache fields
-				// were read, so a streaming call reported cache_read > prompt
-				// (prompt was 0) — a self-contradicting record that made the
-				// cost sentinel and outer-ring accounting meaningless.
-				//
-				// Anthropic reports input_tokens on message_start and
-				// output_tokens on message_delta; only overwrite when present so
-				// a delta frame carrying just one of them does not zero the other.
-				if pt, ok := usage["input_tokens"].(float64); ok {
-					promptTokens = int(pt)
-				}
-				if ct, ok := usage["output_tokens"].(float64); ok {
-					completionTokens = int(ct)
-				}
-				if cw, ok := usage["cache_creation_input_tokens"].(float64); ok {
-					cacheWrite = int(cw)
-				}
-				if cr, ok := usage["cache_read_input_tokens"].(float64); ok {
-					cacheRead = int(cr)
-				}
+				// Anthropic reports input_tokens on message_start and output_tokens
+				// on message_delta, and omits fields it is not updating — see
+				// applyAnthropicUsage for why each is written only when present.
+				applyAnthropicUsage(usage, &promptTokens, &completionTokens, &cacheWrite, &cacheRead)
 			}
 		case "message_start":
 			// Anthropic's message_start carries the input-token count and the
 			// cache counters; message_delta later carries output_tokens.
 			if msg, ok := event["message"].(map[string]any); ok {
 				if usage, ok := msg["usage"].(map[string]any); ok {
-					if pt, ok := usage["input_tokens"].(float64); ok {
-						promptTokens = int(pt)
-					}
-					if ct, ok := usage["output_tokens"].(float64); ok {
-						completionTokens = int(ct)
-					}
-					if cw, ok := usage["cache_creation_input_tokens"].(float64); ok {
-						cacheWrite = int(cw)
-					}
-					if cr, ok := usage["cache_read_input_tokens"].(float64); ok {
-						cacheRead = int(cr)
-					}
+					applyAnthropicUsage(usage, &promptTokens, &completionTokens, &cacheWrite, &cacheRead)
 				}
 			}
 		}
 	}
 
+	// A stream that ends without message_stop (or [DONE]) was cut short by the
+	// relay. Returning it as a successful response made a truncated answer look
+	// complete — and the caller had already paid for it. Report it instead.
+	//
+	// The error names the byte count, not the text: error strings travel into
+	// step LastError, logs and the observability event stream, and model output
+	// can contain anything the prompt contained.
+	if serr := scanner.Err(); serr != nil {
+		return nil, &ProviderError{Msg: fmt.Sprintf(
+			"anthropic stream read failed after %d byte(s) of text (truncated): %v",
+			fullText.Len(), sanitizeError(serr))}
+	}
+	if !sawTerminal {
+		return nil, &ProviderError{Msg: fmt.Sprintf(
+			"anthropic stream ended without message_stop after %d byte(s) of text (truncated by the relay)",
+			fullText.Len())}
+	}
+
 	return &ProviderResponse{
 		Text:             fullText.String(),
-		ToolCalls:        toolCalls,
+		ToolCalls:        toolAcc.calls,
 		StopReason:       stopReason,
 		PromptTokens:     promptTokens,
 		CompletionTokens: completionTokens,
 		CacheWriteTokens: cacheWrite,
 		CacheReadTokens:  cacheRead,
 	}, nil
+}
+
+// anthropicToolAccum accumulates streamed tool_use blocks across SSE events.
+//
+// Extracted from StreamComplete (2026-12-22) when the U2 hardening pushed that
+// function past its frozen size-gate budget: the event interpretation is a
+// self-contained state machine, while the transport/termination logic is not, so
+// this is a real seam rather than a line-count split.
+type anthropicToolAccum struct {
+	current *ToolCall
+	input   strings.Builder
+	calls   []ToolCall
+}
+
+// handleBlockEvent applies one content_block_* event. Text deltas are forwarded
+// to onChunk, which callers may pass nil (core/spawner_sieve_turn.go asks for a
+// best-effort answer with no streaming sink) — a nil func call panics, so it is
+// guarded here, once, instead of at every call site.
+func (a *anthropicToolAccum) handleBlockEvent(event map[string]any, onChunk func(string) error, text *strings.Builder) error {
+	switch event["type"] {
+	case "content_block_start":
+		block, ok := event["content_block"].(map[string]any)
+		if !ok || block["type"] != "tool_use" {
+			return nil
+		}
+		a.current = &ToolCall{}
+		if id, ok := block["id"].(string); ok {
+			a.current.CallID = id
+		}
+		if name, ok := block["name"].(string); ok {
+			a.current.Name = name
+		}
+		a.input.Reset()
+	case "content_block_delta":
+		delta, ok := event["delta"].(map[string]any)
+		if !ok {
+			return nil
+		}
+		switch delta["type"] {
+		case "text_delta":
+			chunk, ok := delta["text"].(string)
+			if !ok {
+				return nil
+			}
+			text.WriteString(chunk)
+			if onChunk != nil {
+				return onChunk(chunk)
+			}
+		case "input_json_delta":
+			if partial, ok := delta["partial_json"].(string); ok {
+				a.input.WriteString(partial)
+			}
+		}
+	case "content_block_stop":
+		if a.current == nil {
+			return nil
+		}
+		var args map[string]any
+		if err := json.Unmarshal([]byte(a.input.String()), &args); err != nil {
+			fmt.Fprintf(os.Stderr, "[anthropic] unmarshal tool call args: %v\n", err)
+		}
+		if args == nil {
+			args = make(map[string]any)
+		}
+		a.current.Arguments = args
+		a.calls = append(a.calls, *a.current)
+		a.current = nil
+	}
+	return nil
+}
+
+// applyAnthropicUsage copies whichever token counters the frame carries.
+//
+// Anthropic reports input_tokens on message_start and output_tokens on
+// message_delta, and omits fields it is not updating. Before 2026-10-20 only the
+// cache counters were read, which made a streaming call report cache_read >
+// prompt (prompt stayed 0) — a self-contradicting record that rendered the cost
+// sentinel and outer-ring accounting meaningless. Writing each field only when
+// present is what keeps a partial frame from zeroing an earlier value.
+func applyAnthropicUsage(usage map[string]any, prompt, completion, cacheWrite, cacheRead *int) {
+	if pt, ok := usage["input_tokens"].(float64); ok {
+		*prompt = int(pt)
+	}
+	if ct, ok := usage["output_tokens"].(float64); ok {
+		*completion = int(ct)
+	}
+	if cw, ok := usage["cache_creation_input_tokens"].(float64); ok {
+		*cacheWrite = int(cw)
+	}
+	if cr, ok := usage["cache_read_input_tokens"].(float64); ok {
+		*cacheRead = int(cr)
+	}
 }
 
 func (p *AnthropicProvider) Complete(ctx context.Context, req CompleteRequest) (*ProviderResponse, error) {

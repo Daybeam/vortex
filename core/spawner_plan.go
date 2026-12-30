@@ -65,6 +65,11 @@ func (s *Spawner) runPlannerPhase(ctx context.Context, req *SpawnRequest) (strin
 	if err != nil {
 		return "", fmt.Errorf("planner phase: get provider: %w", err)
 	}
+	// Audit S4: the planner prompt carries the task text and any upstream
+	// summaries — it is the single richest prompt in the engine, and it used to
+	// leave the sanitizer off entirely.
+	planCtx, planProvider := WrapEgressProvider(ctx, provider, req.Hub.Registry, pCfg, req.TaskID)
+	provider = planProvider
 
 	// Build planning request — no MCP servers (no tool execution).
 	system := PLAN_MODE_RULES
@@ -97,7 +102,7 @@ func (s *Spawner) runPlannerPhase(ctx context.Context, req *SpawnRequest) (strin
 		}
 	}
 
-	planCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	planCtx, cancel := context.WithTimeout(planCtx, 30*time.Second)
 	defer cancel()
 
 	resp, err := provider.Complete(planCtx, providers.CompleteRequest{

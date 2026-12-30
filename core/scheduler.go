@@ -65,6 +65,14 @@ type DirectedEngine struct {
 	// in the registry after Clear has already deleted it.
 	stepWGs map[string]*sync.WaitGroup
 
+	// stepIndex is a lazy reverse index: stepID → taskID. It provides O(1)
+	// lookup for ClaimTask/ClaimStep/ReleaseTask/ExecuteTask, falling back
+	// to O(N×M) scan on cache miss and caching the result. Entries are
+	// invalidated when a graph is removed (Clear/eviction). Stale entries
+	// (graph evicted between index and lookup) are detected and cleaned
+	// during lookup. Audit 2026-12-02: replaces O(N×M) loop in ClaimTask.
+	stepIndex sync.Map
+
 	// H-5 (2026-10-04): Debounce map for persistGraph — taskID → last persist
 	// time. Skips redundant persists within 200ms, eliminating the 3-4× per
 	// step lifecycle marshal overhead. sync.Map for lock-free access.
@@ -80,7 +88,17 @@ type DirectedEngine struct {
 	fenceCancels sync.Map // taskID → context.CancelFunc
 	fenceBroken  sync.Map // taskID → struct{}: sticky refuse, cleared only by a fresh claim
 
+	// instanceID / leaseNonce: task-lease ownership identity (see
+	// scheduler_lease.go). instanceID is stable across restarts; leaseNonce
+	// distinguishes two processes sharing one instance id.
+	instanceID string // stable across restarts: <dataDir>/instance-id
+	leaseNonce string // per process: distinguishes two processes sharing one instance id
+
 	spawner        *Spawner
+	// taskSegments is the task-side segment manager (G7): archiveStep feeds it one item
+	// per completed step, keyed by taskID, and the FoldEngine folds that task's sealed
+	// segments into its prompt blocks. Nil-safe: nil = task folding off (pre-G7 path).
+	taskSegments   *SegmentManager
 	jit            *jit.JITManager
 	taskStore      store.ITaskStore
 	expStore       store.IExperienceStore
@@ -519,6 +537,38 @@ func (s *DirectedEngine) SetFoldEngine(fe *FoldEngine) {
 	}
 }
 
+// SetTaskFold wires the task side's segment/fold pair (G7): every completed step's
+// archive item is fed to sm under the task's ID, and fe folds that task's sealed
+// segments into the step's prompt blocks when the prompt is over budget (and answers
+// the decompress tool). Both are normally built together by tools.App.InitArchive;
+// nil for either leaves the task path as it was before G7 (no fold, decompress off).
+func (s *DirectedEngine) SetTaskFold(sm *SegmentManager, fe *FoldEngine) {
+	s.taskSegments = sm
+	s.SetFoldEngine(fe)
+}
+
+// TaskFold returns the task-side segment manager and fold engine for inspection.
+// Either may be nil when nothing has been wired. Diagnostic/test accessor only.
+func (s *DirectedEngine) TaskFold() (*SegmentManager, *FoldEngine) {
+	var fe *FoldEngine
+	if s.spawner != nil {
+		fe = s.spawner.foldEngine
+	}
+	return s.taskSegments, fe
+}
+
+// clearTaskFold drops the fold state and segments of a finished task so the
+// process-wide task-side manager holds nothing for tasks that already ended
+// (audit H7: per-task state maps must not grow with every task ever run).
+func (s *DirectedEngine) clearTaskFold(taskID string) {
+	if s.spawner != nil && s.spawner.foldEngine != nil {
+		s.spawner.foldEngine.CleanupTask(taskID)
+	}
+	if s.taskSegments != nil {
+		s.taskSegments.DiscardScope(taskID)
+	}
+}
+
 func (s *DirectedEngine) SetEmitEventFunc(f EmitEventFunc) {
 	if s.spawner != nil {
 		s.spawner.SetEmitEventFunc(f)
@@ -676,6 +726,7 @@ func (s *DirectedEngine) Clear(taskID string) error {
 	if s.spawner != nil {
 		s.spawner.ClearEffectTracker(taskID)
 	}
+	s.clearTaskFold(taskID)
 	// audit MEDIUM (2026-10-28): clear lastPersistAt to prevent unbounded
 	// memory growth — sync.Map had Store but no Delete.
 	s.lastPersistAt.Delete(taskID)

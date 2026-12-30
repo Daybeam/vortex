@@ -101,6 +101,15 @@ type SkillAuthGrant struct {
 	Fields   []SkillAuthGrantField `json:"fields,omitempty"`
 	// Command is the non-secret command to run for a terminal takeover.
 	Command string `json:"command,omitempty"`
+	// RequiresEnv lists the environment variables the CLI needs (declaration);
+	// MissingEnv is the subset found unset at gate time.
+	RequiresEnv []string `json:"requires_env,omitempty"`
+	MissingEnv  []string `json:"missing_env,omitempty"`
+	// Device-code prompt (mode == device_code), parsed from the CLI's login
+	// command stdout. The access token never appears here.
+	VerificationURI string `json:"verification_uri,omitempty"`
+	UserCode        string `json:"user_code,omitempty"`
+	ExpiresIn       int    `json:"expires_in,omitempty"`
 }
 
 // SkillAuthGrantField is one input the credential form collects.

@@ -24,7 +24,16 @@ func (es *ExperienceStore) RecordTaskCompletion(ctx context.Context, taskID stri
 	taskType := deriveTaskType(records)
 	es.upsertTaskPattern(taskID, taskType, records, overallConf, success, attributableFailure)
 
-	for _, rec := range records {
+	for i := range records {
+		rec := records[i]
+		if rec.Status == "skipped" {
+			// Not an execution: a skipped step ran nothing, so it contributes
+			// no role run, no affinity sample, no state potential and no
+			// metabolic cost. (updateRoleProfile also guards this itself; the
+			// other three did not, and were counting a skipped step's skills
+			// as if they had produced a low-confidence sample.)
+			continue
+		}
 		es.updateRoleProfile(&rec)
 		es.updateSkillAffinities(&rec)
 		es.updateStatePotentialsLocked(ctx, &rec, success)
@@ -36,14 +45,20 @@ func (es *ExperienceStore) RecordTaskCompletion(ctx context.Context, taskID stri
 	// See docs/completed/2026-09-13/COMPOUND_SKILLS_DESIGN.md
 	es.trackCooccurrencesLocked(ctx, records)
 
-	if !success && attributableFailure {
-		es.applyTaskLevelPenalty(records)
-	}
+	// The task-level penalty is deliberately NOT applied here. Its target is
+	// "every skill used anywhere in this failed task", but this function only
+	// receives the record set its caller chose to hand it — and the reflection
+	// path hands it an OK/Skipped-only slice. Applying it here therefore
+	// penalized the skills of steps that had just SUCCEEDED, while the skills
+	// that actually failed were not in the list at all. Callers that hold the
+	// complete set call ApplyTaskFailurePenalty instead (see that method).
+	// attributableFailure still drives familyKeyStats.ConsecutiveFailures in
+	// upsertTaskPattern above, so it is not unused.
 
 	// Update Role Affinity (EvoX - ADDED 2026-08-17)
 	seenRoles := make(map[string]bool)
 	for _, rec := range records {
-		if seenRoles[rec.RoleID] {
+		if rec.Status == "skipped" || seenRoles[rec.RoleID] {
 			continue
 		}
 		seenRoles[rec.RoleID] = true
@@ -303,29 +318,7 @@ func (es *ExperienceStore) upsertTaskPattern(taskID, taskType string, records []
 	patternID := "pat_" + uuid.New().String()[:8]
 	// audit P-MED-12: cap TaskPatterns to prevent unbounded growth + cache stampede.
 	if len(es.TaskPatterns) >= 5000 {
-		type patTime struct {
-			id string
-			ts time.Time
-		}
-		all := make([]patTime, 0, len(es.TaskPatterns))
-		for id, p := range es.TaskPatterns {
-			all = append(all, patTime{id, p.LastSeen})
-		}
-		sort.Slice(all, func(i, j int) bool { return all[i].ts.Before(all[j].ts) })
-		evict := len(all) / 4
-		for i := 0; i < evict; i++ {
-			// audit L-MED-5: also clean up sequenceKeyIndex for evicted
-			// patterns — stale index entries cause lookups to find evicted
-			// IDs, creating zero-value patterns and losing accumulated history.
-			if p, ok := es.TaskPatterns[all[i].id]; ok && p.SequenceKey != "" {
-				delete(es.sequenceKeyIndex, p.SequenceKey)
-			}
-			delete(es.TaskPatterns, all[i].id)
-		}
-		es.patternTokensCache = nil // invalidate cache
-		// audit H9: also invalidate BM25 stats cache.
-		es.bm25TermDocFreqsCache = nil
-		es.bm25AvgdlCache = 0
+		es.evictOldestTaskPatterns()
 	}
 	newPattern := TaskPattern{
 		ID:             patternID,
@@ -358,136 +351,38 @@ func (es *ExperienceStore) upsertTaskPattern(taskID, taskType string, records []
 	es.bm25AvgdlCache = 0
 }
 
-// stepSequenceKey builds a canonical, order-preserving signature of what a
-// run actually DID, for exact-composition matching.
-//
-// The signature is derived from the role triple (role_id + capability +
-// sorted skills) PLUS the concrete tool-call sequence recorded in each
-// step's Trace. The tool sequence is the load-bearing part. Without it the
-// key describes the org chart rather than the work: any orchestrator that
-// routes every task through the same agent/auditor pair yields an identical
-// role triple for every task, so all of them collapse onto one pattern and
-// its SampleCount is inflated by runs that shared nothing but their
-// reporting line. That is not a hypothetical -- it made a single pattern
-// accumulate 8 unrelated tasks and then get injected into all of them as
-// "this composition has been executed repeatedly before".
-//
-// Tool names are deduplicated preserving first-occurrence order, so
-// A,B,A,C and A,B,C both sign as "A>B>C". Calling a tool extra times is a
-// variation in how the same composition was carried out, not a different
-// composition.
-//
-// Returns "" when there is no evidence of an actual composition: no steps,
-// or no recorded tool calls anywhere. upsertTaskPattern treats "" as "never
-// merge", which is the safe default -- merging without evidence is exactly
-// the failure mode this function exists to prevent. This is deliberately
-// stricter than the BM25 text matching QuerySimilarPatterns uses for
-// retrieval: QueryJITCandidates cares about "is this the literal same fixed
-// tool composition", not "is this a similar-sounding task".
-// familyKey builds a coarse-grained signature for statistical aggregation,
-// designed to be stable under temperature-driven variance (tool order,
-// step decomposition, skills injection jitter).
-//
-// The signature is: sorted capability multiset + sorted role set.
-// Tool sequences, step order, and skills are deliberately excluded —
-// they belong to the fine-grained SequenceKey (JIT candidate judgment).
-//
-// Spec: docs/completed/2026-11-27/MEMORY_TWO_TIER_KEY.md §3.1
-func familyKey(records []StepRecord) string {
-	if len(records) == 0 {
-		return ""
+// evictOldestTaskPatterns drops the oldest quarter of TaskPatterns when the cap
+// is reached (audit P-MED-12). "Oldest" is LastSeen, which since
+// MEMORY_BELIEF_RECEIPTS P-B is "last touched (written or hit)" — a pattern
+// retrieval keeps surfacing survives one that was merely written recently.
+func (es *ExperienceStore) evictOldestTaskPatterns() {
+	type patTime struct {
+		id string
+		ts time.Time
 	}
-	caps := make([]string, 0, len(records))
-	roles := make(map[string]bool)
-	for _, r := range records {
-		caps = append(caps, r.Capability)
-		if r.RoleID != "" {
-			roles[r.RoleID] = true
+	all := make([]patTime, 0, len(es.TaskPatterns))
+	for id, p := range es.TaskPatterns {
+		all = append(all, patTime{id, p.LastSeen})
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].ts.Before(all[j].ts) })
+	evict := len(all) / 4
+	for i := 0; i < evict; i++ {
+		// audit L-MED-5: also clean up sequenceKeyIndex for evicted patterns —
+		// stale index entries cause lookups to find evicted IDs, creating
+		// zero-value patterns and losing accumulated history.
+		if p, ok := es.TaskPatterns[all[i].id]; ok && p.SequenceKey != "" {
+			delete(es.sequenceKeyIndex, p.SequenceKey)
 		}
+		delete(es.TaskPatterns, all[i].id)
 	}
-	sort.Strings(caps)
-	roleList := make([]string, 0, len(roles))
-	for r := range roles {
-		roleList = append(roleList, r)
-	}
-	sort.Strings(roleList)
-	return "cap:" + strings.Join(caps, ",") + "|role:" + strings.Join(roleList, ",")
+	es.patternTokensCache = nil // invalidate cache
+	// audit H9: also invalidate BM25 stats cache.
+	es.bm25TermDocFreqsCache = nil
+	es.bm25AvgdlCache = 0
 }
 
-// familyKeyFromStepSequence computes a FamilyKey from a persisted
-// TaskPattern.StepSequence ([]map[string]any), used for backfilling
-// legacy patterns that predate the two-tier key system.
-func familyKeyFromStepSequence(steps []map[string]any) string {
-	if len(steps) == 0 {
-		return ""
-	}
-	caps := make([]string, 0, len(steps))
-	roles := make(map[string]bool)
-	for _, s := range steps {
-		cap, _ := s["capability"].(string)
-		if cap != "" {
-			caps = append(caps, cap)
-		}
-		role, _ := s["role_id"].(string)
-		if role != "" {
-			roles[role] = true
-		}
-	}
-	if len(caps) == 0 {
-		return ""
-	}
-	sort.Strings(caps)
-	roleList := make([]string, 0, len(roles))
-	for r := range roles {
-		roleList = append(roleList, r)
-	}
-	sort.Strings(roleList)
-	return "cap:" + strings.Join(caps, ",") + "|role:" + strings.Join(roleList, ",")
-}
-
-func stepSequenceKey(records []StepRecord) string {
-	if len(records) == 0 {
-		return ""
-	}
-	parts := make([]string, len(records))
-	sawToolEvidence := false
-	for i, r := range records {
-		var skillsStr string
-		if len(r.Skills) > 0 {
-			sorted := append([]string(nil), r.Skills...)
-			sort.Strings(sorted)
-			skillsStr = strings.Join(sorted, ",")
-		}
-		toolsStr := dedupToolNamesInOrder(r.Trace)
-		if toolsStr != "" {
-			sawToolEvidence = true
-		}
-		parts[i] = r.RoleID + "|" + r.Capability + "|" + skillsStr + "|" + toolsStr
-	}
-	if !sawToolEvidence {
-		return ""
-	}
-	return strings.Join(parts, ">>")
-}
-
-// dedupToolNamesInOrder joins the distinct tool names of a trace with ">",
-// keeping the order of first occurrence. Empty names are skipped so a
-// partially-populated trace still yields a usable signature.
-func dedupToolNamesInOrder(trace []ToolInteraction) string {
-	if len(trace) == 0 {
-		return ""
-	}
-	seen := make(map[string]bool, len(trace))
-	names := make([]string, 0, len(trace))
-	for _, t := range trace {
-		if t.ToolName == "" || seen[t.ToolName] {
-			continue
-		}
-		seen[t.ToolName] = true
-		names = append(names, t.ToolName)
-	}
-	return strings.Join(names, ">")
-}
+// stepSequenceKey, familyKey, familyKeyFromStepSequence and
+// dedupToolNamesInOrder moved to experience_record_keys.go (file size ratchet).
 
 func (es *ExperienceStore) updateRoleProfile(rec *StepRecord) {
 	rp := es.RoleProfiles[rec.RoleID]
@@ -496,17 +391,31 @@ func (es *ExperienceStore) updateRoleProfile(rec *StepRecord) {
 		es.RoleProfiles[rec.RoleID] = rp
 	}
 
-	rp.TotalRuns++
-	if rec.Status == "ok" {
+	executed := true
+	switch rec.Status {
+	case "ok":
 		rp.SuccessCount++
-	} else if rec.Status == "partial" {
+	case "partial":
 		rp.PartialCount++
-	} else {
+	case "failed", "blocked", "error":
+		// "error" is the status tools/subsystems_proxy.go writes for a failed
+		// shadow call; "failed" and "blocked" are the scheduler's.
 		rp.FailureCount++
+	default:
+		// Anything else (notably "skipped") is not an execution: the step
+		// produced no outcome of its own. It used to fall into the failure
+		// branch, so every skipped step added a phantom failure to its role.
+		// It must not enter TotalRuns either — a skipped step has no
+		// confidence to average, so counting it would dilute AvgConfidence
+		// toward a number the step never earned.
+		executed = false
 	}
 
-	rp.AvgConfidence = (rp.AvgConfidence*float64(rp.TotalRuns-1) + rec.Confidence) / float64(rp.TotalRuns)
-	rp.LastUpdated = time.Now()
+	if executed {
+		rp.TotalRuns++
+		rp.AvgConfidence = (rp.AvgConfidence*float64(rp.TotalRuns-1) + rec.Confidence) / float64(rp.TotalRuns)
+		rp.LastUpdated = time.Now()
+	}
 
 	if len(rec.MissingContext) > 0 {
 		rp.CommonMissingContext = append(rp.CommonMissingContext, rec.MissingContext...)
@@ -674,22 +583,53 @@ func (es *ExperienceStore) GetCooccurrencePartners(ctx context.Context, toolA st
 // eventually failed for unrelated downstream reasons.
 const lightFailurePenaltyDelta = -0.05
 
+// ApplyTaskFailurePenalty applies the light task-level credit assignment
+// described on applyTaskLevelPenalty, over whichever record set the caller
+// holds. It exists as a separate entry point because the correct input is the
+// task's COMPLETE record set: the skills that failed live on steps the
+// aggregate path never sees (core/reflection.go narrows what it passes to
+// RecordTaskCompletion to OK/Skipped), so applying the penalty from inside
+// RecordTaskCompletion nudged the skills of steps that had just succeeded and
+// missed the ones that broke.
+//
+// Callers: core/reflection.go, with the unfiltered records, when the task
+// failed and the failure was attributed to skill/role choice (never for
+// rate-limiting / auth / missing dependency / transient noise).
+//
+// One call per task per skill: the dedup inside applyTaskLevelPenalty is
+// per-call, so passing the whole set at once is what keeps a skill that
+// spanned both a passing and a failing step from being nudged twice.
+func (es *ExperienceStore) ApplyTaskFailurePenalty(records []StepRecord) {
+	if len(records) == 0 {
+		return
+	}
+	es.Mu.Lock()
+	defer es.Mu.Unlock()
+	es.applyTaskLevelPenalty(records)
+}
+
 // applyTaskLevelPenalty (ADDED 2026-08-07, per Connor -- light credit
 // assignment across a task's trajectory, explicitly scoped down from full
 // RL-style return propagation) nudges every skill used anywhere in this
-// task's records with one additional small negative sample. Caller
-// (RecordTaskCompletion) only invokes this when the task failed AND the
-// failure was classified as attributable to skill/role choice quality --
-// never for rate-limiting, auth/credential trouble, a missing environment
-// dependency, or other infra-level noise the skill had no way to avoid.
+// task's records with one additional small negative sample. Callers only
+// invoke this when the task failed AND the failure was classified as
+// attributable to skill/role choice quality -- never for rate-limiting,
+// auth/credential trouble, a missing environment dependency, or other
+// infra-level noise the skill had no way to avoid.
 // Each step already gets judged on its own local Confidence via
 // updateSkillAffinities/updateRoleProfile; this is a small supplementary
 // nudge, not a substitute, and is skipped entirely (by the caller, via
 // attributableFailure) rather than guessed at when the failure cause is
 // ambiguous.
+//
+// Skipped steps are excluded: their skills were never used, so there is
+// nothing to demote. Caller MUST hold es.Mu.
 func (es *ExperienceStore) applyTaskLevelPenalty(records []StepRecord) {
 	seen := make(map[string]bool)
 	for _, rec := range records {
+		if rec.Status == "skipped" {
+			continue
+		}
 		for _, skill := range rec.Skills {
 			key := fmt.Sprintf("%s:%s", rec.Capability, skill)
 			if seen[key] {

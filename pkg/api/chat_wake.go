@@ -560,7 +560,20 @@ func (h *ChatHandler) cleanupSessionChatState(sessionID string) {
 	// the poll lever would otherwise keep locking checks for tasks the user has
 	// already walked away from.
 	h.forgetDelegatedTasks(sessionID)
+	// Same reason as the hand-off ledger above: a cleared conversation starts
+	// with a fresh budget, so the request count it spent before must not follow
+	// it into the next one.
+	h.forgetSessionRunRequests(sessionID)
+	h.forgetSessionLedger(sessionID)
 	h.forgetSessionHarness(sessionID)
+	// The segment manager's working set belongs to the conversation that produced
+	// it: a cleared session must not keep accreting into the topic segment it was
+	// in the middle of. Sealed segments are history and stay (bounded by
+	// SegmentManager.MaxSealed), because dropping one would renumber every index
+	// after it.
+	if h.Harness != nil && h.Harness.Segments != nil {
+		h.Harness.Segments.Forget("chat_" + sessionID)
+	}
 	h.lastSubmitterAdmin.Delete(sessionID)
 	h.lastSubmitterOwner.Delete(sessionID)
 	// The follow-up depth counter belongs to the conversation that spent it, and
@@ -656,11 +669,11 @@ func (h *ChatHandler) deliverPendingWake(sessionID string) {
 				continue // budget spent — the event is still in the session queue
 			}
 		}
-	switch h.startFollowUpTurnWithTriggerSeed(sessionID, entry.taskID, entry.reason, entry.text,
-		wakeSeed{digest: entry.digest, fallback: entry.fallback, declared: entry.declared, figures: entry.figures, contracts: entry.contracts, source: "queue"}) {
-	case followUpStarted:
-		h.persistWakeDelivered(sessionID, entry.taskID, entry.reason)
-		return
+		switch h.startFollowUpTurnWithTriggerSeed(sessionID, entry.taskID, entry.reason, entry.text,
+			wakeSeed{digest: entry.digest, fallback: entry.fallback, declared: entry.declared, figures: entry.figures, contracts: entry.contracts, source: "queue"}) {
+		case followUpStarted:
+			h.persistWakeDelivered(sessionID, entry.taskID, entry.reason)
+			return
 		case followUpBusy:
 			// Another turn claimed the slot between finishTurn freeing it and
 			// this call (a user message, or a concurrent follow-up). Put the

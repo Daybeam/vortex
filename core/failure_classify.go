@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/daybeam/vortex/pkg/sessionbudget"
 	"github.com/daybeam/vortex/providers"
 )
 
@@ -77,6 +78,15 @@ const (
 	// trajectory, or behavior deviation. ADDED (2026-09-14).
 	FailureClassCostOverrun FailureClass = "cost_overrun"
 
+	// FailureClassWakeFloor: the engine's own reserve refused a non-wake request
+	// (§P2 of WAKE_RESERVE_REQUEST_ACCOUNTING_PLAN).
+	//
+	// A separate class on purpose. It is NOT cost_overrun/provider_budget: nothing
+	// upstream failed and no request was sent — the engine declined to spend the hand-off
+	// reserve it is holding. Reporting it as a provider failure would send whoever reads
+	// the batch off to investigate the proxy, which is the one component that behaved.
+	FailureClassWakeFloor FailureClass = "wake_floor_refused"
+
 	// FailureClassDeterministicToolRefusal: a tool returned a deterministic or
 	// environmental refusal (e.g. an operation the environment forbids), detected
 	// via a repeated task-level tool failure count. Distinct from
@@ -135,6 +145,13 @@ func classifyError(err error) FailureClass {
 		return FailureClassCostOverrun
 	}
 
+	// The engine's own reserve refusal. Checked after the upstream budget error (that one
+	// means the proxy said no) and before the string fallbacks, because the text of a
+	// floor refusal must never be mistaken for either a cost abort or a transient failure.
+	if errors.Is(err, sessionbudget.ErrWakeFloor) {
+		return FailureClassWakeFloor
+	}
+
 	msg := err.Error()
 
 	// Flattened-form fallback for the same class: by the time LastError is read
@@ -143,6 +160,12 @@ func classifyError(err error) FailureClass {
 	// remains. Without it an exhausted budget would re-classify as transient.
 	if strings.Contains(msg, providers.BudgetExhaustedMarker) || strings.Contains(msg, "max_agent_turns_exceeded") {
 		return FailureClassCostOverrun
+	}
+
+	// Flattened-form fallback for the floor refusal: LastError is a string by the time
+	// anything re-reads it, so the typed sentinel is gone and only this phrase remains.
+	if strings.Contains(msg, "wake reserve floor") {
+		return FailureClassWakeFloor
 	}
 
 	// FIX (2026-08-07): the typed *providers.RateLimitError check above only

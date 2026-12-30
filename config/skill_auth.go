@@ -29,6 +29,26 @@ type SkillAuth struct {
 	Store  *SkillAuthStore `json:"store,omitempty"`
 	Probe  *SkillAuthProbe `json:"probe,omitempty"`
 	Verify *SkillAuthProbe `json:"verify,omitempty"`
+	// RequiresEnv lists environment-variable names the skill's CLI needs set
+	// (e.g. GH_TOKEN). Declaration only: at gate time the host checks presence
+	// with os.LookupEnv; a missing variable blocks the step with the same
+	// auth_required grant (MissingEnv names the gaps) instead of letting the
+	// CLI fail mid-run. Names are validated by RequiresEnvNames.
+	RequiresEnv []string `json:"requires_env,omitempty"`
+	// DeviceCode declares how the host obtains a device-code prompt from the
+	// CLI (mode == device_code). The host runs Cmd, parses its stdout for
+	// verification_uri / user_code / expires_in and surfaces them in the
+	// grant; the CLI owns polling and stores its own token — no token ever
+	// reaches the host.
+	DeviceCode *SkillDeviceCode `json:"device_code,omitempty"`
+}
+
+// SkillDeviceCode is the device-code prompt producer declaration (RFC 8628).
+type SkillDeviceCode struct {
+	// Cmd prints the verification URI + user code on stdout.
+	Cmd string `json:"cmd"`
+	// TimeoutSecs bounds Cmd; 0 uses the package default (15s).
+	TimeoutSecs int `json:"timeout_secs,omitempty"`
 }
 
 // Supported SkillAuth.Mode values.
@@ -77,6 +97,34 @@ var (
 	credentialProviderIDRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
 	credentialFieldKeyRe   = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
 )
+
+var skillAuthEnvNameRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// RequiresEnvNames normalizes and validates the declared environment-variable
+// names: trimmed, empty entries dropped, de-duplicated (order preserved), each
+// matching [A-Za-z_][A-Za-z0-9_]*.
+func (a *SkillAuth) RequiresEnvNames() ([]string, error) {
+	if a == nil || len(a.RequiresEnv) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]bool, len(a.RequiresEnv))
+	out := make([]string, 0, len(a.RequiresEnv))
+	for _, raw := range a.RequiresEnv {
+		name := strings.TrimSpace(raw)
+		if name == "" {
+			continue
+		}
+		if !skillAuthEnvNameRe.MatchString(name) {
+			return nil, fmt.Errorf("auth.requires_env declares invalid environment variable name %q", raw)
+		}
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
+		out = append(out, name)
+	}
+	return out, nil
+}
 
 // ProviderID returns the id this skill's credentials are filed under.
 func (a *SkillAuth) ProviderID(skillID string) string {

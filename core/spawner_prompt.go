@@ -60,7 +60,9 @@ func (s *Spawner) taskStoreSet(ctx context.Context, taskID, stepID string, resul
 	if s.taskStore == nil {
 		return
 	}
-	s.taskStore.Set(ctx, taskID, stepID, result)
+	// Persistence boundary: whatever a tool was allowed to use in the clear is
+	// written back as the token the provider saw (persist_redaction.go).
+	s.taskStore.Set(ctx, taskID, stepID, remaskStepResult(result, taskID))
 }
 
 func (s *Spawner) resolveContextAttachments(ctx context.Context, taskID, stepID string) []providers.Attachment {
@@ -106,6 +108,12 @@ func (s *Spawner) buildSystemPrompt(
 	}
 	if s.archive != nil {
 		s.pa.SetArchive(s.archive)
+	}
+	// G7: SetFoldEngine ran at init, when this lazily-created assembler did not exist
+	// yet — mirror what SetArchive does above, or the injected fold engine would never
+	// reach the one Build path production uses.
+	if s.foldEngine != nil {
+		s.pa.SetFoldEngine(s.foldEngine)
 	}
 	s.pa.SetOutputBase(s.outputBase) // D4: enable workspace path injection
 	s.pa.SetRecentInteractions(trace)

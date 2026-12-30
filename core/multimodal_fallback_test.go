@@ -21,14 +21,14 @@ type mockBackend struct {
 
 func (m *mockBackend) Save(ctx context.Context, taskID, stepID string, data []byte) error {
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.data[taskID+":"+stepID] = data
-	m.mu.Unlock()
 	return nil
 }
 func (m *mockBackend) Load(ctx context.Context, taskID, stepID string) ([]byte, error) {
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	d, ok := m.data[taskID+":"+stepID]
-	m.mu.Unlock()
 	if !ok {
 		return nil, os.ErrNotExist
 	}

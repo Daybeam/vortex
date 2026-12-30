@@ -28,6 +28,8 @@ func (h *ChatHandler) SendHandler(w http.ResponseWriter, r *http.Request) {
 		ReplyTo        string           `json:"reply_to"`
 		ReplyToContent string           `json:"reply_to_content"`
 		Attachments    []AttachmentSpec `json:"attachments"`
+		// Absolute directory the user is working in for this message (§P4c); optional.
+		WorkingDir string `json:"working_dir"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		http.Error(w, "invalid request body", http.StatusBadRequest)
@@ -48,6 +50,7 @@ func (h *ChatHandler) SendHandler(w http.ResponseWriter, r *http.Request) {
 		ReplyTo:        body.ReplyTo,
 		ReplyToContent: body.ReplyToContent,
 		Attachments:    body.Attachments,
+		WorkingDir:     body.WorkingDir,
 	})
 
 	if resp.StatusCode != 0 {

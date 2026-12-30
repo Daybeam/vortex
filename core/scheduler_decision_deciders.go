@@ -40,7 +40,7 @@ Available options: %s
 Choose exactly ONE option from the list above. Respond with ONLY the option name, nothing else.`,
 		dtype, ctx, strings.Join(options, ", "))
 
-	res, err := s.spawner.Spawn(s.lifecycleCtx, &SpawnRequest{
+	res, err := s.spawnAux(s.lifecycleCtx, &SpawnRequest{
 		TaskID:      taskID,
 		StepID:      stepID + "_decider",
 		RoleID:      roleID,
@@ -114,7 +114,7 @@ Output ONLY valid JSON in this exact format: {"choice":"<option_name>","response
 Do not include any text outside the JSON object.`,
 		dtype, ctx, strings.Join(options, ", "), string(schemaJSON))
 
-	res, err := s.spawner.Spawn(s.lifecycleCtx, &SpawnRequest{
+	res, err := s.spawnAux(s.lifecycleCtx, &SpawnRequest{
 		TaskID:           taskID,
 		StepID:           stepID + "_decider_struct",
 		RoleID:           roleID,

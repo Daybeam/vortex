@@ -9,7 +9,7 @@ import (
 )
 
 // Context Composition Receipt (CCR).
-// See docs/plan/CONTEXT_COMPOSITION_RECEIPT.md.
+// See docs/completed/2026-12-20/CONTEXT_COMPOSITION_RECEIPT.md.
 //
 // Semantics (absorbed from Knolo): a receipt is an INTEGRITY check. It records
 // which knowledge blocks entered a step's system prompt, at what content

@@ -67,9 +67,17 @@ func (s *DirectedEngine) finishSuccessfulStep(ctx context.Context, graph *schema
 	s.transitionContextTree(graph, step, result)
 
 	// O47 P1 FIX: require_audit=true or VerifierModel set must trigger the
-	// gate even when ExitCriteria is empty.
-	if step.Status == schemas.StepOK &&
-		(step.ExitCriteria != "" || step.RequireAudit || step.VerifierModel != "") {
+	// gate even when ExitCriteria is empty. O66: the condition now lives in
+	// auditGateNeeded (shared with the fast path) so a new verification field
+	// cannot be added at one site and forgotten at the other.
+	//
+	// Status is read under s.Mu: FulfillStep (delegation mode, another goroutine)
+	// writes step.Status under s.Mu, so an unlocked read here is a data race
+	// (caught by race CI in TestDelegationMode_DependencyChain).
+	s.Mu.RLock()
+	stepOK := step.Status == schemas.StepOK
+	s.Mu.RUnlock()
+	if stepOK && auditGateNeeded(step) {
 		if ok, reason, failType := s.verifyExitCriteria(ctx, graph, step, result); !ok {
 			if step.AutoRefineCount < step.MaxAutoRefine {
 				step.AutoRefineCount++

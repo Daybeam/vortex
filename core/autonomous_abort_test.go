@@ -151,5 +151,24 @@ func TestMain(m *testing.M) {
 		acpMockServerMain()
 		os.Exit(0)
 	}
+
+	// The core suite exercises the provider path end to end, so it must not
+	// inherit a deployment mode that never calls a provider.
+	//
+	// VORTEX_DELEGATION_MODE=true (config/loader_defaults.go:140) makes the
+	// Spawner return the compiled prompt instead of calling a model. Running
+	// the suite inside such a harness turned six tests that assert on real
+	// provider behaviour into timeouts that read like engine bugs:
+	// TestScheduler_ProactiveRateLimiting ("expected at least 2 provider
+	// calls, got 0"), the three TestSubmit_* terminal-event tests, and
+	// TestSubmit_TaskContextDerivedFromLifecycleCtx. Same cause made two
+	// audit-gate cases fail (2026-12-24).
+	//
+	// This removes no coverage: delegation mode has its own tests, and they set
+	// Registry.System.DelegationMode directly (delegation_mode_test.go,
+	// planner_delegation_skip_test.go, prompt_assembler_memorybank_test.go,
+	// audit_gate_test.go) rather than depending on ambient configuration.
+	os.Unsetenv("VORTEX_DELEGATION_MODE")
+
 	os.Exit(m.Run())
 }

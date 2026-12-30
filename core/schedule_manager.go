@@ -327,7 +327,9 @@ func (sm *ScheduleManager) submitAndTrack(s *schemas.Schedule, event string) (st
 	}
 
 	// Write the run record BEFORE taking sm.Mu: this is DB I/O and must not run
-	// while the manager lock is held (scheduleStore.Set below already is).
+	// while the manager lock is held. (It used to say "scheduleStore.Set below
+	// already is" -- that was the bug: Set is a whole-list JSON write and it no
+	// longer runs under the lock either.)
 	// History is observational only — a failure never changes trigger behavior.
 	var recordID string
 	if sm.runHistory != nil {
@@ -356,15 +358,35 @@ func (sm *ScheduleManager) submitAndTrack(s *schemas.Schedule, event string) (st
 		}
 	}
 
-	sm.Mu.Lock()
-	defer sm.Mu.Unlock()
+	// sm.Mu serialises the in-memory mutation of this row (LastRun, RunCount,
+	// NextRun, Status, ConsecutiveFailures) against a concurrent afterRun for
+	// the same row. It does NOT protect the stored schedule -- scheduleStore
+	// has its own lock -- and it must never be held across the Set at the end
+	// of this function, which serialises the whole schedule list to JSON on
+	// disk. Holding it there made every schedule operation in the process wait
+	// on one file write. (2026-12-24 review pointed at store/schedule.go's lock
+	// count; the store is fine -- one mutex, no ordering hazard. The defect was
+	// here and in afterRun, holding this lock across disk and DB I/O.)
+	func() {
+		defer sm.Mu.Unlock()
+		sm.Mu.Lock()
 
-	now := time.Now()
-	s.LastRun = &now
-	s.RunCount++
+		now := time.Now()
+		s.LastRun = &now
+		s.RunCount++
+		if err != nil {
+			s.ConsecutiveFailures++
+		}
+		// Next-run recompute and the MaxRuns check read RunCount, so they live
+		// in the same critical section. calculateNextRun is pure CPU (cron
+		// parse), never I/O.
+		s.NextRun = sm.calculateNextRun(s)
+		if s.MaxRuns > 0 && s.RunCount >= s.MaxRuns {
+			s.Status = schemas.ScheduleCompleted
+		}
+	}()
 
 	if err != nil {
-		s.ConsecutiveFailures++
 		sm.logger.Log("schedule_submission_failed", "", "", map[string]any{
 			"schedule_id": s.ID,
 			"error":       err.Error(),
@@ -421,14 +443,9 @@ func (sm *ScheduleManager) submitAndTrack(s *schemas.Schedule, event string) (st
 		}
 	}
 
-	// Calculate next run
-	s.NextRun = sm.calculateNextRun(s)
-
-	// Check MaxRuns
-	if s.MaxRuns > 0 && s.RunCount >= s.MaxRuns {
-		s.Status = schemas.ScheduleCompleted
-	}
-
+	// Outside the lock on purpose: Set serialises the whole schedule list to
+	// JSON on disk, and blocking every other schedule operation during that
+	// write was the actual defect (see the lock comment above).
 	if err := sm.scheduleStore.Set(s); err != nil {
 		sm.logger.Log("schedule_persistence_failed", "", "", map[string]any{"schedule_id": s.ID, "error": err.Error()})
 	}
@@ -571,16 +588,23 @@ func (sm *ScheduleManager) afterRun(scheduleID string, success bool) {
 		return
 	}
 
+	// Only the counter mutation is under the lock. Everything each branch then
+	// implies -- applyAdaptiveRecovery queries the experience store with a 10s
+	// timeout, and Set writes the whole schedule list to disk -- runs outside
+	// it. Previously both ran under sm.Mu, so a slow advice query stalled every
+	// unrelated schedule operation in the process for up to 10s (found by the
+	// 2026-12-24 review; the store it pointed at was innocent).
 	sm.Mu.Lock()
-	defer sm.Mu.Unlock()
-
 	if !success {
 		s.ConsecutiveFailures++
-		if s.ConsecutiveFailures >= 3 {
-			sm.applyAdaptiveRecovery(s)
-		}
 	} else {
 		s.ConsecutiveFailures = 0
+	}
+	escalate := !success && s.ConsecutiveFailures >= 3
+	sm.Mu.Unlock()
+
+	if escalate {
+		sm.applyAdaptiveRecovery(s)
 	}
 	if err := sm.scheduleStore.Set(s); err != nil {
 		sm.logger.Log("schedule_persistence_failed", "", "", map[string]any{"schedule_id": s.ID, "error": err.Error()})

@@ -1,3 +1,5 @@
+//go:build !android
+
 package sandbox
 
 import (
@@ -7,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"time"
 
 	"github.com/google/uuid"
@@ -57,16 +60,70 @@ func (p *LocalProvider) writeScript(req ExecRequest) (scriptPath, interpreter st
 	return scriptPath, interpreter, interpArgs, nil
 }
 
-// runSandboxedCommand starts cmd with env vars and resource limits applied,
-// waits for it to finish, and returns the captured result.
-func runSandboxedCommand(ctx context.Context, cmd *exec.Cmd, req ExecRequest, startTime time.Time) (*ExecResult, error) {
-	if len(req.EnvVars) > 0 {
+// sandboxEnvWhitelist is everything a script legitimately needs to run.
+//
+// audit S2 (2026-12-22): this used to be os.Environ() — and when a request
+// carried no EnvVars at all, cmd.Env stayed nil, which means "inherit the whole
+// parent environment". Either way a single execute_code call could read every
+// host secret: OPENAI_API_KEY, GEMINI_API_KEY, ANTHROPIC_API_KEY, cloud
+// credentials, operator tokens. A downstream that can steer one tool call could
+// therefore exfiltrate the very keys that pay for it. Toolchain paths stay
+// because scripts that run `go`/`node` need them; anything ending in KEY, TOKEN,
+// SECRET or CREDENTIAL never appears here.
+var sandboxEnvWhitelist = []string{
+	// process basics
+	"PATH", "HOME", "USERPROFILE", "TMP", "TEMP", "TMPDIR",
+	"LANG", "LC_ALL", "LC_CTYPE",
+	"USERNAME", "USER", "SHELL",
+	// Windows process/runtime
+	"SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "SystemDrive",
+	"PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS",
+	// toolchains (paths only — none of these carry a credential)
+	"GOPATH", "GOROOT", "GOCACHE", "GOFLAGS", "GOMODCACHE",
+	"NODE_PATH", "NPM_CONFIG_CACHE", "PYTHONIOENCODING",
+}
+
+// sandboxPassthroughEnv restores the pre-S2 behaviour for the rare script that
+// genuinely needs an arbitrary host variable. Explicitly opt in; a silent
+// breakage would be worse than a documented escape hatch.
+const sandboxPassthroughEnv = "VORTEX_SANDBOX_ENV_PASSTHROUGH"
+
+// sandboxedEnv builds the child environment: whitelist + the caller's explicit
+// EnvVars (which win on collision). Never returns nil, so the child never falls
+// back to inheriting the parent environment.
+func sandboxedEnv(req ExecRequest) []string {
+	if os.Getenv(sandboxPassthroughEnv) == "1" {
 		e := os.Environ()
 		for k, v := range req.EnvVars {
 			e = append(e, k+"="+v)
 		}
-		cmd.Env = e
+		return e
 	}
+	merged := make(map[string]string, len(sandboxEnvWhitelist)+len(req.EnvVars))
+	for _, k := range sandboxEnvWhitelist {
+		if v, ok := os.LookupEnv(k); ok && v != "" {
+			merged[k] = v
+		}
+	}
+	for k, v := range req.EnvVars {
+		merged[k] = v
+	}
+	keys := make([]string, 0, len(merged))
+	for k := range merged {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]string, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, k+"="+merged[k])
+	}
+	return out
+}
+
+// runSandboxedCommand starts cmd with env vars and resource limits applied,
+// waits for it to finish, and returns the captured result.
+func runSandboxedCommand(ctx context.Context, cmd *exec.Cmd, req ExecRequest, startTime time.Time) (*ExecResult, error) {
+	cmd.Env = sandboxedEnv(req)
 
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout

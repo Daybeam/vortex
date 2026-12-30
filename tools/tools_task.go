@@ -213,6 +213,7 @@ Key Philosophy:
 When to use:
 - Multi-step tasks or complex planning.
 - Coordinating specialized roles and tools (call orchestrator_discover to inspect available capabilities).
+- Running a published workflow (SOP): SOPs are dispatched via their RoleGroup entry point using group_id — call orchestrator_discover (no arguments) to list SOPs and RoleGroups, and orchestrator_discover(intent=<sop_id>) to read a SOP's full definition.
 - Long-running execution or background processing.
 
 When NOT to use:
@@ -222,7 +223,7 @@ When NOT to use:
 Example Usage:
 orchestrator_submit_task(steps:[{"id":"s1","role_id":"software_engineer","task":"Write a hello world in Go"}]`),
 		mcp.WithAny("steps", mcp.Description("Array of step objects. Required fields per step: 'task' (string). Example: [{\"id\":\"s1\",\"role_id\":\"software_engineer\",\"task\":\"...\"}]")),
-		mcp.WithString("group_id", mcp.Description("Dispatch a RoleGroup by ID.")),
+		mcp.WithString("group_id", mcp.Description("Dispatch a RoleGroup by ID. Discover groups with orchestrator_discover; a group with policy \"sop\" runs its sop_ref workflow as a full DAG (e.g. code_review_cycle_group runs the code_review_cycle SOP).")),
 		mcp.WithString("task", mcp.Description("Task description")),
 		mcp.WithAny("context_refs", mcp.Description("Context references")),
 		mcp.WithAny("additional_mcps", mcp.Description("Additional MCP IDs")),
@@ -713,9 +714,9 @@ orchestrator_submit_task(steps:[{"id":"s1","role_id":"software_engineer","task":
 	})
 
 	app.register(s, mcp.NewTool("orchestrator_discover",
-		mcp.WithDescription("Discover capabilities: roles, skills, MCPs, and their tools."),
-		mcp.WithString("intent", mcp.Description("Item ID to explore")),
-		mcp.WithString("query", mcp.Description("Keyword search")),
+		mcp.WithDescription("Discover capabilities: roles, skills, MCPs, SOPs, role groups, and their tools. Call with no arguments for the overview (lists workflow entry points: SOPs and RoleGroups), intent=<ID> for one entry's full detail (e.g. a SOP's steps), or query=<keyword> for keyword search across all of them."),
+		mcp.WithString("intent", mcp.Description("Item ID to explore (role, skill, MCP, SOP, or RoleGroup ID). For a SOP this returns its full definition.")),
+		mcp.WithString("query", mcp.Description("Keyword search across roles, skills, groups, SOPs, and MCPs")),
 		mcp.WithString("subsystem", mcp.Description("Subsystem actions")),
 		mcp.WithString("search_mode", mcp.Description("Search mode")),
 	), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {

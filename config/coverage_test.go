@@ -378,122 +378,6 @@ func TestGetHealthyModelsSummary_FiltersExpired(t *testing.T) {
 	}
 }
 
-func TestResolveCapabilities_SkillsOnly(t *testing.T) {
-	r := &Registry{
-		Skills: map[string]*Skill{
-			"s1": {ID: "s1", Capability: "coding"},
-		},
-	}
-	skills, bindings := r.ResolveCapabilities([]string{"coding"})
-	if len(skills) != 1 || skills[0] != "s1" {
-		t.Errorf("skills = %v, want [s1]", skills)
-	}
-	if len(bindings) != 0 {
-		t.Errorf("expected no bindings, got %v", bindings)
-	}
-}
-
-func TestResolveCapabilities_MCPsOnly(t *testing.T) {
-	r := &Registry{
-		MCPs: map[string]*MCPDef{
-			"mcp1": {ID: "mcp1", AvailableTools: []string{"search"}},
-		},
-	}
-	skills, bindings := r.ResolveCapabilities([]string{"search"})
-	if len(skills) != 0 {
-		t.Errorf("expected no skills, got %v", skills)
-	}
-	if len(bindings) != 1 {
-		t.Fatalf("expected 1 binding, got %d", len(bindings))
-	}
-	if bindings[0].MCPID != "mcp1" {
-		t.Errorf("MCPID = %q, want mcp1", bindings[0].MCPID)
-	}
-}
-
-func TestResolveCapabilities_Empty(t *testing.T) {
-	r := &Registry{}
-	skills, bindings := r.ResolveCapabilities(nil)
-	if skills != nil || bindings != nil {
-		t.Error("expected nil for empty caps")
-	}
-}
-
-func TestResolveCapabilitiesToBindings_Empty(t *testing.T) {
-	r := &Registry{}
-	result := r.ResolveCapabilitiesToBindings(nil)
-	if result != nil {
-		t.Error("expected nil for empty caps")
-	}
-}
-
-func TestResolveCapabilitiesToBindings_ProvidesMatch(t *testing.T) {
-	r := &Registry{
-		MCPs: map[string]*MCPDef{
-			"mcp1": {ID: "mcp1", Provides: []string{"translation"}},
-		},
-	}
-	result := r.ResolveCapabilitiesToBindings([]string{"translation"})
-	if len(result) != 1 {
-		t.Fatalf("expected 1 binding, got %d", len(result))
-	}
-	if result[0].MCPID != "mcp1" {
-		t.Errorf("MCPID = %q, want mcp1", result[0].MCPID)
-	}
-}
-
-func TestResolveCapabilitiesToBindings_PrefixMatch(t *testing.T) {
-	r := &Registry{
-		MCPs: map[string]*MCPDef{
-			"mcp1": {ID: "mcp1", AvailableTools: []string{"search"}},
-		},
-	}
-	result := r.ResolveCapabilitiesToBindings([]string{"mcp1.search"})
-	if len(result) != 1 {
-		t.Fatalf("expected 1 binding, got %d", len(result))
-	}
-	if result[0].MCPID != "mcp1" {
-		t.Errorf("MCPID = %q, want mcp1", result[0].MCPID)
-	}
-}
-
-func TestCheckCapabilities_AllFound(t *testing.T) {
-	r := &Registry{
-		Skills: map[string]*Skill{
-			"s1": {ID: "s1", Capability: "coding"},
-		},
-		MCPs: map[string]*MCPDef{
-			"mcp1": {ID: "mcp1", AvailableTools: []string{"search"}},
-		},
-	}
-	missing := r.CheckCapabilities([]string{"coding", "search"})
-	if len(missing) != 0 {
-		t.Errorf("expected no missing, got %v", missing)
-	}
-}
-
-func TestCheckCapabilities_SomeMissing(t *testing.T) {
-	r := &Registry{
-		Skills: map[string]*Skill{
-			"s1": {ID: "s1", Capability: "coding"},
-		},
-	}
-	missing := r.CheckCapabilities([]string{"coding", "nonexistent"})
-	if len(missing) != 1 {
-		t.Fatalf("expected 1 missing, got %d", len(missing))
-	}
-	if missing[0] != "nonexistent" {
-		t.Errorf("missing = %v, want [nonexistent]", missing)
-	}
-}
-
-func TestCheckCapabilities_Empty(t *testing.T) {
-	r := &Registry{}
-	if missing := r.CheckCapabilities(nil); missing != nil {
-		t.Error("expected nil for empty caps")
-	}
-}
-
 func TestOnReload(t *testing.T) {
 	r := &Registry{}
 	called := false
@@ -739,43 +623,6 @@ func TestResolveProviderConfig_ModelOverride(t *testing.T) {
 	}
 }
 
-func TestResolveCapabilities_QualifiedName(t *testing.T) {
-	r := &Registry{
-		MCPs: map[string]*MCPDef{
-			"mcp1": {ID: "mcp1", AvailableTools: []string{"search"}},
-		},
-	}
-	skills, bindings := r.ResolveCapabilities([]string{"mcp1.search"})
-	if len(skills) != 0 {
-		t.Errorf("expected no skills, got %v", skills)
-	}
-	if len(bindings) != 1 {
-		t.Fatalf("expected 1 binding, got %d", len(bindings))
-	}
-	if bindings[0].MCPID != "mcp1" {
-		t.Errorf("MCPID = %q, want mcp1", bindings[0].MCPID)
-	}
-}
-
-func TestResolveCapabilities_BothSkillAndMCP(t *testing.T) {
-	r := &Registry{
-		Skills: map[string]*Skill{
-			"s1": {ID: "s1", Capability: "search"},
-		},
-		MCPs: map[string]*MCPDef{
-			"mcp1": {ID: "mcp1", AvailableTools: []string{"search"}},
-		},
-	}
-	skills, bindings := r.ResolveCapabilities([]string{"search"})
-	if len(skills) != 1 || skills[0] != "s1" {
-		t.Errorf("expected skill s1, got %v", skills)
-	}
-	// When a capability matches a skill, it should NOT also produce an MCP binding
-	if len(bindings) != 0 {
-		t.Errorf("expected no MCP bindings when skill matches, got %v", bindings)
-	}
-}
-
 func TestMergeUnique_BothNil(t *testing.T) {
 	result := mergeUnique(nil, nil)
 	if len(result) != 0 {
@@ -888,22 +735,5 @@ func TestFindProviderByModel_DeterministicOrder(t *testing.T) {
 	// Should return the lexicographically smallest provider ID
 	if pc.Model != "same-model" {
 		t.Errorf("unexpected model %q", pc.Model)
-	}
-}
-
-func TestHasEnvCapability_NotFound(t *testing.T) {
-	r := &Registry{EnvCapabilities: []string{"cap1", "cap2"}}
-	if r.HasEnvCapability("cap3") {
-		t.Error("expected false for nonexistent capability")
-	}
-	if !r.HasEnvCapability("cap1") {
-		t.Error("expected true for existing capability")
-	}
-}
-
-func TestHasEnvCapability_EmptyList(t *testing.T) {
-	r := &Registry{}
-	if r.HasEnvCapability("anything") {
-		t.Error("expected false when EnvCapabilities is nil/empty")
 	}
 }

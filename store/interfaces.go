@@ -171,6 +171,16 @@ type IExperienceStore interface {
 	AddGeneratedSkill(ctx context.Context, skill *GeneratedSkill) error
 	QueryRoleAdvice(ctx context.Context, roleID string) map[string]any
 	// Experience Graph Memory (docs/completed/2026-09-04/architecture/EXPERIENCE_GRAPH_DESIGN.md)
+	//
+	// RecordExperienceGraph is the write side of that graph. It takes the
+	// UNFILTERED record set (including failed steps) and is deliberately a
+	// separate call from RecordTaskCompletion, whose input core/reflection.go
+	// has already narrowed to OK/Skipped — see store/experience_graph_record.go.
+	RecordExperienceGraph(ctx context.Context, taskID string, records []StepRecord) error
+	// ApplyTaskFailurePenalty applies the light task-level credit assignment
+	// to every skill in records. Callers pass the task's COMPLETE record set,
+	// including the failing steps RecordTaskCompletion never receives.
+	ApplyTaskFailurePenalty(records []StepRecord)
 	RetrieveRelevantExperience(ctx context.Context, query []float32, capability, errorSignal, domain string, tokenBudget int) []*ExperienceNode
 	QuerySimilarPatterns(ctx context.Context, capabilities []string, limit int) []TaskPattern
 	QueryRelevantSkills(ctx context.Context, taskType string, limit int) []string
@@ -212,6 +222,14 @@ type IExperienceStore interface {
 	// Semantic Precedent Retrieval (Priority 6)
 	UpsertDecisionPrecedent(ctx context.Context, node *schemas.DecisionNode) error
 	QueryDecisionPrecedents(ctx context.Context, intent string, limit int) []*schemas.DecisionNode
+	// Belief receipts (MEMORY_BELIEF_RECEIPTS P-A): schema-quarantine write-back
+	// — counter bump on a refused retrieval, reset when the schema matches again
+	// (suspend, never delete).
+	RecordSchemaRotQuarantine(id string) int
+	ClearSchemaRotQuarantine(id string) int
+	// Belief receipts (MEMORY_BELIEF_RECEIPTS P-C): CCR injection attribution —
+	// corroborate on success (slide Confidence), soft-count on failure.
+	RecordInjectionOutcome(nodeID string, success bool, evidence float64) bool
 
 	// JIT & Maintenance
 	QueryJITCandidates(ctx context.Context, taskText string, minSamples int, minConfidence float64, limit int) []TaskPattern

@@ -10,6 +10,7 @@ import (
 	"unicode"
 
 	"github.com/daybeam/vortex/config"
+	"github.com/daybeam/vortex/core/grant"
 	"github.com/daybeam/vortex/pkg/interfaces"
 	"github.com/daybeam/vortex/providers"
 	"github.com/daybeam/vortex/schemas"
@@ -55,6 +56,11 @@ type ContextHub struct {
 	circuitMu      sync.Mutex
 	circuitBroken  map[string]int // poolID → consecutive non-429 failure count
 	circuitMaxFail int            // threshold before a provider is dead
+
+	// GrantRegistry is the unified authorization store for mount approvals.
+	// Wired by the caller (scheduler_dag_exec_request.go sets
+	// hub.GrantRegistry = s.grantRegistry). Nil is safe.
+	GrantRegistry grant.Registry
 }
 
 func NewContextHub(reg *config.Registry, graph *schemas.TaskGraph, exp store.IExperienceStore) *ContextHub {

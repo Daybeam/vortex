@@ -35,16 +35,28 @@ import (
 // what they already wanted.
 func cloneHarnessForRequest(src *chat.ChatHarness) *chat.ChatHarness {
 	h := chat.ChatHarness{
-		Provider:          src.Provider,
-		Model:             src.Model,
-		Role:              src.Role,
-		Archive:           src.Archive,
-		MemoryBank:        src.MemoryBank,
-		Embed:             src.Embed,
-		OutputBase:        src.OutputBase,
-		MaxTurns:          src.MaxTurns,
-		WakeReserve:       src.WakeReserve,
-		WakeReserveRatio:  src.WakeReserveRatio,
+		Provider:         src.Provider,
+		Model:            src.Model,
+		Role:             src.Role,
+		Archive:          src.Archive,
+		MemoryBank:       src.MemoryBank,
+		Embed:            src.Embed,
+		OutputBase:       src.OutputBase,
+		MaxTurns:         src.MaxTurns,
+		WakeReserve:      src.WakeReserve,
+		WakeReserveRatio: src.WakeReserveRatio,
+		// Session-level request accounting travels with the copy: it describes
+		// what the session already spent, which is a property of the session,
+		// not of the run about to start. wakeReserveDegraded is deliberately NOT
+		// carried (see harnessCloneExcluded) — it is a verdict about one wake
+		// turn, and leaking last turn's verdict into this one would be a lie.
+		RequestsUsedTotal: src.RequestsUsedTotal,
+		RequestsByRole:    src.RequestsByRole,
+		// The egress seam is installed once on the shared harness at boot and
+		// closes over the registry; dropping it on the copy would silently
+		// un-sanitize exactly the requests that go through the copy (which is
+		// all of them).
+		EgressSanitizer:   src.EgressSanitizer,
 		MaxOutputTokens:   src.MaxOutputTokens,
 		SessionRoot:       src.SessionRoot,
 		Sieve:             src.Sieve,
@@ -53,12 +65,17 @@ func cloneHarnessForRequest(src *chat.ChatHarness) *chat.ChatHarness {
 		ReadinessGateSoft: src.ReadinessGateSoft,
 		DelegateStatus:    src.DelegateStatus,
 		Segments:          src.Segments,
+		MemoryItemTTL:     src.MemoryItemTTL,
+		// Repetition counts belong to the conversation, not the request: the tracker
+		// keys by sessionID, so sharing the pointer keeps counts across turns.
+		PatternCandidates: src.PatternCandidates,
+		// The pool is a property of the session, not of the run: a copy without it would
+		// charge nothing and read a budget that never moves.
+		Budget:            src.Budget,
 		MaxContextWindow:  src.MaxContextWindow,
 		SkillQuickPath:    src.SkillQuickPath,
-		AudioSink:            src.AudioSink,
-		SpeechModeEnabled:    src.SpeechModeEnabled,
-		SystemStatusProvider: src.SystemStatusProvider,
-		UserTier:             src.UserTier,
+		AudioSink:         src.AudioSink,
+		SpeechModeEnabled: src.SpeechModeEnabled,
 	}
 	// projectResolver is unexported, so it cannot be copied field-by-field from
 	// this package. Forwarding through the base harness's public ProjectOf
@@ -90,6 +107,7 @@ func harnessForResolvedProvider(src *chat.ChatHarness, p providers.Provider, mod
 		Sieve:             src.Sieve,
 		Memory:            src.Memory,
 		ReadinessGateSoft: src.ReadinessGateSoft,
+		PatternCandidates: src.PatternCandidates,
 		MaxContextWindow:  maxContextWindow,
 	}
 }

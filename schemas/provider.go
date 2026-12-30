@@ -5,6 +5,18 @@ type ToolCall struct {
 	Name      string         `json:"name"`
 	Arguments map[string]any `json:"arguments"`
 	CallID    string         `json:"call_id"`
+	// ArgumentsRaw holds the model's original JSON text when it could not be
+	// parsed. Arguments is nil in that case, and nil is indistinguishable from
+	// "the model sent no arguments" — which every dispatch path turns into an
+	// empty map, so a tool then fails with a misleading "missing argument x"
+	// instead of "your JSON was broken at byte N". Keeping the text lets the
+	// engine say the true thing and lets the model repair its own output.
+	// Never populated on the happy path.
+	ArgumentsRaw string `json:"arguments_raw,omitempty"`
+	// ArgumentsBroken marks a call whose Arguments could not be parsed. The
+	// engine refuses to execute it; the model gets a tool error carrying
+	// ArgumentsRaw (truncated) so it can re-emit valid JSON.
+	ArgumentsBroken bool `json:"arguments_broken,omitempty"`
 }
 
 // SecretProvider is the interface for resolving API keys and other secrets.

@@ -310,7 +310,7 @@ func (s *PromptAssembler) Build(
 
 	blocks = s.appendArchiveAndShapeBlocks(blocks, taskID)
 	final := s.finalizePromptBlocks(blocks, providerCfg, taskID)
-	// CCR (docs/plan/CONTEXT_COMPOSITION_RECEIPT.md §2.3): emit the
+	// CCR (docs/completed/2026-12-20/CONTEXT_COMPOSITION_RECEIPT.md §2.3): emit the
 	// composition receipt for this Build — a read-only record of what the
 	// final (post-fold, post-budget) blocks contain. Best-effort: a nil
 	// logger or a full obs queue never fails the step.

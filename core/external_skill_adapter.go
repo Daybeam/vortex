@@ -109,6 +109,9 @@ func (a *ExternalSkillAdapter) walkImport(rootPath string, strict bool) (int, er
 			Metadata:      meta.Metadata,
 			Auth:          meta.Auth,
 		}
+		// P1: content identity is computed once at import (SKILL.md on disk +
+		// manifest file digests) so promote_skill can compare "same content?"
+		skill.ContentDigest = ComputeSkillContentDigest(skill)
 
 		a.Registry.Mu.Lock()
 		// TODO-4: External skills go to PendingSkills (staging), not Skills.
@@ -336,6 +339,19 @@ func parseSkillAuthBlock(lines []string) *config.SkillAuth {
 			switch k {
 			case "fields":
 				section = "fields"
+			case "requires_env":
+				// Inline flow list (`requires_env: [A, B]`) or a block list.
+				if v != "" {
+					auth.RequiresEnv = append(auth.RequiresEnv, parseProvidesList(v)...)
+					section = ""
+				} else {
+					section = "requires_env"
+				}
+			case "device_code":
+				section = "device_code"
+				if auth.DeviceCode == nil {
+					auth.DeviceCode = &config.SkillDeviceCode{}
+				}
 			case "store":
 				section = "store"
 				if auth.Store == nil {
@@ -381,6 +397,27 @@ func parseSkillAuthBlock(lines []string) *config.SkillAuth {
 				k, v := splitFrontmatterKV(trimmed)
 				applySkillAuthField(curField, k, v)
 			}
+		case "requires_env":
+			if strings.HasPrefix(trimmed, "- ") || trimmed == "-" {
+				name := strings.TrimSpace(strings.TrimPrefix(trimmed, "-"))
+				name = strings.Trim(name, "\"'")
+				if name != "" {
+					auth.RequiresEnv = append(auth.RequiresEnv, name)
+				}
+			}
+		case "device_code":
+			k, v := splitFrontmatterKV(trimmed)
+			if auth.DeviceCode == nil {
+				auth.DeviceCode = &config.SkillDeviceCode{}
+			}
+			switch k {
+			case "cmd":
+				auth.DeviceCode.Cmd = v
+			case "timeout_secs":
+				if n, err := strconv.Atoi(v); err == nil {
+					auth.DeviceCode.TimeoutSecs = n
+				}
+			}
 		case "store":
 			k, v := splitFrontmatterKV(trimmed)
 			if auth.Store == nil {
@@ -420,7 +457,8 @@ func parseSkillAuthBlock(lines []string) *config.SkillAuth {
 	}
 
 	if auth.Mode == "" && auth.Provider == "" && auth.LoginURL == "" &&
-		len(auth.Fields) == 0 && auth.Store == nil && auth.Probe == nil && auth.Verify == nil {
+		len(auth.Fields) == 0 && auth.Store == nil && auth.Probe == nil && auth.Verify == nil &&
+		len(auth.RequiresEnv) == 0 && auth.DeviceCode == nil {
 		return nil
 	}
 	return auth
@@ -617,6 +655,15 @@ func scanSkillDir(rootDir string) *config.SkillManifest {
 				m.Scripts = append(m.Scripts, relPath)
 			case "assets":
 				m.Assets = append(m.Assets, relPath)
+			}
+			// P1 (docs/plan/SKILL_PROVENANCE_AND_SEP2640.md): per-file digest so
+			// a changed reference/script/asset changes the skill's ContentDigest.
+			// Best-effort: an unreadable file simply has no digest entry.
+			if sum, herr := sha256File(filepath.Join(rootDir, relPath)); herr == nil {
+				if m.FileDigests == nil {
+					m.FileDigests = make(map[string]string)
+				}
+				m.FileDigests[filepath.ToSlash(relPath)] = sum
 			}
 			total++
 		}

@@ -20,6 +20,10 @@ const (
 	segmentSealThreshold   = 0.05 // Jaccard threshold below which to SEAL
 	segmentMaxItems        = 50   // max items per segment before forced seal
 	segmentSummaryMaxChars = 200  // fallback summary max chars
+	// segmentItemTextMaxChars bounds what one item contributes to the summarizer
+	// input. A turn is usually far shorter; this exists so one pasted file cannot
+	// make a segment hold megabytes.
+	segmentItemTextMaxChars = 400
 )
 
 // MemorySegment is a sealed topic segment containing multiple MemoryItems.
@@ -35,6 +39,18 @@ type MemorySegment struct {
 	EndTime    time.Time `json:"end_time"`
 	IsSealed   bool      `json:"is_sealed"`
 	embedding  []float32
+
+	// itemTexts holds the (truncated) text of each item, so a summarizer has
+	// something to summarize. Deliberately unexported and therefore not persisted:
+	// it is the input to the summary, and the summary is what belongs on disk.
+	// Bounded by segmentMaxItems × segmentItemTextMaxChars per segment, at most one
+	// live segment per scope plus MaxSealed sealed ones.
+	itemTexts []string
+
+	// summaryFinal records whether Summary came from the summarizer (or the
+	// no-texts fallback) rather than the cheap title→lastID placeholder. A reader
+	// that needs a real summary can skip segments where it is false.
+	summaryFinal bool
 }
 
 // SegmentManager manages topic segments for chat memory.
@@ -44,10 +60,23 @@ type SegmentManager struct {
 	active         map[string]*MemorySegment // taskScope -> active segment
 	sealedPath     string
 	sealed         []MemorySegment
+	sealedTotal    int // absolute count of segments ever sealed for this manager
 	segmentLinks   map[string][]string
 	summarizer     func(*MemorySegment) string
 	embedClient    EmbeddingClient
 	segmentCounter atomic.Int64
+
+	// MaxSealed bounds how many sealed segments are retained in memory. 0 means
+	// unbounded, which is what the task-side FoldEngine needs: it keeps a
+	// FoldBaseline index into this list and stops folding when the count stops
+	// growing, so evicting under it would freeze that path permanently.
+	//
+	// The chat path sets it, because there the manager is process-wide and serves
+	// every session for the life of the process: without a cap, wiring segmentation
+	// into chat would add a monotonically growing list, one entry per topic change
+	// ever seen. Eviction is from the front (oldest first) and does not renumber
+	// anything — sealedTotal stays absolute, so GetSealedSince keeps its contract.
+	MaxSealed int
 }
 
 func NewSegmentManager(sealedPath string) *SegmentManager {
@@ -96,7 +125,41 @@ func (m *SegmentManager) AddItem(item MemoryItem, taskScope string) *MemorySegme
 	active.ItemIDs = append(active.ItemIDs, item.NodeID)
 	active.ItemCount++
 	active.EndTime = item.Timestamp
+	active.itemTexts = append(active.itemTexts, segmentItemText(item))
 	return active
+}
+
+// segmentItemText is what a summarizer sees for one item: the user's ask and the
+// answer, truncated. Both halves matter — the ask alone loses the outcome, which is
+// what a later turn usually needs.
+func segmentItemText(item MemoryItem) string {
+	text := item.Intent
+	if item.Summary != "" {
+		if text != "" {
+			text += "\n→ "
+		}
+		text += item.Summary
+	}
+	return truncateStr(text, segmentItemTextMaxChars)
+}
+
+// Texts returns a copy of the per-item texts this segment was built from.
+//
+// A copy because the summarizer runs on a snapshot: handing out the live slice would
+// let a caller (or a future concurrent summarizer) race the STAY append in AddItem.
+func (s *MemorySegment) Texts() []string {
+	if s == nil || len(s.itemTexts) == 0 {
+		return nil
+	}
+	out := make([]string, len(s.itemTexts))
+	copy(out, s.itemTexts)
+	return out
+}
+
+// SummaryIsFinal reports whether Summary was produced from the segment's text
+// (summarizer or fallback), rather than being the title→lastID placeholder.
+func (s *MemorySegment) SummaryIsFinal() bool {
+	return s != nil && s.summaryFinal
 }
 
 // SealActive seals the active segment for the given taskScope.
@@ -109,25 +172,129 @@ func (m *SegmentManager) SealActive(taskScope string) {
 	}
 }
 
-// SealedCount returns the number of sealed segments.
+// SealedCount returns how many segments have been sealed in total, including any
+// already evicted from memory by MaxSealed. It is absolute on purpose: callers
+// (FoldEngine's FoldBaseline) hold a value from an earlier call and compare it
+// against this one to learn "did anything new seal".
 func (m *SegmentManager) SealedCount() int {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return len(m.sealed)
+	return m.sealedTotal
 }
 
 // GetSealedSince returns sealed segments from index n onwards.
 // Used by FoldEngine to get new sealed segments since the last fold baseline.
-// Returns nil if n >= len(sealed).
+// Returns nil if n >= the total sealed count.
+//
+// Indices are absolute (see sealedTotal). A baseline that predates eviction — only
+// possible when MaxSealed is set, which the task side does not do — yields the whole
+// retained window rather than silently nothing, so a caller can still fold.
 func (m *SegmentManager) GetSealedSince(n int) []MemorySegment {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	if n < 0 || n >= len(m.sealed) {
+	if n < 0 || n >= m.sealedTotal {
 		return nil
 	}
-	result := make([]MemorySegment, len(m.sealed)-n)
-	copy(result, m.sealed[n:])
+	offset := m.sealedTotal - len(m.sealed)
+	if n < offset {
+		n = offset
+	}
+	start := n - offset
+	result := make([]MemorySegment, len(m.sealed)-start)
+	copy(result, m.sealed[start:])
 	return result
+}
+
+// SealedForScope returns the sealed segments of one taskScope, oldest first.
+//
+// This is what a shared manager must be asked when folding (G7): the task-side manager
+// serves every task in the process, and GetSealedSince counts manager-wide, so asking
+// "what sealed since my baseline" would hand task B the segments task A produced.
+func (m *SegmentManager) SealedForScope(taskScope string) []MemorySegment {
+	if m == nil || taskScope == "" {
+		return nil
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var out []MemorySegment
+	for i := range m.sealed {
+		if m.sealed[i].TaskScope == taskScope {
+			out = append(out, m.sealed[i])
+		}
+	}
+	return out
+}
+
+// DiscardScope drops every segment of one taskScope — the active one and its sealed
+// entries — after the task has terminated.
+//
+// Only the task-side manager uses this (see DirectedEngine.clearTaskFold): fold state for
+// a finished task is useless, and without dropping, the shared sealed list would grow
+// with every task ever run. sealedTotal stays monotonic; on a manager that discards,
+// GetSealedSince indices are no longer meaningful and nothing on the task side uses them
+// (FoldEngine keys folded work by segment ID per scope).
+func (m *SegmentManager) DiscardScope(taskScope string) {
+	if m == nil || taskScope == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.active, taskScope)
+	if len(m.sealed) == 0 {
+		return
+	}
+	kept := make([]MemorySegment, 0, len(m.sealed))
+	for _, seg := range m.sealed {
+		if seg.TaskScope != taskScope {
+			kept = append(kept, seg)
+		}
+	}
+	m.sealed = kept
+}
+
+// SealedSummariesFor returns the cached summaries of one scope's sealed segments,
+// oldest first, plus how many items they cover.
+//
+// This is what makes a summary reusable: a segment seals once, its summary is
+// computed once, and every later request reads the same bytes. That stability is the
+// point — a summary recomputed from a growing history changes shape every turn, and a
+// changed prefix is a cold prompt cache.
+//
+// covered is what lets a caller align the two scales: one item is added per turn
+// (indexTurn), so covered is "the number of turns these summaries already account
+// for". If an item was ever lost (a failed indexTurn), the alignment drifts by one
+// turn — a turn summarised twice or left raw, not a correctness break.
+func (m *SegmentManager) SealedSummariesFor(taskScope string) (summaries []string, covered int) {
+	if m == nil || taskScope == "" {
+		return nil, 0
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for i := range m.sealed {
+		if m.sealed[i].TaskScope != taskScope {
+			continue
+		}
+		summaries = append(summaries, m.sealed[i].Summary)
+		covered += m.sealed[i].ItemCount
+	}
+	return summaries, covered
+}
+
+// Forget drops the manager's working state for one scope, leaving sealed history
+// intact.
+//
+// The active segment is the in-memory working set for a conversation that is being
+// cleared: keeping it would let a deleted conversation keep accreting into the same
+// topic after the user asked for a clean slate. Sealed segments are history — they
+// are what recall reads — and they are bounded by MaxSealed instead of deleted,
+// because removing one would renumber every index after it.
+func (m *SegmentManager) Forget(taskScope string) {
+	if m == nil || taskScope == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.active, taskScope)
 }
 
 // ActiveSegment returns the current active segment for a taskScope, or nil.
@@ -154,10 +321,17 @@ func (m *SegmentManager) openSegmentLocked(taskScope string, first MemoryItem) *
 		EndTime:    first.Timestamp,
 		IsSealed:   false,
 		embedding:  first.Embedding,
+		itemTexts:  []string{segmentItemText(first)},
 	}
 }
 
-// SetSummarizer sets a custom LLM-based summarizer for segment sealing.
+// SetSummarizer sets the summarizer used at seal time.
+//
+// It is called while the manager's lock is held, so it must be cheap and in-process
+// — the deterministic extraction path is what this is for. An LLM call here would
+// stall every other scope's AddItem for as long as the model takes; if a model-based
+// summary is ever wanted, compute it outside the lock and cache it on the segment
+// instead of dropping it into this hook.
 func (m *SegmentManager) SetSummarizer(fn func(*MemorySegment) string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -175,9 +349,12 @@ func (m *SegmentManager) sealSegmentLocked(seg *MemorySegment) {
 	seg.IsSealed = true
 	seg.EndTime = time.Now()
 
-	// Fallback summary: first + last item intent
+	// Summary: the injected summarizer over the segment's own text, else the cheap
+	// placeholder. summaryFinal says which happened, so a reader that needs real
+	// content does not mistake a title for a summary.
 	if m.summarizer != nil {
 		seg.Summary = m.summarizer(seg)
+		seg.summaryFinal = true
 	} else if seg.ItemCount > 1 && len(seg.ItemIDs) > 0 {
 		lastID := seg.ItemIDs[len(seg.ItemIDs)-1]
 		seg.Summary = seg.TopicTitle + " \u2192 " + lastID
@@ -192,6 +369,13 @@ func (m *SegmentManager) sealSegmentLocked(seg *MemorySegment) {
 		m.appendSealedFile(data)
 	}
 	m.sealed = append(m.sealed, *seg)
+	m.sealedTotal++
+	if m.MaxSealed > 0 && len(m.sealed) > m.MaxSealed {
+		// Oldest first: the newest segments are the ones a later turn is most
+		// likely to still be talking about.
+		drop := len(m.sealed) - m.MaxSealed
+		m.sealed = append(m.sealed[:0:0], m.sealed[drop:]...)
+	}
 	m.linkSealedSegmentLocked(seg)
 }
 

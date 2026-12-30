@@ -155,6 +155,7 @@ func (s *DirectedEngine) completeTerminalFinalization(
 	if s.spawner != nil {
 		s.spawner.ClearEffectTracker(graph.TaskID)
 	}
+	s.clearTaskFold(graph.TaskID)
 	s.lastPersistAt.Delete(graph.TaskID)
 
 	outDir := filepath.Join(s.outputBase, graph.TaskID)

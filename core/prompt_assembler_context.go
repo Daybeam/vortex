@@ -140,10 +140,17 @@ func (s *PromptAssembler) buildRoleAndMemoryBlocks(
 	// Tier 3 (trimmable): Top-N hard cap (precedentsTopN=2) + single-sentence
 	// summary per §4.2.
 	if len(precedents) > 0 {
-		topPrecedents := s.budgetEnforcer.TopNPrecedents(precedents, precedentsTopN)
 		currentFingerprints := s.collectCurrentSchemaFingerprints()
+		// Belief receipts (MEMORY_BELIEF_RECEIPTS P-A): a precedent whose recorded
+		// schema no longer matches is refused on every retrieval — a free
+		// disconfirmation. Refusals are written back below; a suspended precedent
+		// (SchemaRotCount >= schemaRotSuspendThreshold) whose schema matches again
+		// is revived here, before candidate selection, which skips the still-
+		// suspended ones.
+		s.reviveSuspendedPrecedents(precedents, currentFingerprints)
+		topPrecedents := s.budgetEnforcer.TopNPrecedents(precedents, precedentsTopN)
 		var filtered []*schemas.DecisionNode
-		var dropped, unbound int
+		var dropped, unbound, totalRot int
 		for _, p := range topPrecedents {
 			if len(p.SchemaHashes) == 0 {
 				unbound++
@@ -154,12 +161,16 @@ func (s *PromptAssembler) buildRoleAndMemoryBlocks(
 				filtered = append(filtered, p)
 			} else {
 				dropped++
+				totalRot += s.recordSchemaRot(p.ID)
 			}
 		}
 		if dropped > 0 && s.logger != nil {
 			s.logger.Log(obs.EventSchemaRotQuarantine, "", "", map[string]any{
 				"precedents_dropped": dropped,
 				"precedents_unbound": unbound,
+				// total_rot_count: sum of the refused precedents' accumulated
+				// SchemaRotCount after this refusal (MEMORY_BELIEF_RECEIPTS P-A).
+				"total_rot_count": totalRot,
 			})
 		}
 		if len(filtered) > 0 {

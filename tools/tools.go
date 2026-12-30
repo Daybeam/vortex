@@ -15,10 +15,10 @@ import (
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/daybeam/vortex/config"
 	"github.com/daybeam/vortex/core"
-	"github.com/daybeam/vortex/core/redact"
 	"github.com/daybeam/vortex/core/cost"
 	"github.com/daybeam/vortex/core/jit"
 	"github.com/daybeam/vortex/core/obs"
+	"github.com/daybeam/vortex/core/redact"
 	"github.com/daybeam/vortex/core/sop"
 	"github.com/daybeam/vortex/pkg/bootmetrics"
 	ci "github.com/daybeam/vortex/pkg/codeintel/tools"
@@ -201,8 +201,22 @@ func (app *App) WireQualityTracker() func() {
 // orchestrator_context_search tool forces task_scope to the caller's task.
 func (app *App) InitArchive(outputBase string) {
 	app.Archive = core.NewContextArchive(filepath.Join(outputBase, "memory", "context.jsonl"))
+	// The constraint guard reads annotated instructions (§P4) out of this archive, so it
+	// is wired where the archive is created. RegisterOrReplace because this runs again in
+	// tests: a stale guard would hold a previous archive and quietly enforce nothing.
+	core.RegisterOrReplaceCommandGuard(core.NewConstraintGuard(app.Archive))
 	if app.Scheduler != nil {
 		app.Scheduler.SetArchive(app.Archive)
+		// Task-side fold (G7 of docs/completed/CHAT_LONG_CONTEXT_SEGMENTS_AND_FIDELITY.md):
+		// per-step archive items are fed to one in-memory segment manager keyed by
+		// taskID; FoldEngine folds a task's sealed segments into its prompt blocks and
+		// answers the decompress tool. No sealed file: a finished task's segments are
+		// discarded at terminal cleanup and the archive is the durable store decompress
+		// reads back from. The deterministic summarizer is injected so sealed segments
+		// and fold blocks carry real text, not the title placeholder.
+		taskSegments := core.NewSegmentManager("")
+		taskSegments.SetSummarizer(core.SegmentSummarizer)
+		app.Scheduler.SetTaskFold(taskSegments, core.NewFoldEngine(taskSegments, app.Archive, app.Logger))
 	}
 	if app.Registry != nil {
 		hub := core.NewContextHub(app.Registry, nil, app.ExpStore)

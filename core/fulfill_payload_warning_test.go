@@ -70,7 +70,7 @@ func TestFulfillStep_PayloadMismatchWarnsButCompletes(t *testing.T) {
 		t.Fatalf("warning changed fulfillment outcome: status=%s error=%q refine=%d", step.Status, step.LastError, step.AutoRefineCount)
 	}
 
-	deadline := time.After(2 * time.Second)
+	deadline := time.After(completionDeadline)
 	for {
 		select {
 		case ev := <-events:
@@ -89,6 +89,15 @@ func TestFulfillStep_PayloadMismatchWarnsButCompletes(t *testing.T) {
 		}
 	}
 }
+
+// completionDeadline bounds the two waits below.
+//
+// These are deadlock detectors, so a long deadline costs nothing: a real deadlock
+// never completes, while a short one produces false reds. 2s was measured too tight —
+// the same test takes 0.13s alone under -race and 2.11s while the rest of the core
+// package runs beside it, which failed the suite for scheduling noise rather than for
+// the deadlock it is meant to catch.
+const completionDeadline = 30 * time.Second
 
 // Regression for the O53 warning-event deadlock: synchronous subscribers may
 // enrich webhook events with GetStatus, so publishing under s.Mu re-enters it.
@@ -120,7 +129,7 @@ func TestFulfillStep_PayloadMismatchSubscriberCanReadStatus(t *testing.T) {
 		if err != nil {
 			t.Fatalf("FulfillStep: %v", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(completionDeadline):
 		t.Fatal("fulfillment deadlocked while a warning subscriber read task status")
 	}
 }

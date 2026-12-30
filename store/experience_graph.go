@@ -25,6 +25,43 @@ type ExperienceNode struct {
 	SourceText     string    `json:"source_text,omitempty"`
 	Embedding      []float32 `json:"embedding,omitempty"`
 	EmbeddingModel string    `json:"embedding_model,omitempty"`
+
+	// P1 Evidence (ADDED 2026-12-22) — mirrors StepRecord.Verified/Evidence
+	// and TaskPattern.VerifiedSampleCount, so a node produced by the runtime
+	// writer carries the same "backed by execution evidence" signal its source
+	// step had. Additive + omitempty: existing persisted JSON still decodes.
+	// Spec: docs/completed/2026-11-27/MEMORY_TWO_TIER_KEY.md §5
+	Verified bool   `json:"verified,omitempty"`
+	Evidence string `json:"evidence,omitempty"`
+
+	// Belief receipts (MEMORY_BELIEF_RECEIPTS P-B, 2026-12-26): a retrieval hit is
+	// evidence the node is still useful. LastSeen moves on write and on hit, so
+	// "old" means untouched rather than written long ago; node eviction orders by
+	// the later of LastSeen and Timestamp. Additive + omitempty.
+	LastSeen time.Time `json:"last_seen,omitempty"`
+
+	// Belief receipts (MEMORY_BELIEF_RECEIPTS P-C, 2026-12-27): CCR injection
+	// attribution. A node whose text was injected into a step prompt that then
+	// SUCCEEDED is corroborated — InjectedCount is both the counter and the sample
+	// size of the confidence sliding average. A step that FAILED only bumps the
+	// soft counter: a failed step is not proof the injected belief caused it.
+	// Additive + omitempty.
+	InjectedCount        int `json:"injected_count,omitempty"`
+	InjectedFailureCount int `json:"injected_failure_count,omitempty"`
+}
+
+// nodeLastTouched is the ordering time node eviction should use: the last
+// retrieval hit when there has been one, else the write Timestamp
+// (MEMORY_BELIEF_RECEIPTS P-B: an untouched node goes before one retrieval keeps
+// surfacing).
+func nodeLastTouched(n *ExperienceNode) time.Time {
+	if n == nil {
+		return time.Time{}
+	}
+	if n.LastSeen.After(n.Timestamp) {
+		return n.LastSeen
+	}
+	return n.Timestamp
 }
 
 // ExperienceEdge represents a directed relationship between two nodes.

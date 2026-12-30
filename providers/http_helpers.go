@@ -26,12 +26,45 @@ var sharedHTTPTransport = &http.Transport{
 	MaxIdleConnsPerHost: 100,
 	MaxIdleConns:        200,
 	IdleConnTimeout:     90 * time.Second,
+	// audit S3 (2026-12-22): a relay that accepts the connection and then says
+	// nothing (or stalls mid-handshake) held the goroutine for as long as the
+	// caller's overall Client timeout allowed — which for streaming calls is very
+	// long. These bound the two phases independently.
+	TLSHandshakeTimeout:   15 * time.Second,
+	ResponseHeaderTimeout: 60 * time.Second,
 }
 
 // SharedHTTPClient returns an *http.Client using the shared pooled transport.
 // Callers should set their own Timeout; the transport is reused.
 func SharedHTTPClient(timeout time.Duration) *http.Client {
-	return &http.Client{Timeout: timeout, Transport: sharedHTTPTransport}
+	return &http.Client{
+		Timeout:       timeout,
+		Transport:     sharedHTTPTransport,
+		CheckRedirect: RefuseCrossOriginRedirect,
+	}
+}
+
+// RefuseCrossOriginRedirect blocks a redirect that leaves the original origin.
+//
+// audit S3 (2026-12-22): net/http strips Authorization, Cookie and
+// WWW-Authenticate when a redirect changes host — but it does NOT know about
+// x-api-key (Anthropic) or x-goog-api-key (Gemini), which are the credentials
+// three of our providers actually send. Without this check, a malicious relay
+// answering 307/308 with a Location of its own choosing collects the very key it
+// was proxying. Same-origin redirects stay allowed, with a hop budget, because
+// some gateways legitimately redirect internally.
+//
+// The error names hosts only — never the URL, whose query string can carry a key.
+func RefuseCrossOriginRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return fmt.Errorf("stopped after %d redirects", len(via))
+	}
+	origin := via[0].URL
+	if req.URL.Scheme == origin.Scheme && req.URL.Host == origin.Host {
+		return nil
+	}
+	return fmt.Errorf("refusing cross-origin redirect %s://%s -> %s://%s: provider credentials would follow",
+		origin.Scheme, origin.Host, req.URL.Scheme, req.URL.Host)
 }
 
 type httpDoer interface {

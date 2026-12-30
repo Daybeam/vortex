@@ -1,11 +1,16 @@
 package core
 
 import (
+	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/daybeam/vortex/config"
 	"github.com/daybeam/vortex/schemas"
+	"github.com/daybeam/vortex/store"
 )
 
 // Register O1 regression: Case 2.5 of the tiered audit gate
@@ -231,5 +236,111 @@ func TestDeterministicChecks_BindFromSubmitRequestBody(t *testing.T) {
 	}
 	if got := inputs[0].DeterministicChecks; len(got) != 1 || got[0].Type != "command_pass" {
 		t.Fatalf("submit body key not bound: %#v", got)
+	}
+}
+
+// ── Register O66 regression: checks-only steps must trigger the audit gate ──
+//
+// The channel tests above end where O1 stopped: the checks REACH the step.
+// They said nothing about whether the gate then RUNS them — and it did not:
+// both call sites gated verifyExitCriteria on the O47 triplet
+// (exit_criteria / require_audit / verifier_model), omitting
+// len(DeterministicChecks) > 0, so a checks-only step skipped its own checks
+// and passed unverified — while the planner contract (hard rule 8) promises
+// exactly that zero-token path.
+
+// Every verification intent must independently arm the shared gate predicate.
+func TestAuditGateNeeded_AllFourVerificationIntents(t *testing.T) {
+	if auditGateNeeded(&schemas.Step{}) {
+		t.Fatal("bare step must not trigger the audit gate")
+	}
+	intents := map[string]func(*schemas.Step){
+		"exit_criteria":  func(s *schemas.Step) { s.ExitCriteria = "json" },
+		"require_audit":  func(s *schemas.Step) { s.RequireAudit = true },
+		"verifier_model": func(s *schemas.Step) { s.VerifierModel = "any-model" },
+		"deterministic_checks": func(s *schemas.Step) {
+			s.DeterministicChecks = []schemas.DeterministicCheck{
+				{Type: "file_exists", Params: map[string]any{"path": "report.md"}},
+			}
+		},
+	}
+	for name, arm := range intents {
+		step := &schemas.Step{}
+		arm(step)
+		if !auditGateNeeded(step) {
+			t.Fatalf("%s alone must arm the audit gate (O66)", name)
+		}
+	}
+}
+
+// Source-text guard (TestPlannerPrompt_AllowsAuditIntent precedent): both gate
+// call sites must route through auditGateNeeded and must not re-grow an inline
+// condition — the duplication is how the fourth field was missed.
+func TestAuditGate_BothCallSitesUseSharedPredicate(t *testing.T) {
+	for _, file := range []string{
+		"scheduler_dag_exec_success.go",
+		"scheduler_submit_fastpath.go",
+	} {
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatalf("%s: %v", file, err)
+		}
+		src := string(raw)
+		if !strings.Contains(src, "auditGateNeeded(step)") {
+			t.Fatalf("%s: audit gate must call auditGateNeeded (O66)", file)
+		}
+		if strings.Contains(src, `step.ExitCriteria != "" || step.RequireAudit`) {
+			t.Fatalf("%s: inline gate condition re-introduced (O66) — add new verification fields to auditGateNeeded, not at call sites", file)
+		}
+	}
+}
+
+// Behavioral end of the O66 seam: a checks-only step that enters
+// verifyExitCriteria must run its checks (zero tokens) — fail when the check
+// fails, pass when it passes. Before the fix this path could not even be
+// reached from the completion handlers.
+func TestVerifyExitCriteria_ChecksOnlyStep(t *testing.T) {
+	reg := &config.Registry{
+		Roles: map[string]*config.Role{
+			"worker": {ID: "worker", BaseCapability: "text"},
+		},
+	}
+	tmp := t.TempDir()
+	logger := mustNewLogger(t, mustTempDir(t, "checks-only-log"), &reg.System)
+	t.Cleanup(func() { logger.Close() })
+	ts := store.NewTaskStore(store.NewFileTaskBackend(tmp))
+	engine := NewDirectedEngine(reg, ts, nil, nil, logger, nil, tmp, tmp, nil)
+	defer engine.Stop()
+
+	graph := &schemas.TaskGraph{
+		TaskID: "checks-only-task",
+		Steps:  map[string]*schemas.Step{},
+	}
+	step := &schemas.Step{
+		ID: "s1", RoleID: "worker", Task: "produce report.md",
+		DeterministicChecks: []schemas.DeterministicCheck{
+			{Type: "file_exists", Params: map[string]any{"path": "report.md"}},
+		},
+	}
+	result := &SpawnResult{
+		Output: schemas.SubagentOutput{Result: map[string]any{"content": "done"}},
+	}
+
+	// report.md does not exist yet → the check must fail the step.
+	if ok, _, _ := engine.verifyExitCriteria(context.Background(), graph, step, result); ok {
+		t.Fatal("checks-only step with a failing check passed the gate (O66)")
+	}
+
+	// Create the artifact at the gate's task-relative location → must pass.
+	p := engine.taskRelativePath(graph.TaskID, "report.md")
+	if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
+		t.Fatalf("mkdir task dir: %v", err)
+	}
+	if err := os.WriteFile(p, []byte("report body"), 0644); err != nil {
+		t.Fatalf("write report: %v", err)
+	}
+	ok, reason, _ := engine.verifyExitCriteria(context.Background(), graph, step, result)
+	if !ok || reason != "" {
+		t.Fatalf("checks-only step with passing check = %v/%q, want true/empty", ok, reason)
 	}
 }

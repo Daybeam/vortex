@@ -78,7 +78,7 @@ func NewControlledExecutor() *ControlledExecutor {
 
 func (e *ControlledExecutor) Run(ctx context.Context, command string, args []string, cwd string, input []byte) (*ExecutionResult, error) {
 	// Command guard: block TUI tools, auto-inject git --no-pager, run external guards
-	guard := CheckAll(command, args, "")
+	guard := CheckAllCtx(ctx, command, args, "")
 	if guard.Block {
 		return &ExecutionResult{
 			Status: "error",
@@ -482,7 +482,7 @@ func (e *ControlledExecutor) RunViaTempScript(ctx context.Context, shellType, bo
 	} else {
 		guardCmd = "bash"
 	}
-	guard := CheckAll(guardCmd, nil, body)
+	guard := CheckAllCtx(ctx, guardCmd, nil, body)
 	if guard.Block {
 		return &ExecutionResult{
 			Status: "error",

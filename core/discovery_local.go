@@ -129,5 +129,8 @@ func discoveredItemToSkillWithDir(item DiscoveredItem, skillDir string) *config.
 	skill.TokenEstimate = 500
 	skill.Manifest = scanSkillDir(skillDir)
 	skill.StagedAt = time.Now()
+	// The manifest/disk view changed after discoveredItemToSkill's initial
+	// digest — recompute against the directory-based content (P1).
+	skill.ContentDigest = ComputeSkillContentDigest(skill)
 	return skill
 }

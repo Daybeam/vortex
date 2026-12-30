@@ -34,7 +34,7 @@ func NewActiveContextAssembler(gs store.IExperienceStore, ec store.IEmbeddingCli
 }
 
 // WarmManifest records the identity of what the Warm tier actually injected
-// (CCR design, docs/plan/CONTEXT_COMPOSITION_RECEIPT.md §2.1). It is a pure
+// (CCR design, docs/completed/2026-12-20/CONTEXT_COMPOSITION_RECEIPT.md §2.1). It is a pure
 // side-channel: Assemble's output string is unchanged.
 type WarmManifest struct {
 	// ExperienceNodeIDs lists the NodeIDs (store/experience_graph.go) of the

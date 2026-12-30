@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/daybeam/vortex/pkg/sessionbudget"
 	"github.com/daybeam/vortex/providers"
 )
 
@@ -66,7 +67,14 @@ func IsPartialRun(err error) bool {
 	// produced is the only evidence it produced. Before this it fell through to
 	// "turn failed" and the text was dropped.
 	var budget *providers.BudgetExhaustedError
-	return errors.As(err, &budget)
+	if errors.As(err, &budget) {
+		return true
+	}
+	// The engine's own reserve refusal (§P2). Same family as the two ceilings above: the
+	// turn stopped mid-flight through no fault of the request, so whatever text it
+	// produced is the only evidence it produced. Distinct from the upstream budget error
+	// above, which means the proxy said no.
+	return errors.Is(err, sessionbudget.ErrWakeFloor)
 }
 
 // emitTimeoutError checks whether a streamTurn error is a turn-budget or
@@ -75,11 +83,13 @@ func IsPartialRun(err error) bool {
 // error was a timeout); false if the caller should fall through to emitRunError.
 //
 // Two paths indicate a timeout:
-//  (a) runCtx expired → ctx.Err() != nil. The request's context is ctx, so
-//      client.Do returns context.DeadlineExceeded.
-//  (b) http.Client.Timeout fired before runCtx → ctx.Err() == nil but the
-//      error wraps context.DeadlineExceeded. This happens when the provider's
-//      HTTP timeout (120s/300s) is shorter than the turn budget.
+//
+//	(a) runCtx expired → ctx.Err() != nil. The request's context is ctx, so
+//	    client.Do returns context.DeadlineExceeded.
+//	(b) http.Client.Timeout fired before runCtx → ctx.Err() == nil but the
+//	    error wraps context.DeadlineExceeded. This happens when the provider's
+//	    HTTP timeout (120s/300s) is shorter than the turn budget.
+//
 // Both are infrastructure timeouts, not model failures — the meta flag
 // turn_budget_exhausted=true prevents downstream scoring from mislabelling
 // them as model_error.
@@ -131,6 +141,17 @@ func emitTimeoutError(emit func(ChatEvent) error, err error, ctx context.Context
 // mechanism rather than a spent budget. The meta flag is the machine-readable
 // half: Data stays human text.
 func emitRunError(emit func(ChatEvent) error, err error, providerName string) {
+	// The engine declined to spend the reserve it is holding for a wake turn. Labelled
+	// separately from an upstream budget refusal: nothing was sent, and the reader must
+	// not go looking at the provider for it.
+	if errors.Is(err, sessionbudget.ErrWakeFloor) {
+		emit(ChatEvent{
+			Type: "error",
+			Data: fmt.Sprintf("turn stopped to keep the wake reserve: %s", err.Error()),
+			Meta: map[string]any{"wake_reserve_exhausted": true, "exit_reason": "wake_reserve"},
+		})
+		return
+	}
 	var budget *providers.BudgetExhaustedError
 	if errors.As(err, &budget) {
 		emit(ChatEvent{

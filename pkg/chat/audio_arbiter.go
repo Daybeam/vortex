@@ -11,8 +11,8 @@ import (
 )
 
 const (
-	maxQueueLen   = 100
-	queueItemTTL  = 5 * time.Minute
+	maxQueueLen  = 100
+	queueItemTTL = 5 * time.Minute
 )
 
 type AudioPriority int
@@ -34,11 +34,11 @@ type AudioArbiter struct {
 }
 
 type audioItem struct {
-	data      []byte
-	format    string
-	priority  AudioPriority
-	done      chan error
-	cancelled atomic.Bool
+	data       []byte
+	format     string
+	priority   AudioPriority
+	done       chan error
+	cancelled  atomic.Bool
 	enqueuedAt time.Time
 }
 
@@ -101,29 +101,42 @@ func (a *AudioArbiter) Play(ctx context.Context, data []byte, format string, pri
 	a.mu.Lock()
 	a.current = nil
 	a.playing = false
-	needUnlock := true
+	// Dequeue under the lock, then release it exactly once, and only then start
+	// the next goroutine.
+	//
+	// The previous shape unlocked inside the loop and then decided whether to
+	// unlock again by reading a.playing *after* that unlock. Two consequences,
+	// both real: an unsynchronised read racing with advanceQueue's
+	// `a.playing = false` (Docker -race, 2026-12-24), and — if the goroutine it
+	// had just started finished first — a second Unlock on an already unlocked
+	// mutex, which is a fatal error rather than a recoverable panic. The local
+	// flag makes the number of unlocks a property of this function's control
+	// flow instead of a property of shared state another goroutine can change.
+	var next *audioItem
+	started := false
 	for len(a.queue) > 0 {
-		next := a.queue[0]
+		candidate := a.queue[0]
 		a.queue = a.queue[1:]
-		if next.cancelled.Load() || time.Since(next.enqueuedAt) > queueItemTTL {
-			next.done <- nil
+		if candidate.cancelled.Load() || time.Since(candidate.enqueuedAt) > queueItemTTL {
+			candidate.done <- nil
 			continue
 		}
 		a.playing = true
-		a.current = next
-		needUnlock = false
-		a.mu.Unlock()
-		go func() {
-			playCtx, playCancel := context.WithTimeout(context.Background(), 5*time.Minute)
-			defer playCancel()
-			_ = a.playItem(playCtx, next)
-			next.done <- nil
-			a.advanceQueue()
-		}()
+		a.current = candidate
+		next = candidate
+		started = true
 		break
 	}
-	if needUnlock {
-		a.mu.Unlock()
+	a.mu.Unlock()
+
+	if started {
+		go func(item *audioItem) {
+			playCtx, playCancel := context.WithTimeout(context.Background(), 5*time.Minute)
+			defer playCancel()
+			_ = a.playItem(playCtx, item)
+			item.done <- nil
+			a.advanceQueue()
+		}(next)
 	}
 
 	return err
@@ -190,13 +203,13 @@ func (a *AudioArbiter) advanceQueue() {
 		a.playing = true
 		a.current = next
 		a.mu.Unlock()
-		go func() {
+		go func(item *audioItem) {
 			playCtx, playCancel := context.WithTimeout(context.Background(), 5*time.Minute)
 			defer playCancel()
-			_ = a.playItem(playCtx, next)
-			next.done <- nil
+			_ = a.playItem(playCtx, item)
+			item.done <- nil
 			a.advanceQueue()
-		}()
+		}(next)
 		return
 	}
 	a.mu.Unlock()

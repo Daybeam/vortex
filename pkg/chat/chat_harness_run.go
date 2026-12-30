@@ -1,4 +1,4 @@
-package chat
+﻿package chat
 
 import (
 	"context"
@@ -54,20 +54,24 @@ type chatRun struct {
 
 	stats *runStats
 
-	execGuardMode   codeExecGuardMode
-	execStreakLimit int
-	eg              exploreGuard
+	execGuardMode     codeExecGuardMode
+	execStreakLimit   int
+	eg                exploreGuard
 	budgetTailSteered bool
 }
 
 // prepareRun performs the work that precedes the measured agent loop. A Tier-3
-// auto-delegation returns before loop statistics and archival defers are armed,
-// exactly as the original inline ordering did.
+// auto-delegation returns delegated=true before loop statistics are taken and
+// before Run arms its indexTurn defer; the run comes back too so Run can archive
+// the delegation receipt itself with the query it captured from history.
 func (h *ChatHarness) prepareRun(ctx context.Context, taskID string, history []ChatMessage, emit func(ChatEvent) error) (*chatRun, string, bool) {
 	maxTurns := h.MaxTurns
 	if maxTurns <= 0 {
 		maxTurns = DefaultMaxTurns
 	}
+	// Published for the egress seam so a token masked during this run is
+	// recorded under the task that will need it restored later.
+	h.runTaskID = taskID
 	maxOutputTokens := h.MaxOutputTokens
 	if maxOutputTokens <= 0 {
 		maxOutputTokens = 2048
@@ -85,6 +89,10 @@ func (h *ChatHarness) prepareRun(ctx context.Context, taskID string, history []C
 	declaredArtifacts := h.initContract(query)
 	h.declaredArtifacts = declaredArtifacts
 	h.taskPrompt = query
+	// Per-run consent for the destructive-command guard. Reset from this run's user
+	// message, so a "yes, wipe it" in one turn does not become a standing permission
+	// (see the field comment in chat_harness.go).
+	h.destructiveAuthorized = core.UserConsentStated(query)
 	LogDelegationSpecOnce()
 	h.initDeclaredFields(query)
 
@@ -122,7 +130,7 @@ func (h *ChatHarness) prepareRun(ctx context.Context, taskID string, history []C
 	appendTimeContext(r.messages, history)
 
 	if result, delegated := r.mountOversizedInput(); delegated {
-		return nil, result, true
+		return r, result, true
 	}
 	return r, "", false
 }

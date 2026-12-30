@@ -44,6 +44,18 @@ func (s *DirectedEngine) loadGraphs() {
 				if graph.Status == schemas.GraphRunning {
 					s.applyPinnedBaseline(graph)
 				}
+				// Lease admission (2026-12-22): a RUNNING graph that another live
+				// instance owns must not be adopted at all. Doing this before
+				// s.Mu.Lock() keeps the DB round-trip out of the lock; doing it
+				// before the insertion keeps a refused graph out of memory, so it
+				// cannot be half-adopted (in s.graphs with no executor).
+				//
+				// Only running graphs need a lease: a completed or failed graph is
+				// not driven by anyone, and leasing every task directory at every
+				// boot would be N writes for no protection.
+				if graph.Status == schemas.GraphRunning && !s.admitTask(graph.TaskID) {
+					continue
+				}
 				s.Mu.Lock()
 				// Check if already in memory to avoid duplicate goroutines and pointer replacement
 				if _, ok := s.graphs[graph.TaskID]; ok {
@@ -289,7 +301,12 @@ func (s *DirectedEngine) persistGraph(graph *schemas.TaskGraph) {
 	graph.LockDecisionHistory() // P-2.1 Step 2: prevent Spawner from writing DecisionHistory during marshal
 	outDir := filepath.Join(s.outputBase, graph.TaskID)
 	artifacts := s.buildArtifactsLocked(graph)
-	manifestData, mErr := json.Marshal(graph) // P-1.8: compact marshal on hot path
+	// Persistence boundary (B1-(c), fourth site): the manifest and the ledger row
+	// are richer copies of the same data the task store already remasks, so both
+	// are built from a remasked view. When sanitization is off this is the graph
+	// itself, unchanged. See persist_redaction.go for what is walked.
+	persistableView := remaskGraphForPersistence(graph, graph.TaskID)
+	manifestData, mErr := json.Marshal(persistableView) // P-1.8: compact marshal on hot path
 	if mErr != nil {
 		log.Printf("WARN: persistGraph: failed to marshal manifest for task %s: %v", graph.TaskID, mErr)
 	}
@@ -305,11 +322,19 @@ func (s *DirectedEngine) persistGraph(graph *schemas.TaskGraph) {
 	var statusStr string
 	if s.taskRegistry() != nil {
 		var sErr error
-		statusData, sErr = json.Marshal(graph.ToStatusDict())
+		statusData, sErr = json.Marshal(remaskStatusPayload(graph.ToStatusDict(), graph.TaskID))
 		if sErr != nil {
 			log.Printf("WARN: persistGraph: failed to marshal task state for %s: %v", graph.TaskID, sErr)
 		}
 		statusStr = string(graph.Status)
+	}
+	// P-A (docs/plan/PROCESS_DATAFLOW_BRIDGE.md §2): the human-face dataflow
+	// view is rendered once at terminal state from the coordination ledger
+	// (same source as the manifest) — skipped for non-terminal persists and
+	// for tasks with no handoffs (buildDataflowArtifact returns "").
+	var dataflowData string
+	if terminal {
+		dataflowData = buildDataflowArtifact(graph)
 	}
 	graph.UnlockDecisionHistory()
 	s.Mu.RUnlock()
@@ -350,6 +375,11 @@ func (s *DirectedEngine) persistGraph(graph *schemas.TaskGraph) {
 	if len(artifactsData) > 0 {
 		if werr := os.WriteFile(filepath.Join(outDir, "artifacts.json"), artifactsData, 0644); werr != nil {
 			log.Printf("WARN: persistGraph: failed to write artifacts.json for task %s: %v", graph.TaskID, werr)
+		}
+	}
+	if dataflowData != "" {
+		if werr := os.WriteFile(filepath.Join(outDir, dataflowArtifactName), []byte(dataflowData), 0644); werr != nil {
+			log.Printf("WARN: persistGraph: failed to write dataflow.md for task %s: %v", graph.TaskID, werr)
 		}
 	}
 	if tr := s.taskRegistry(); !terminal && tr != nil && len(statusData) > 0 {

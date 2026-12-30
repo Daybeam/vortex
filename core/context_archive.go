@@ -59,6 +59,35 @@ type MemoryItem struct {
 	// this item is task-scoped, project-scoped, team-shared, or global.
 	// Empty = legacy behavior (filtered by TaskID, same as ScopeTask).
 	Scope MemoryScope `json:"scope,omitempty"`
+	// Pinned exempts the item from the TTL sweep.
+	//
+	// P6 gave chat turns a TTL, which is right for turns and wrong for anything a
+	// later turn must still obey: "do not use git checkout in this repo" cannot
+	// expire 90 days after it was said. Pinning says that explicitly instead of
+	// relying on the absence of a TTL, because a future pass that sets a TTL on
+	// everything would then silently un-pin it.
+	//
+	// Scope of the exemption: TTL only. DeleteByScope still deletes pinned items, so
+	// /forget and session deletion remain an escape hatch.
+	Pinned bool `json:"pinned,omitempty"`
+	// AppliesTo marks a constraint: what action it governs, as "tool:substring"
+	// (e.g. "execute_code:git checkout"). Empty for ordinary memory.
+	//
+	// A compact predicate rather than free-form scope: the read side must be able to
+	// match it against a concrete tool call, and a semantic description ("be careful
+	// with git") cannot be matched deterministically. See
+	// docs/completed/CHAT_LONG_CONTEXT_SEGMENTS_AND_FIDELITY.md §P4.
+	//
+	// Derived from Constraint below and kept as the flat key the supersede path
+	// compares on, so two instructions about the same action can retire each other.
+	AppliesTo string `json:"applies_to,omitempty"`
+	// Constraint is the annotated form of the instruction (§P4): kind, tool, pattern,
+	// scope, exceptions, confidence, and the user's own quote. Nil for ordinary memory.
+	//
+	// Prose cannot be evaluated at execution time without asking a model on every tool
+	// call, so it is annotated once — when the user says it — and the execution path
+	// only matches.
+	Constraint *ConstraintSpec `json:"constraint,omitempty"`
 }
 
 const (
@@ -196,12 +225,12 @@ type ContextArchive struct {
 	mu           sync.RWMutex
 	path         string // .jsonl file
 	items        []MemoryItem
-	nodeIndex    map[string]int    // NodeID → index in items; rebuilt on writes (audit 2026-11-25)
+	nodeIndex    map[string]int     // NodeID → index in items; rebuilt on writes (audit 2026-11-25)
 	index        *search.BM25Corpus // lazy-built
 	indexMu      sync.RWMutex
-	lastOffset   int64 // Last read position in file
-	indexDirty   bool  // True if new items appended but index not rebuilt
-	ttlPruned    int   // count of items pruned by TTL since start
+	lastOffset   int64           // Last read position in file
+	indexDirty   bool            // True if new items appended but index not rebuilt
+	ttlPruned    int             // count of items pruned by TTL since start
 	lifecycleCtx context.Context // for embedding call cancellation (audit 2026-11-25)
 }
 
@@ -363,7 +392,7 @@ func (a *ContextArchive) Load() error {
 	if newCount > 0 {
 		a.indexDirty = true
 	}
-	a.rebuildNodeIndexLocked() // audit 2026-11-25: rebuild after load
+	a.rebuildNodeIndexLocked()     // audit 2026-11-25: rebuild after load
 	a.lastOffset, _ = f.Seek(0, 1) // current position
 
 	return nil
@@ -543,7 +572,9 @@ func (a *ContextArchive) SearchWithOptions(query string, embedClient EmbeddingCl
 // --- Prune (TTL cleanup) ---
 
 // PruneExpired removes items past their TTL and rewrites the archive file.
-// Items with TTL == nil are never expired. Returns number of items pruned and any error.
+// Items with TTL == nil are never expired, and pinned items are skipped even when
+// they do carry one (a constraint must outlive the retention window that applies to
+// ordinary turns). Returns number of items pruned and any error.
 func (a *ContextArchive) PruneExpired(now time.Time) (pruned int, err error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -554,7 +585,7 @@ func (a *ContextArchive) PruneExpired(now time.Time) (pruned int, err error) {
 
 	keep := make([]MemoryItem, 0, len(a.items))
 	for _, item := range a.items {
-		if item.TTL == nil || now.Before(*item.TTL) {
+		if item.Pinned || item.TTL == nil || now.Before(*item.TTL) {
 			keep = append(keep, item)
 		}
 	}
@@ -631,6 +662,64 @@ func (a *ContextArchive) DeleteByScope(scope ArchiveScope) (deleted int, err err
 	}
 	a.indexDirty = true
 	return deleted, nil
+}
+
+// PinnedFor returns the pinned items in one task scope, oldest first.
+//
+// Used by the chat turn builder to render standing constraints before the model
+// plans: a constraint that is only findable by semantic similarity is exactly the
+// thing that fails to surface when the agent is about to run the command it forbids.
+func (a *ContextArchive) PinnedFor(taskID string) []MemoryItem {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	var out []MemoryItem
+	for _, item := range a.items {
+		if item.Pinned && item.TaskID == taskID && item.Status != "superseded" && item.Status != "stale" {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+// SupersedePinned marks older constraints on the same predicate as superseded.
+//
+// Two constraints on the same predicate that both render are worse than one: the
+// model sees "always use the wrapper" and "raw is fine here" and picks whichever it
+// read last. Newest wins, and the older item stays in the archive as a superseded
+// record rather than being deleted — the history of a rule change is worth keeping.
+//
+// Scoped to taskID so one conversation's instruction cannot retire another's.
+// Returns how many items were superseded.
+func (a *ContextArchive) SupersedePinned(taskID, appliesTo, newNodeID string) (int, error) {
+	if taskID == "" || appliesTo == "" || newNodeID == "" {
+		return 0, nil
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	changed := 0
+	for i := range a.items {
+		it := &a.items[i]
+		if !it.Pinned || it.TaskID != taskID || it.AppliesTo != appliesTo || it.NodeID == newNodeID {
+			continue
+		}
+		if it.Status == "superseded" {
+			continue
+		}
+		it.Status = "superseded"
+		it.SupersededBy = newNodeID
+		changed++
+	}
+	if changed == 0 {
+		return 0, nil
+	}
+	// Node contents changed, not the shape of the index, but the file must be
+	// rewritten: a restart re-reads it and would otherwise resurrect the old rule.
+	if err := a.writeFileLocked(); err != nil {
+		return changed, err
+	}
+	a.indexDirty = true
+	return changed, nil
 }
 
 // writeFileLocked rewrites the .jsonl file from a.items and updates lastOffset.

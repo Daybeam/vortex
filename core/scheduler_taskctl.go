@@ -43,6 +43,7 @@ func (s *DirectedEngine) CancelTask(taskID string) error {
 	if s.spawner != nil {
 		s.spawner.ClearEffectTracker(taskID)
 	}
+	s.clearTaskFold(taskID)
 	// audit MEDIUM (2026-10-28): clear lastPersistAt on cancel too.
 	s.lastPersistAt.Delete(taskID)
 	return nil

@@ -29,17 +29,25 @@ import (
 
 var harnessCloneExcluded = map[string]string{
 	"Delegate": "replaced per request with a session-scoped closure",
+	"wakeReserveDegraded": "a verdict about one wake turn, not a session property: " +
+		"carrying it forward would report last turn's starvation as this turn's state",
+	"runTaskID": "per-run state, rewritten by prepareRun at the start of every run: a carried value " +
+		"would tell the egress vault the wrong task and break token restoration",
+	"destructiveAuthorized": "per-run consent, rewritten by prepareRun from this run's user message: " +
+		"carrying it forward would turn a one-time \"yes, wipe it\" into a standing permission",
+	"lastRunTurns": "an output of the run that already finished: a copy must start at 0, " +
+		"otherwise the handler would charge the previous run's requests to this one twice",
 	"OnTerminalTaskSeen": "replaced per request: a shared value would attribute " +
 		"one session's consumption to another",
 	"OnFileRead": "replaced per request for the same reason as OnTerminalTaskSeen: " +
 		"a shared value would attribute one session's reads to another",
-	"HelpProvider":      "replaced per request with a closure bound to the user's tier",
+	"HelpProvider":         "replaced per request with a closure bound to the user's tier",
 	"SystemStatusProvider": "replaced per request with a closure bound to the user's tier",
-	"ScheduleExec":      "replaced per request with a closure bound to the user's tier",
-	"declaredArtifacts": "per-request state, set fresh at the start of Run (not by the API layer)",
-	"declaredFields":    "per-request state, set fresh at the start of Run (not by the API layer)",
-	"declaredContracts": "per-request typed wake state, rebuilt from the wake seed at Run entry",
-	"contract":          "per-request state, set fresh at the start of Run (not by the API layer)",
+	"ScheduleExec":         "replaced per request with a closure bound to the user's tier",
+	"declaredArtifacts":    "per-request state, set fresh at the start of Run (not by the API layer)",
+	"declaredFields":       "per-request state, set fresh at the start of Run (not by the API layer)",
+	"declaredContracts":    "per-request typed wake state, rebuilt from the wake seed at Run entry",
+	"contract":             "per-request state, set fresh at the start of Run (not by the API layer)",
 	// Set on the same line of Run as the two fields above (chat_harness.go:515),
 	// and consumed only during that Run by delegatedPromptWithSpec, so carrying
 	// it would leak the *previous* request's spec into a follow-up's clone.
@@ -53,16 +61,19 @@ var harnessCloneExcluded = map[string]string{
 	// the env on first use and accumulated inside Run. Carrying it would make a
 	// follow-up request inherit the previous request's delegation and lock its
 	// tools before it has done anything.
-	"pd": "per-run state (arm, task id, block count), resolved and accumulated inside Run",
-	"UserTier": "per-request state, set by ProcessMessage after cloning to gate TierPublic tool filtering",
+	"pd":         "per-run state (arm, task id, block count), resolved and accumulated inside Run",
+	"UserTier":   "per-request state, set by ProcessMessage after cloning to gate TierPublic tool filtering",
 	"WakeSource": "per-request state, set by prepareWakeHarness after cloning to label the wake turn origin",
+	"WorkingDir": "per-request state, set by ProcessMessage after cloning from ChatRequest.WorkingDir: " +
+		"carrying it would let one request's folder scope the next request's constraints",
 }
 
 var harnessCloneCarried = []string{
 	"Provider", "Model", "Role", "Archive", "MemoryBank", "Embed", "OutputBase",
 	"MaxTurns", "WakeReserve", "WakeReserveRatio", "MaxOutputTokens", "SessionRoot", "Sieve", "Memory", "Attachments",
+	"RequestsUsedTotal", "RequestsByRole", "EgressSanitizer",
 	"ReadinessGateSoft", "Segments", "DelegateStatus", "MaxContextWindow",
-	"SkillQuickPath",
+	"SkillQuickPath", "MemoryItemTTL", "Budget", "PatternCandidates",
 	"AudioSink", "SpeechModeEnabled",
 	// Unexported — reflection cannot set a sentinel on it, so
 	// TestCloneHarnessForRequest_CarriesEveryField skips it by way of IsZero.

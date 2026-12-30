@@ -101,7 +101,17 @@ const (
 
 const (
 	// SysPromptChatSummary is the system prompt for conversation summarization.
-	SysPromptChatSummary = "Summarize the following conversation concisely, preserving key decisions, file paths, and constraints."
+	//
+	// It asks for EXTRACTION rather than prose on purpose
+	// (CHAT_LONG_CONTEXT_SEGMENTS_AND_FIDELITY.md §P2). A fluent paraphrase is where
+	// a path becomes "the config file" and 4500 becomes "about five thousand" — and
+	// the next turn then acts on the paraphrase. The output is verified against the
+	// input afterwards (core.VerifySummaryFidelity), so this prompt and that check
+	// have to agree on what matters: paths, numbers, decisions, constraints.
+	SysPromptChatSummary = "Extract from this conversation, as a bullet list, only what a later turn would need: " +
+		"decisions reached, file paths, constraints and prohibitions, exact numeric values, and open questions. " +
+		"Copy paths and numbers character for character — do not paraphrase, round, abbreviate or infer them. " +
+		"Omit anything that fits none of those categories."
 
 	// SysPromptBestAnswer is the fallback system prompt when forcing a final answer.
 	SysPromptBestAnswer = "Provide your best answer based on the information available in the conversation."

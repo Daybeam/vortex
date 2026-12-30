@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"fmt"
+	"log"
 	"sort"
 	"strings"
 	"sync"
@@ -104,6 +105,35 @@ func (s *AntiPatternStore) Upsert(ctx context.Context, p AntiPatternPrecedent) {
 	s.precedents = append(s.precedents, p)
 	if s.backend != nil {
 		s.backend.Upsert(ctx, p)
+	}
+}
+
+// TouchLastSeen records retrieval hits on the given precedents
+// (MEMORY_BELIEF_RECEIPTS P-B, 2026-12-26): LastSeen becomes "last touched
+// (written or hit)", not "last written". Called after a query already selected
+// these ids; persisted through the backend when one is attached (the same Upsert
+// the store uses on write).
+func (s *AntiPatternStore) TouchLastSeen(ctx context.Context, ids []string, at time.Time) {
+	if s == nil || len(ids) == 0 {
+		return
+	}
+	s.Mu.Lock()
+	defer s.Mu.Unlock()
+	want := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		want[id] = struct{}{}
+	}
+	for i := range s.precedents {
+		p := &s.precedents[i]
+		if _, ok := want[p.ID]; !ok {
+			continue
+		}
+		p.LastSeen = at
+		if s.backend != nil {
+			if err := s.backend.Upsert(ctx, *p); err != nil {
+				log.Printf("WARN: anti_pattern_store: touch last_seen %s: %v", p.ID, err)
+			}
+		}
 	}
 }
 

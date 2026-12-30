@@ -37,15 +37,27 @@ func init() {
 	}
 }
 
+// baseURL resolves the Gemini API root, honouring a configured BaseURL.
+//
+// This used to be inline in ListModels only, while StreamComplete, Complete and
+// Embed each hardcoded "https://generativelanguage.googleapis.com". The
+// consequence was worse than an inconvenience: a deployment that pointed
+// BaseURL at a proxy or an OpenAI-compatible gateway saw /models succeed
+// through the proxy and every real call go DIRECT to Google — traffic and
+// credentials leaving by a route the operator did not configure, with no error
+// to show for it. (Found 2026-12-23 during the relay-hardening remainder.)
+func (p *GeminiProvider) baseURL() string {
+	base := strings.TrimSpace(p.cfg.BaseURL)
+	if base == "" {
+		base = "https://generativelanguage.googleapis.com"
+	}
+	return strings.TrimRight(base, "/")
+}
+
 // ListModels calls the Gemini GET /v1beta/models endpoint.
 // Implements interfaces.ModelLister.
 func (p *GeminiProvider) ListModels(ctx context.Context) ([]interfaces.ModelInfo, error) {
-	baseURL := p.cfg.BaseURL
-	if baseURL == "" {
-		baseURL = "https://generativelanguage.googleapis.com"
-	}
-	baseURL = strings.TrimRight(baseURL, "/")
-	url := baseURL + "/v1beta/models?key=" + p.cfg.APIKey
+	url := p.baseURL() + "/v1beta/models?key=" + p.cfg.APIKey
 
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
@@ -178,7 +190,7 @@ func (p *GeminiProvider) StreamComplete(ctx context.Context, req CompleteRequest
 		model = after
 	}
 	url := fmt.Sprintf(
-		"https://generativelanguage.googleapis.com/v1beta/models/%s:streamGenerateContent?alt=sse",
+		p.baseURL()+"/v1beta/models/%s:streamGenerateContent?alt=sse",
 		model,
 	)
 
@@ -342,7 +354,7 @@ func (p *GeminiProvider) Complete(ctx context.Context, req CompleteRequest) (*Pr
 		model = after
 	}
 	url := fmt.Sprintf(
-		"https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent",
+		p.baseURL()+"/v1beta/models/%s:generateContent",
 		model,
 	)
 
@@ -427,7 +439,7 @@ func (p *GeminiProvider) Embed(ctx context.Context, text string) ([]float32, err
 	}
 
 	url := fmt.Sprintf(
-		"https://generativelanguage.googleapis.com/v1beta/%s:embedContent",
+		p.baseURL()+"/v1beta/%s:embedContent",
 		model,
 	)
 

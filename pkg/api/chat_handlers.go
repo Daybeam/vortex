@@ -53,6 +53,12 @@ type ChatHandler struct {
 
 	WakeStore store.IWakeStore
 
+	// runRequests accumulates the provider requests each session's foreground
+	// turn has consumed; reqMu serialises the read-modify-write on it (a
+	// sync.Map has no atomic increment).
+	runRequests sync.Map
+	reqMu       sync.Mutex
+
 	// hookRunner executes chat-track hooks (chat_habit, chat_pre_turn,
 	// chat_post_turn). Nil-safe: set in NewChatHandler when hooks are configured.
 	hookRunner *core.HookRunner
@@ -328,9 +334,17 @@ func (h *ChatHandler) submitChatTask(steps []schemas.StepInput, sessionID, owner
 	if err := h.validateSessionOwner(sessionID, ownerID); err != nil {
 		return "", err
 	}
-	return h.App.Scheduler.SubmitWithSessionIR(
+	id, err := h.App.Scheduler.SubmitWithSessionIR(
 		steps, nil, nil, nil, "", sessionID, chatWorkspaceRoot(h.Harness), 0, 0, ownerID,
 	)
+	// A successful hand-off is the session's first delegation, which arms the wake
+	// reserve floor (WAKE_RESERVE_REQUEST_ACCOUNTING_PLAN §9.5). Before this call the
+	// floor stays 0 and delegated steps can consume the whole pool — the starvation
+	// P2 exists to stop. Only on success: a rejected submit handed nothing off.
+	if err == nil {
+		h.armWakeFloor(sessionID)
+	}
+	return id, err
 }
 
 func (h *ChatHandler) validateSessionOwner(sessionID, ownerID string) error {
@@ -678,6 +692,18 @@ func (h *ChatHandler) ProcessMessage(ctx context.Context, req ChatRequest) ChatR
 	// shared pointer fields and a fresh mutex (vet-safe: avoids copying
 	// the sync.Mutex in ChatHarness.SteerLock).
 	hCopy := cloneHarnessForRequest(harness)
+	// Per-request working directory (§P4c): the root workspace-scoped constraints are
+	// stamped with and evaluated against for this turn. Canonicalised here and dropped
+	// when the value is not an existing absolute directory — an unusable path must fall
+	// back to SessionRoot, not become a root no real folder matches. Never used for path
+	// validation: SessionRoot stays the boundary of what chat tools may touch.
+	if wd := strings.TrimSpace(req.WorkingDir); wd != "" {
+		if canon, ok := core.CanonicalWorkspaceRoot(wd); ok {
+			hCopy.WorkingDir = canon
+		} else {
+			log.Printf("[chat] ignoring working_dir %q: not an existing absolute directory", wd)
+		}
+	}
 	// Remember WHICH harness answered this turn (role-bound or default) so the
 	// wake turn that this turn may schedule resumes as the same agent. Set
 	// before Run: the completion callback can fire while the turn is still
@@ -853,30 +879,11 @@ func (h *ChatHandler) ProcessMessage(ctx context.Context, req ChatRequest) ChatR
 			session.ClearAwaitingReply()
 			h.persistSession(session)
 
-			// ── Semantic Recall: index this turn in ContextArchive ───
-			// buildSystem's SearchForest already scopes by taskID =
-			// "chat_"+sessionID, so indexing here makes past turns
-			// retrievable for in-session semantic recall.
-			// Q5-3: a ceiling-truncated partial stays in the transcript but must
-			// never become retrievable knowledge.
-			if err == nil && !chat.IsTruncated(final) && harness.Archive != nil && harness.Embed != nil {
-				emb, embErr := harness.Embed.Embed(runCtx, req.Content)
-				if embErr != nil {
-					fmt.Fprintf(os.Stderr, "[chat] WARN: embedding failed for turn %s: %v\n", req.MessageID, embErr)
-				}
-				// audit fix L3: surface Archive.Append failure — previously swallowed,
-				// so semantic recall silently missed this turn with no signal.
-				if aerr := harness.Archive.Append(core.MemoryItem{
-					TaskID:    taskID,
-					NodeID:    req.MessageID,
-					Intent:    req.Content,
-					Summary:   final,
-					Embedding: emb,
-					Timestamp: time.Now(),
-				}); aerr != nil {
-					fmt.Fprintf(os.Stderr, "[chat] WARN: failed to index turn in ContextArchive: %v\n", aerr)
-				}
-			}
+			// Semantic Recall indexing is owned by ChatHarness.indexTurn — the single
+			// archival point (TTL, pin, constraints, Segments). The handler used to
+			// append a second, plain row per turn, which doubled context.jsonl and
+			// bypassed the TTL; that append was removed in
+			// CHAT_TURN_DOUBLE_ARCHIVE_APPEND §3 P1.
 		} else if err != nil {
 			// Non-partial error (e.g. context deadline exceeded, provider
 			// failure). Previously this was silently dropped — the turn

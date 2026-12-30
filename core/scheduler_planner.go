@@ -10,6 +10,7 @@ import (
 
 	"github.com/daybeam/vortex/config"
 	"github.com/daybeam/vortex/core/capability"
+	"github.com/daybeam/vortex/pkg/sessionbudget"
 	"github.com/daybeam/vortex/schemas"
 )
 
@@ -417,7 +418,7 @@ func (s *DirectedEngine) plannerParseOptions(targetRole string, catalog map[stri
 // trip on the critical path. Turning "the planner was slow/garbled" into a
 // submission failure would make the system strictly less reliable than not
 // planning at all.
-func (s *DirectedEngine) RequestPlanning(taskID, roleID, task string, timeoutSecs int, submitterIsAdmin bool, ownerID string) ([]schemas.StepInput, string) {
+func (s *DirectedEngine) RequestPlanning(taskID, roleID, task string, timeoutSecs int, submitterIsAdmin bool, ownerID, sessionID string) ([]schemas.StepInput, string) {
 	if s.registry == nil || s.spawner == nil {
 		return nil, "engine not initialised"
 	}
@@ -534,6 +535,13 @@ func (s *DirectedEngine) RequestPlanning(taskID, roleID, task string, timeoutSec
 
 	ctx, cancel := context.WithTimeout(s.lifecycleCtx, time.Duration(timeoutSecs*plannerParseAttempts)*time.Second)
 	defer cancel()
+	// The planner runs BEFORE a graph exists, so its spend was unattributable and absent
+	// from every count (§8.5 of the wake-reserve plan). It charges the conversation's pool
+	// through the session id the caller passes — otherwise the engine ledger and the proxy
+	// differ by exactly these requests, which is what the M4b criterion measures.
+	if l, ok := sessionbudget.For(sessionID); ok {
+		ctx = sessionbudget.With(ctx, l, false, sessionbudget.RoleStep)
+	}
 
 	stepID := "plan_" + taskID
 	if taskID == "" {
@@ -559,7 +567,7 @@ func (s *DirectedEngine) RequestPlanning(taskID, roleID, task string, timeoutSec
 			})
 		}
 
-		res, err := s.spawner.Spawn(ctx, &SpawnRequest{
+		res, err := s.spawnAux(ctx, &SpawnRequest{
 			TaskID:      taskID,
 			StepID:      stepID,
 			RoleID:      "task_planner",

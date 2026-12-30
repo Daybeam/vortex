@@ -41,6 +41,13 @@ type ChatRequest struct {
 	ReplyToContent string           // content of the referenced message (if already available, e.g. Telegram payload)
 	Attachments    []AttachmentSpec // image/file attachments for VLM (relative paths under session workspace)
 	UserTier       string           // authorization tier: guest | authorized | admin (default: guest)
+	// WorkingDir is the absolute directory the client declares the user is working in
+	// for this message (JSON "working_dir"). It is the source for workspace-scoped
+	// constraints (§P4c): "这个仓库里别用 X" is stamped with this root and only enforced
+	// while the user is in it. Scope input only — never a path permission; an unusable
+	// value (relative, missing, not a directory) is ignored and the harness falls back
+	// to SessionRoot.
+	WorkingDir string
 }
 
 // sessionScope derives list visibility from the stable owner. Admin/local mode

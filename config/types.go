@@ -98,9 +98,9 @@ const (
 // VisionCompressionConfig controls server-side image compression for VLM
 // attachments. See docs/completed/2026-12-02/HYBRID_VLM_STRATEGY_DESIGN.md §3, §5.
 type VisionCompressionConfig struct {
-	MaxEdge     int  `json:"max_edge,omitempty"`     // default 1568
-	MinEdge     int  `json:"min_edge,omitempty"`     // default 512
-	JPEGQuality int  `json:"jpeg_quality,omitempty"` // default 85
+	MaxEdge     int `json:"max_edge,omitempty"`     // default 1568
+	MinEdge     int `json:"min_edge,omitempty"`     // default 512
+	JPEGQuality int `json:"jpeg_quality,omitempty"` // default 85
 }
 
 // VisionFallbackConfig controls VLM captioning fallback when the primary
@@ -573,12 +573,20 @@ type SystemSettings struct {
 	// When > 0, oldest messages are dropped when the budget is exceeded.
 	// 0 = no token budget (disabled).
 	ChatMemoryMaxTokens int `json:"chat_memory_max_tokens,omitempty"`
+	// ChatMemoryItemTTL is how long an archived chat turn survives, as a Go duration
+	// string ("2160h" = 90 days, "0" = keep forever). Empty means the default.
+	//
+	// The archive's TTL sweep has always existed; before this field nothing on the
+	// chat side produced a TTL, so chat memory was the one kind that never expired.
+	ChatMemoryItemTTL string `json:"chat_memory_item_ttl,omitempty"`
 	// ChatMaxOutputTokens sets the max output tokens per LLM call in the chat
 	// agent loop. 0 = default 2048. (ADDED 2026-10-28: previously hardcoded
 	// to 2048 with no config wiring — harness-bench report §4.1.)
 	ChatMaxOutputTokens int `json:"chat_max_output_tokens,omitempty"`
 	// ChatMaxTurns caps the chat loop alone; 0 falls back to max_tool_turns, then 50.
-	// Wake reserve fields keep parent turns available; 0 uses package defaults.
+	// Wake reserve fields keep parent turns available; 0 uses package defaults,
+	// and a NEGATIVE value on either knob disables the reserve outright
+	// (off switch — before this, 0 silently meant "use default").
 	ChatMaxTurns     int     `json:"chat_max_turns,omitempty"`
 	WakeReserve      int     `json:"wake_reserve,omitempty"`
 	WakeReserveRatio float64 `json:"wake_reserve_ratio,omitempty"`
@@ -730,13 +738,24 @@ type SystemSettings struct {
 	// See schemas.SetRiskTierKeywords.
 	CriticalRiskKeywords []string `json:"critical_risk_keywords"`
 	ModerateRiskKeywords []string `json:"moderate_risk_keywords"`
-	// SanitizerEnabled (ADDED 2026-10-18): enables bidirectional PII
-	// tokenization on the provider path. When true, secrets in prompts
-	// (API keys, tokens) are replaced with [REDACTED_N] before sending
-	// to the provider, and restored in responses. Required when the
-	// provider routes through an untrusted third-party relay pool.
-	// Default false: pass-through (no masking, backward compat).
-	SanitizerEnabled bool `json:"sanitizer_enabled,omitempty"`
+	// SanitizerEnabled (ADDED 2026-10-18; tri-state 2026-12-22): enables
+	// bidirectional PII tokenization on the provider path. When on, secrets in
+	// prompts (API keys, tokens) are replaced with [REDACTED_N] before sending to
+	// the provider and restored in responses. Required when the provider routes
+	// through an untrusted third-party relay pool.
+	//
+	// A *bool, not a bool: the default is now ON, and with a plain bool a config
+	// that says "sanitizer_enabled": false decodes to the same value as "not
+	// mentioned", so JSON could not turn it off. nil = default, &false = off.
+	// Same shape and reasoning as MemoryBankEnabled / MemoryBankEnabledEffective.
+	SanitizerEnabled *bool `json:"sanitizer_enabled,omitempty"`
+
+	// SanitizerTrustedProviders (ADDED 2026-12-22): provider names exempt from
+	// tokenization. For direct or local endpoints (ollama, llama.cpp, a
+	// same-machine gateway) the downstream is not a third party, and masking
+	// emails/phones there only degrades the answer. Matched against
+	// ProviderConfig.Provider.
+	SanitizerTrustedProviders []string `json:"sanitizer_trusted_providers,omitempty"`
 
 	// EnablePlannerFirst (ADDED 2026-10-18): enables tier 1(b) planning —
 	// a `task_planner` spawn BEFORE any step exists, whose DAG replaces the
@@ -923,15 +942,28 @@ type RerankerConfig struct {
 //	  }
 //	}
 type SystemOneConfig struct {
-	BaseURL               string  `json:"base_url,omitempty"`
-	Model                 string  `json:"model,omitempty"`
-	APIKey                string  `json:"api_key,omitempty"`
-	Envelope              string  `json:"envelope,omitempty"` // "" | "cloudflare" | "gemini" (Gemini Decisions API, 2026-11-18)
-	EnableDecisionGate    bool    `json:"enable_decision_gate,omitempty"`
-	EnableToolRouter      bool    `json:"enable_tool_router,omitempty"`
-	EnableFailureClassify bool    `json:"enable_failure_classify,omitempty"`
-	EnableSieve           bool    `json:"enable_sieve,omitempty"`
-	MinConfidence         float64 `json:"min_confidence,omitempty"`
+	BaseURL               string `json:"base_url,omitempty"`
+	Model                 string `json:"model,omitempty"`
+	APIKey                string `json:"api_key,omitempty"`
+	Envelope              string `json:"envelope,omitempty"` // "" | "cloudflare" | "gemini" (Gemini Decisions API, 2026-11-18)
+	EnableDecisionGate    bool   `json:"enable_decision_gate,omitempty"`
+	EnableToolRouter      bool   `json:"enable_tool_router,omitempty"`
+	EnableFailureClassify bool   `json:"enable_failure_classify,omitempty"`
+	EnableSieve           bool   `json:"enable_sieve,omitempty"`
+	// EnablePIIJudge turns System One into the semantic PII judge behind the
+	// egress sanitizer (pkg/gateway/pii_judge.go): the regex table keeps catching
+	// things with a SHAPE, and this answers the question it cannot — "is this
+	// text personal data?" — for names, addresses and customer codes.
+	//
+	// ADDITIVE and off by default (2026-12-23): when the model is unreachable,
+	// slow, or unsure, the masked regex result stands. Nothing about a task's
+	// success may depend on the judge answering.
+	//
+	// It needs no separate trusted-provider list: a provider listed in
+	// sanitizer_trusted_providers never reaches the masking path at all, so the
+	// judge is not consulted for it either (the gate is reused, not duplicated).
+	EnablePIIJudge bool    `json:"enable_pii_judge,omitempty"`
+	MinConfidence  float64 `json:"min_confidence,omitempty"`
 }
 
 // CommandGuardConfig, HookConfig, HookFilter, PluginPermissions and

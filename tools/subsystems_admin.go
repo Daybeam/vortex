@@ -274,12 +274,14 @@ func registerAdminSubsystem(app *App) {
 		Description: "Promote a pending external skill to the active registry, making it discoverable and injectable. Use after testing an imported skill to confirm it is trustworthy.",
 		Parameters: map[string]any{
 			"skill_id": "string (required) - ID of the pending skill to promote",
+			"replace":  "bool (optional) - overwrite an existing active skill with the same ID but a different content digest (default false: refuse and report the conflict)",
 		},
 		Handler: func(ctx context.Context, app *App, args map[string]any) (any, error) {
 			skillID := strArg(args, "skill_id")
 			if skillID == "" {
 				return nil, fmt.Errorf("skill_id is required")
 			}
+			replace := boolArg(args, "replace")
 
 			app.Registry.Mu.Lock()
 			skill, ok := app.Registry.PendingSkills[skillID]
@@ -290,9 +292,57 @@ func registerAdminSubsystem(app *App) {
 			if app.Registry.Skills == nil {
 				app.Registry.Skills = make(map[string]*config.Skill)
 			}
+			// G1 (docs/plan/SKILL_PROVENANCE_AND_SEP2640.md P2): promotion used
+			// to be a blind map write. Approval binds content, not the name:
+			// same digest = idempotent renew; different digest = refuse unless
+			// the caller explicitly passes replace=true.
+			outcome := "promoted"
+			var collisionDetail map[string]any
+			if existing, exists := app.Registry.Skills[skillID]; exists && existing != nil {
+				oldDigest := core.SkillDigest(existing)
+				newDigest := core.SkillDigest(skill)
+				switch {
+				case oldDigest == newDigest:
+					outcome = "renewed"
+				case replace:
+					outcome = "replaced"
+					collisionDetail = map[string]any{
+						"skill_id":        skillID,
+						"existing_digest": oldDigest,
+						"pending_digest":  newDigest,
+						"existing_source": string(existing.Source),
+						"action":          "replaced by explicit replace=true",
+					}
+				default:
+					app.Registry.Mu.Unlock()
+					if app.Logger != nil {
+						app.Logger.Log(core.EventSkillIDCollision, skillID, "", map[string]any{
+							"skill_id":            skillID,
+							"existing_digest":     oldDigest,
+							"pending_digest":      newDigest,
+							"existing_source":     string(existing.Source),
+							"existing_capability": existing.Capability,
+							"action":              "promote refused; pass replace=true to overwrite",
+						})
+					}
+					return nil, fmt.Errorf("skill %q is already active with different content (existing: capability=%q source=%q digest=%s; pending: digest=%s); pass replace=true to overwrite or promote under a new ID",
+						skillID, existing.Capability, existing.Source, oldDigest, newDigest)
+				}
+			}
+			// P3 (docs/plan/SKILL_PROVENANCE_AND_SEP2640.md): record what was
+			// approved — the syncer compares incoming digests against this and
+			// demotes the skill back to staging when the content changes.
+			// Also pins ContentDigest for skills staged before P1 stamped it.
+			digest := core.SkillDigest(skill)
+			skill.ContentDigest = digest
+			skill.ApprovedDigest = digest
 			app.Registry.Skills[skillID] = skill
 			delete(app.Registry.PendingSkills, skillID)
 			app.Registry.Mu.Unlock()
+
+			if collisionDetail != nil && app.Logger != nil {
+				app.Logger.Log(core.EventSkillIDCollision, skillID, "", collisionDetail)
+			}
 
 			// Rebuild capability index so the promoted skill becomes discoverable
 			if app.Navigator != nil {
@@ -303,6 +353,7 @@ func registerAdminSubsystem(app *App) {
 				"promoted_skill": skillID,
 				"name":           skill.Name,
 				"capability":     skill.Capability,
+				"outcome":        outcome,
 				"message":        "skill is now discoverable and injectable",
 			}, nil
 		},

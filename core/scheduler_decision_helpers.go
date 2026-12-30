@@ -183,7 +183,7 @@ func (s *DirectedEngine) foldNode(taskID, nodeID string) {
 	summaryPrompt := fmt.Sprintf("Summarize the following task execution history into a concise conclusion (max 100 words):\n\n%s", content.String())
 
 	// We use the spawner with a generic auditor role
-	res, err := s.spawner.Spawn(s.lifecycleCtx, &SpawnRequest{
+	res, err := s.spawnAux(s.lifecycleCtx, &SpawnRequest{
 		TaskID:      taskID,
 		StepID:      "fold_" + nodeID,
 		RoleID:      "auditor",
@@ -232,6 +232,13 @@ func (s *DirectedEngine) archiveStep(graph *schemas.TaskGraph, step *schemas.Ste
 
 	if err := s.Archive.Append(item); err != nil {
 		s.logger.Log("EventArchiveError", graph.TaskID, step.ID, map[string]any{"err": err.Error()})
+	}
+	// Task-side segments (G7): the same item is the input of the fold engine's segment
+	// manager, scoped by taskID. A long task's completed steps seal into topic segments,
+	// which FoldSealedSegments can fold into prompt blocks and decompress can recover
+	// (the archive above is its durable store, hence the feed happens after Append).
+	if s.taskSegments != nil {
+		s.taskSegments.AddItem(item, graph.TaskID)
 	}
 }
 
